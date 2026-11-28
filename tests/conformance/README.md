@@ -4,6 +4,17 @@ This directory contains **fixture-based conformance tests** that compare `rich_r
 
 ## Fixture Schema
 
+Behavioral regressions also live alongside the implementation and in the E2E
+tests. The layout allocator, wrapped tree guides, and responsive padding/alignment
+include expectations checked against Python Rich 13.9.4. Nested Markdown tests
+exercise container order, hanging indents, width bounds, and styled content using
+the Rust renderer's existing visual conventions. Progress tests verify the Rust
+task API, concurrent updates, clock behavior, and Live lifecycle. These tests do
+not establish complete Python Rich parity for those feature families.
+
+The fixture corpus and its expected ANSI output remain unchanged by these
+rendering-composition additions.
+
 Fixtures are stored in `tests/conformance/fixtures/python_rich.json` with this structure:
 
 ```json

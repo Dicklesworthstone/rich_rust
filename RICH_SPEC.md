@@ -2784,6 +2784,9 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Traceback rendering | Implemented (`renderables::Traceback`, `Console::print_exception`; explicit frames for deterministic fixtures; optional `Traceback::capture()` via `backtrace` feature; code context via `extra_lines` + `source_context` or filesystem source) |
 | Live display (`Live`) | Implemented (process-wide stdout/stderr redirection in interactive terminals; no Jupyter integration) |
 | Layout engine (`Layout`) | Implemented (ratio splits + named lookup; no render-map caching) |
+| Multi-task progress (`Progress`) | Partial (shared task handles, atomic counts, timing snapshots, visibility, reset/removal, and Live display lifecycle; custom columns/fields and iterator/file adapters remain planned) |
+| Responsive padding/alignment | Implemented (`Padding::from_renderable`, `Align::from_renderable`; owned/borrowed child rendering using the active console and allocated dimensions) |
+| Tree label layout | Implemented for text labels (wrapping, multiline guides, styles, hyperlinks, and icons); arbitrary renderable node labels remain planned |
 | Logging handler integration | Implemented (`RichLogger` for `log` crate; optional Rich-style tracebacks for error logs) |
 | Console export (HTML/SVG) | Implemented (Rich-style templates + optional window chrome; `export_html_with_options` / `export_svg_with_options` for advanced knobs) |
 
@@ -2798,6 +2801,22 @@ in `rich_rust` (some behind feature flags):
 - Markdown rendering (feature `markdown`, `renderables::markdown`)
 - JSON pretty-printing (feature `json`, `renderables::json`)
 - Traceback rendering (`renderables::traceback`)
+
+`Progress` separates display lifetime from task timing. Starting or stopping the
+display does not start or stop task clocks. Pausing a task excludes the paused
+interval from its active elapsed time; completion freezes that time. Changing a
+total can reopen a completed task and clears stale rate samples. Counts use
+checked `u64` arithmetic, and task identifiers are never reused. Noninteractive
+output receives one final snapshot when the display stops, unless transient
+output was requested. This is a Rust API for these capabilities; Python's full
+`ProgressColumn` and tracking-adapter interfaces remain outstanding.
+
+Renderable text and strings wrap at the parent's available width. Explicit
+height allocations constrain their output; the terminal's current viewport
+height alone does not truncate ordinary scrolling text. Responsive padding and
+alignment pass width and explicit height constraints to their children on each
+render. Tree text wraps after accounting for guide widths, with continuation
+guides on every physical line.
 
 ---
 
@@ -3488,6 +3507,14 @@ impl Edge for Layout {
     }
 }
 ```
+
+Rust's allocator treats minimum sizes as constraints on proportional shares,
+freezing a binding minimum before recalculating the remaining ratios. Fractional
+cells carry forward in child order. Fixed-size children remain fixed when they
+leave unused space. Unlike the upstream allocator's overflow result when all
+minimums cannot fit, the Rust renderer clips impossible allocations to the
+available region. Wide intermediate arithmetic and batched clipping keep extreme
+sizes bounded and avoid work proportional to the number of discarded cells.
 
 ### 17.5 Split Operations
 

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use common::{init_test_logging, log_test_context, test_phase};
 use rich_rust::prelude::*;
+use rich_rust::renderables::progress::Progress;
 use rich_rust::text::Text;
 
 /// Shared buffer for capturing console output.
@@ -56,6 +57,143 @@ impl Write for SharedBuffer {
     fn flush(&mut self) -> std::io::Result<()> {
         self.0.lock().unwrap().flush()
     }
+}
+
+// =============================================================================
+// Multi-task progress lifecycle and output routing
+// =============================================================================
+
+#[test]
+fn test_progress_pipe_emits_one_final_snapshot_and_no_refresh_flood() {
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(false)
+        .width(60)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    let progress = Progress::new(console.clone());
+    let first = progress.add_task("download", Some(20));
+    let hidden = progress.add_task("hidden", Some(3));
+    progress.set_visible(hidden, false).unwrap();
+    progress.start().unwrap();
+    for _ in 0..20 {
+        progress.advance(first, 1).unwrap();
+        progress.refresh().unwrap();
+    }
+    assert_eq!(buffer.contents(), "");
+    console.print_plain("unrelated output");
+    assert!(!buffer.contents().contains("download"));
+    progress.stop().unwrap();
+    let output = buffer.contents();
+    assert_eq!(output.matches("download").count(), 1);
+    assert!(output.contains("20/20 100%"));
+    assert!(!output.contains("hidden"));
+    assert!(!output.contains('\u{1b}'));
+    progress.stop().unwrap();
+    drop(progress);
+    assert_eq!(
+        buffer.contents(),
+        output,
+        "stop and final drop must be idempotent"
+    );
+}
+
+#[test]
+fn test_progress_clone_drop_keeps_display_and_final_drop_restores_cursor() {
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(true)
+        .width(60)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    let progress = Progress::with_options(
+        console,
+        LiveOptions {
+            auto_refresh: false,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        },
+    );
+    let id = progress.add_task("worker", Some(10));
+    progress.start().unwrap();
+    let worker = progress.clone();
+    worker.advance(id, 4).unwrap();
+    drop(worker);
+    assert!(progress.is_started());
+    assert!(
+        !buffer.contents().contains("\x1b[?25h"),
+        "worker clone stopped shared display"
+    );
+    progress.update(id, 10).unwrap();
+    progress.refresh().unwrap();
+    assert!(buffer.contents().contains("10/10 100%"));
+    drop(progress);
+    assert!(
+        buffer.contents().contains("\x1b[?25h"),
+        "final owner must restore cursor"
+    );
+}
+
+#[test]
+fn test_progress_transient_pipe_and_restart() {
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(false)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    let progress = Progress::with_options(
+        console,
+        LiveOptions {
+            transient: true,
+            ..LiveOptions::default()
+        },
+    );
+    let id = progress.add_task("quiet", Some(2));
+    progress.start().unwrap();
+    progress.advance(id, 1).unwrap();
+    progress.stop().unwrap();
+    progress.start().unwrap();
+    progress.advance(id, 1).unwrap();
+    progress.stop().unwrap();
+    assert!(progress.finished());
+    assert_eq!(buffer.contents(), "");
+}
+
+#[test]
+fn test_progress_auto_refresh_observes_worker_updates() {
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(true)
+        .width(60)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    let progress = Progress::with_options(
+        console,
+        LiveOptions {
+            refresh_per_second: 50.0,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        },
+    );
+    let id = progress.add_task("background", Some(10));
+    progress.start().unwrap();
+    progress.update(id, 7).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !buffer.contents().contains("7/10  70%") && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let output = buffer.contents();
+    progress.stop().unwrap();
+    assert!(
+        output.contains("7/10  70%"),
+        "auto-refresh did not observe task updates"
+    );
 }
 
 // =============================================================================
@@ -1238,4 +1376,81 @@ fn test_live_comprehensive_workflow() {
     }
 
     tracing::info!("Comprehensive workflow completed successfully");
+}
+
+#[test]
+fn test_nested_live_can_restart_as_root_and_restore_cursor() {
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(true)
+        .width(40)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    let options = LiveOptions {
+        auto_refresh: false,
+        redirect_stdout: false,
+        redirect_stderr: false,
+        ..LiveOptions::default()
+    };
+    let outer = Live::with_options(console.clone(), options.clone()).renderable(Text::new("outer"));
+    let inner = Live::with_options(console.clone(), options).renderable(Text::new("inner"));
+    outer.start(true).unwrap();
+    inner.start(true).unwrap();
+    inner.stop().unwrap();
+    outer.stop().unwrap();
+
+    buffer.clear();
+    inner.start(true).unwrap();
+    assert!(buffer.contents().contains("\x1b[?25l"));
+    inner.stop().unwrap();
+    let stopped = buffer.contents();
+    assert!(
+        stopped.contains("\x1b[?25h"),
+        "a formerly nested Live must restore the cursor when restarted as root"
+    );
+    console.print_plain("after stop");
+    assert_eq!(
+        buffer.contents().matches("inner").count(),
+        stopped.matches("inner").count(),
+        "stopped Live output must not remain attached to the console"
+    );
+}
+
+#[test]
+fn test_live_stop_wakes_a_slow_refresh_worker() {
+    // Cover both immediate stop (before the worker parks) and an already
+    // waiting worker. Neither shutdown should wait for its 60-second tick.
+    for settle in [Duration::ZERO, Duration::from_millis(20)] {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(true)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let live = Live::with_options(
+            console,
+            LiveOptions {
+                refresh_per_second: 1.0 / 60.0,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .renderable(Text::new("slow tick"));
+        live.start(false).unwrap();
+        thread::sleep(settle);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let stopper = thread::spawn(move || {
+            let result = live.stop();
+            let _ = sender.send(result);
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stopping Live waited for the refresh interval")
+            .unwrap();
+        stopper.join().expect("stop worker panicked");
+        assert!(buffer.contents().contains("\x1b[?25h"));
+    }
 }

@@ -126,8 +126,8 @@ pub use padding::{Padding, PaddingDimensions, RenderablePadding};
 pub use panel::Panel;
 pub use pretty::{Inspect, InspectOptions, Pretty, PrettyOptions, inspect};
 pub use progress::{
-    BarStyle, DownloadColumn, FileSizeColumn, ProgressBar, Spinner, TotalFileSizeColumn,
-    TransferSpeedColumn,
+    BarStyle, DownloadColumn, FileSizeColumn, Progress, ProgressBar, ProgressError, Spinner,
+    TaskId, TaskOptions, TaskSnapshot, TotalFileSizeColumn, TransferSpeedColumn,
 };
 pub use rule::Rule;
 pub use table::{Cell, Column, Row, Table, TableEntry, VerticalAlign};

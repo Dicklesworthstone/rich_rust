@@ -434,24 +434,72 @@ Panel::from_text("content").ascii()    // +-+
 ### Progress Bars
 
 ```rust
-let bar = ProgressBar::new()
-    .completed(75)
-    .total(100)
-    .width(40);
-
+let mut bar = ProgressBar::with_total(100).width(40);
+bar.update(75);
 console.print_renderable(&bar);
 ```
+
+### Multiple Progress Tasks
+
+`Progress` manages independent tasks in one live display. Cloned handles can be
+passed to worker threads; `advance` updates counts atomically. Unknown totals use
+an animated spinner until `set_total` or `finish_task` is called.
+
+```rust
+use rich_rust::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let progress = Progress::new(Console::new().shared());
+    let download = progress.add_task("Downloading", Some(100));
+    let scan = progress.add_task("Scanning", None);
+    progress.start()?;
+
+    let worker = progress.clone();
+    worker.advance(download, 40)?;
+    worker.advance(scan, 12)?;
+    progress.update(download, 100)?;
+    progress.finish_task(scan)?;
+    progress.stop()?;
+    Ok(())
+}
+```
+
+Task snapshots expose counts, active elapsed time, speed, and estimated remaining
+time. Tasks can be paused, resumed, hidden, reset, or removed. Dropping a worker
+handle leaves the shared display running; dropping the last handle stops it.
+By default, files and pipes receive one final snapshot on stop. Custom progress
+columns and iterator/file tracking adapters remain planned.
 
 ### Trees
 
 ```rust
-let mut root = TreeNode::new("Root");
-root.add_child(TreeNode::new("Child 1"));
-root.add_child(TreeNode::new("Child 2"));
-
-let tree = Tree::new(root);
+let tree = Tree::new(
+    TreeNode::new("Root")
+        .child(TreeNode::new("A long label that wraps at the console width"))
+        .child(TreeNode::new("Child 2\nAdditional detail")),
+);
 console.print_renderable(&tree);
 ```
+
+Tree labels wrap within their allotted width, retaining styles, hyperlinks, and
+ancestor guides on continuation lines. `tree.render_with_width(width)` provides
+the same bounded rendering when working directly with segments.
+
+### Responsive Padding and Alignment
+
+```rust
+let content = Panel::from_text("Ready\nWaiting for work").expand(false);
+let padded = Padding::from_renderable(content, (1, 2)).expand(false);
+let centered = Align::from_renderable(padded)
+    .center()
+    .vertical(VerticalAlignMethod::Middle)
+    .height(10);
+console.print_renderable(&centered);
+```
+
+These wrappers accept owned or borrowed renderables and render the child again
+at the available dimensions on every draw. Explicit heights constrain output;
+ordinary text can scroll beyond the terminal's current height.
 
 ### Live Updates
 
@@ -558,6 +606,9 @@ let syntax = Syntax::new(code, "rust")
 
 console.print_renderable(&syntax);
 ```
+
+Rust highlighting preserves nested block comments, quoted strings, and raw
+strings across lines, including when `line_range` starts inside a token.
 
 ### Markdown Rendering (requires `markdown` feature)
 
@@ -703,9 +754,9 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Markup (`[bold red]text[/]`), styles, colors, hyperlinks
 - Tables, panels, rules, trees, columns, padding, alignment
 - Terminal control renderable (`Control`) + control-code helpers
-- Progress bars & spinners
+- Progress bars, spinners, and shared multi-task progress displays (`Progress`)
 - Live updating / dynamic refresh (`Live`)
-- Layout engine (`Layout`)
+- Layout engine (`Layout`) with bounded integer allocation during narrow resizes
 - Logging handler integration (`RichLogger`)
 - HTML/SVG export (`Console::export_html` / `Console::export_svg`)
 - Syntax highlighting (feature `syntax`) (see `FEATURE_PARITY.md` for remaining parity gaps)

@@ -6,6 +6,9 @@
 //! 3. Parallel rendering operations are safe
 
 use rich_rust::prelude::*;
+use rich_rust::renderables::progress::{
+    Progress, ProgressError, TaskId, TaskOptions, TaskSnapshot,
+};
 use std::thread;
 
 // ============================================================================
@@ -75,6 +78,11 @@ fn test_renderable_types_are_send_sync() {
     assert_send_sync::<PaddingDimensions>();
     assert_send_sync::<VerticalAlign>();
     assert_send_sync::<ProgressBar>();
+    assert_send_sync::<Progress>();
+    assert_send_sync::<TaskId>();
+    assert_send_sync::<TaskOptions>();
+    assert_send_sync::<TaskSnapshot>();
+    assert_send_sync::<ProgressError>();
     assert_send_sync::<BarStyle>();
     assert_send_sync::<Spinner>();
     assert_send_sync::<Tree>();
@@ -275,6 +283,54 @@ fn test_concurrent_progress_bar_rendering() {
             .join()
             .expect("Thread panicked during concurrent progress bar rendering");
     }
+}
+
+#[test]
+fn test_progress_workers_share_atomic_task_updates_and_snapshots() {
+    use std::sync::{Arc, Barrier};
+
+    let console = Console::builder()
+        .force_terminal(false)
+        .width(60)
+        .file(Box::new(std::io::sink()))
+        .build()
+        .shared();
+    let progress = Progress::new(Arc::clone(&console));
+    let first = progress.add_task("shared work", Some(4000));
+    let second = progress.add_task("other task", None);
+    let barrier = Arc::new(Barrier::new(5));
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let progress = progress.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..1000 {
+                    progress.advance(first, 1).unwrap();
+                    progress.advance(second, 2).unwrap();
+                }
+            })
+        })
+        .collect();
+    barrier.wait();
+    for _ in 0..100 {
+        let tasks = progress.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].completed <= 4000);
+        assert!(tasks[1].completed <= 8000);
+        let segments =
+            rich_rust::renderables::Renderable::render(&progress, &console, &console.options());
+        assert!(!segments.is_empty());
+    }
+    for worker in workers {
+        worker.join().expect("progress worker panicked");
+    }
+    assert_eq!(progress.task(first).unwrap().completed, 4000);
+    assert_eq!(progress.task(second).unwrap().completed, 8000);
+    assert!(progress.task(first).unwrap().finished);
+    assert!(!progress.task(second).unwrap().finished);
+    progress.finish_task(second).unwrap();
+    assert!(progress.finished());
 }
 
 #[test]

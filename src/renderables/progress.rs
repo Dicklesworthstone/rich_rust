@@ -1,4 +1,4 @@
-//! Progress bar renderable.
+//! Progress bars and a thread-safe, multi-task live progress display.
 //!
 //! This module provides progress bar components for displaying task progress
 //! in the terminal with various styles and features.
@@ -6,10 +6,17 @@
 use crate::cells;
 use crate::console::{Console, ConsoleOptions};
 use crate::filesize::{self, SizeUnit, binary, binary_speed, decimal, decimal_speed};
+use crate::live::{Live, LiveOptions};
 use crate::renderables::Renderable;
 use crate::segment::Segment;
 use crate::style::Style;
-use crate::text::Text;
+use crate::sync::lock_recover;
+use crate::text::{OverflowMethod, Text};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Bar style variants for the progress bar.
@@ -832,6 +839,685 @@ impl Renderable for ProgressBar {
     }
 }
 
+/// A task identifier scoped to the [`Progress`] instance that allocated it.
+///
+/// Identifiers are never reused when tasks are removed or reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskId(u64);
+
+impl TaskId {
+    /// Return the numeric identifier for logging or application bookkeeping.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Initial state for a task, including delayed starts and unknown totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskOptions {
+    /// Expected work, or `None` for an indeterminate task.
+    pub total: Option<u64>,
+    /// Work already completed when the task is added or reset.
+    pub completed: u64,
+    /// Start the task's elapsed-time clock immediately.
+    pub start: bool,
+    /// Include the task in the display.
+    pub visible: bool,
+}
+
+impl Default for TaskOptions {
+    fn default() -> Self {
+        Self {
+            total: Some(100),
+            completed: 0,
+            start: true,
+            visible: true,
+        }
+    }
+}
+
+/// A consistent copy of a task's state at one instant.
+///
+/// Snapshots do not hold locks and may be inspected or rendered independently
+/// while worker threads keep updating the original task.
+#[derive(Debug, Clone)]
+pub struct TaskSnapshot {
+    pub id: TaskId,
+    pub description: Text,
+    pub total: Option<u64>,
+    pub completed: u64,
+    pub visible: bool,
+    pub started: bool,
+    pub running: bool,
+    pub finished: bool,
+    /// Active elapsed time; paused intervals are excluded and completion freezes it.
+    pub elapsed: Option<Duration>,
+    /// Estimated units per second over at most the last 30 active seconds.
+    pub speed: Option<f64>,
+    /// Estimated remaining time, or `None` without a total or enough samples.
+    pub time_remaining: Option<Duration>,
+}
+
+impl TaskSnapshot {
+    /// Completed percentage, clamped to 0–100. An empty task is complete.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn percentage(&self) -> f64 {
+        match self.total {
+            None => 0.0,
+            Some(0) => 100.0,
+            Some(total) => (self.completed as f64 / total as f64 * 100.0).min(100.0),
+        }
+    }
+
+    /// Work still required, saturating at zero when completion exceeds the total.
+    #[must_use]
+    pub fn remaining(&self) -> Option<u64> {
+        self.total.map(|total| total.saturating_sub(self.completed))
+    }
+}
+
+/// An invalid task update. Failed updates leave the task unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressError {
+    /// No task with this identifier exists in the display.
+    UnknownTask(TaskId),
+    /// Adding work would overflow the task's `u64` completed count.
+    CounterOverflow(TaskId),
+}
+
+impl fmt::Display for ProgressError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTask(id) => write!(formatter, "unknown progress task {id}"),
+            Self::CounterOverflow(id) => {
+                write!(formatter, "completed count overflow for task {id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProgressError {}
+
+const SPEED_ESTIMATE_PERIOD: Duration = Duration::from_secs(30);
+const MAX_PROGRESS_SAMPLES: usize = 1000;
+
+#[derive(Debug)]
+struct ProgressTask {
+    id: TaskId,
+    description: Text,
+    total: Option<u64>,
+    completed: u64,
+    visible: bool,
+    started: bool,
+    paused: bool,
+    active_since: Option<Instant>,
+    elapsed: Duration,
+    samples: VecDeque<(Duration, u64)>,
+}
+
+impl ProgressTask {
+    fn new(id: TaskId, description: Text, options: TaskOptions, now: Instant) -> Self {
+        let mut task = Self {
+            id,
+            description,
+            total: options.total,
+            completed: options.completed,
+            visible: options.visible,
+            started: options.start,
+            paused: !options.start,
+            active_since: None,
+            elapsed: Duration::ZERO,
+            samples: VecDeque::from([(Duration::ZERO, options.completed)]),
+        };
+        task.reconcile_clock(now);
+        task
+    }
+
+    fn finished(&self) -> bool {
+        self.total.is_some_and(|total| self.completed >= total)
+    }
+
+    fn elapsed_at(&self, now: Instant) -> Option<Duration> {
+        self.started.then(|| {
+            self.active_since.map_or(self.elapsed, |since| {
+                self.elapsed
+                    .saturating_add(now.saturating_duration_since(since))
+            })
+        })
+    }
+
+    fn pause_clock(&mut self, now: Instant) {
+        if let Some(since) = self.active_since.take() {
+            self.elapsed = self
+                .elapsed
+                .saturating_add(now.saturating_duration_since(since));
+        }
+    }
+
+    fn reconcile_clock(&mut self, now: Instant) {
+        if self.finished() || self.paused {
+            self.pause_clock(now);
+        } else if self.started && self.active_since.is_none() {
+            self.active_since = Some(now);
+        }
+    }
+
+    fn reset_samples(&mut self, now: Instant) {
+        self.samples.clear();
+        self.samples
+            .push_back((self.elapsed_at(now).unwrap_or_default(), self.completed));
+    }
+
+    fn set_completed(&mut self, completed: u64, now: Instant) {
+        let previous = self.completed;
+        self.completed = completed;
+        self.reconcile_clock(now);
+        if completed < previous || !self.started || self.paused {
+            self.reset_samples(now);
+        } else if completed > previous {
+            let elapsed = self.elapsed_at(now).unwrap_or_default();
+            self.samples.push_back((elapsed, completed));
+            let oldest = elapsed.saturating_sub(SPEED_ESTIMATE_PERIOD);
+            while self.samples.len() > MAX_PROGRESS_SAMPLES
+                || (self.samples.len() > 1
+                    && self.samples.front().is_some_and(|(time, _)| *time < oldest))
+            {
+                self.samples.pop_front();
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn snapshot_at(&self, now: Instant) -> TaskSnapshot {
+        let elapsed = self.elapsed_at(now);
+        let speed = elapsed.and_then(|elapsed| {
+            let oldest = elapsed.saturating_sub(SPEED_ESTIMATE_PERIOD);
+            let (first_time, first_completed) =
+                self.samples.iter().find(|(time, _)| *time >= oldest)?;
+            let seconds = elapsed.saturating_sub(*first_time).as_secs_f64();
+            let completed = self.completed.saturating_sub(*first_completed);
+            (seconds > 0.0 && completed > 0).then(|| completed as f64 / seconds)
+        });
+        let finished = self.finished();
+        let time_remaining = if finished {
+            Some(Duration::ZERO)
+        } else {
+            self.total.zip(speed).and_then(|(total, speed)| {
+                Duration::try_from_secs_f64(total.saturating_sub(self.completed) as f64 / speed)
+                    .ok()
+            })
+        };
+        TaskSnapshot {
+            id: self.id,
+            description: self.description.clone(),
+            total: self.total,
+            completed: self.completed,
+            visible: self.visible,
+            started: self.started,
+            running: self.active_since.is_some(),
+            finished,
+            elapsed,
+            speed,
+            time_remaining,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProgressState {
+    next_id: u64,
+    tasks: BTreeMap<TaskId, ProgressTask>,
+}
+
+impl ProgressState {
+    fn snapshots(&self) -> Vec<TaskSnapshot> {
+        let now = Instant::now();
+        self.tasks
+            .values()
+            .map(|task| task.snapshot_at(now))
+            .collect()
+    }
+}
+
+struct ProgressInner {
+    state: Arc<Mutex<ProgressState>>,
+    console: Arc<Console>,
+    live: Live,
+    lifecycle: Mutex<()>,
+    started: AtomicBool,
+    interactive: bool,
+    transient: bool,
+}
+
+impl ProgressInner {
+    fn stop(&self) -> io::Result<()> {
+        let _lifecycle = lock_recover(&self.lifecycle);
+        if !self.started.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.interactive {
+            self.live.stop()
+        } else {
+            if !self.transient {
+                let display = ProgressDisplay {
+                    tasks: lock_recover(&self.state).snapshots(),
+                };
+                self.console.print_renderable(&display);
+            }
+            Ok(())
+        }
+    }
+}
+
+impl Drop for ProgressInner {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+/// Manage independent tasks in one automatically refreshed progress display.
+///
+/// Clones share task state and the same display; dropping a worker's clone does
+/// not stop other workers. The last handle stops the display automatically.
+/// All task updates and snapshots are thread-safe. Rendering happens after the
+/// task lock is released, so workers can keep reporting progress during output.
+///
+/// Start and stop control the display, independently of each task's clock.
+/// For files, pipes, and dumb terminals, refreshes are silent and stopping emits
+/// one final snapshot (unless `LiveOptions::transient` is enabled).
+///
+/// ```rust
+/// use rich_rust::renderables::progress::Progress;
+/// use rich_rust::Console;
+///
+/// let progress = Progress::new(Console::new().shared());
+/// let download = progress.add_task("Downloading", Some(100));
+/// progress.start()?;
+/// progress.advance(download, 40)?;
+/// progress.update(download, 100)?;
+/// progress.stop()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone)]
+pub struct Progress {
+    inner: Arc<ProgressInner>,
+}
+
+impl Progress {
+    /// Create a progress display using default [`LiveOptions`].
+    #[must_use]
+    pub fn new(console: Arc<Console>) -> Self {
+        Self::with_options(console, LiveOptions::default())
+    }
+
+    /// Configure refresh frequency, transient output, and terminal behavior.
+    ///
+    /// # Panics
+    /// Panics if the refresh rate is nonpositive, nonfinite, or too small to
+    /// represent its refresh interval as a [`Duration`].
+    #[must_use]
+    pub fn with_options(console: Arc<Console>, options: LiveOptions) -> Self {
+        assert!(
+            options.refresh_per_second.is_finite()
+                && options.refresh_per_second > 0.0
+                && Duration::try_from_secs_f64(1.0 / options.refresh_per_second)
+                    .is_ok_and(|interval| !interval.is_zero()),
+            "refresh_per_second must describe a finite positive refresh interval"
+        );
+        let state = Arc::new(Mutex::new(ProgressState::default()));
+        let render_state = Arc::clone(&state);
+        let interactive = console.is_interactive();
+        let transient = options.transient || options.screen;
+        let live = Live::with_options(Arc::clone(&console), options).get_renderable(move || {
+            let tasks = lock_recover(&render_state).snapshots();
+            Box::new(ProgressDisplay { tasks })
+        });
+        Self {
+            inner: Arc::new(ProgressInner {
+                state,
+                console,
+                live,
+                lifecycle: Mutex::new(()),
+                started: AtomicBool::new(false),
+                interactive,
+                transient,
+            }),
+        }
+    }
+
+    /// Add a visible, immediately started task. `None` selects an animated spinner.
+    ///
+    /// Descriptions are plain text unless a styled [`Text`] is supplied.
+    ///
+    /// # Panics
+    /// Panics if this display has exhausted all `u64` task identifiers.
+    pub fn add_task(&self, description: impl Into<Text>, total: Option<u64>) -> TaskId {
+        self.add_task_with_options(
+            description,
+            TaskOptions {
+                total,
+                ..TaskOptions::default()
+            },
+        )
+    }
+
+    /// Add a task with an initial count, visibility, and optional delayed start.
+    ///
+    /// # Panics
+    /// Panics if this display has exhausted all `u64` task identifiers.
+    pub fn add_task_with_options(
+        &self,
+        description: impl Into<Text>,
+        options: TaskOptions,
+    ) -> TaskId {
+        let description = description.into();
+        let mut state = lock_recover(&self.inner.state);
+        let id = TaskId(state.next_id);
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .expect("progress task identifiers exhausted");
+        state.tasks.insert(
+            id,
+            ProgressTask::new(id, description, options, Instant::now()),
+        );
+        id
+    }
+
+    fn with_task_mut<T>(
+        &self,
+        id: TaskId,
+        update: impl FnOnce(&mut ProgressTask, Instant) -> Result<T, ProgressError>,
+    ) -> Result<T, ProgressError> {
+        let mut state = lock_recover(&self.inner.state);
+        let task = state
+            .tasks
+            .get_mut(&id)
+            .ok_or(ProgressError::UnknownTask(id))?;
+        update(task, Instant::now())
+    }
+
+    /// Set the completed count. Moving backwards discards the speed estimate.
+    /// Counts may exceed the total; the rendered percentage remains at 100%.
+    pub fn update(&self, id: TaskId, completed: u64) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            task.set_completed(completed, now);
+            Ok(())
+        })
+    }
+
+    /// Atomically add work without losing concurrent updates or overflowing.
+    pub fn advance(&self, id: TaskId, amount: u64) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            let completed = task
+                .completed
+                .checked_add(amount)
+                .ok_or(ProgressError::CounterOverflow(id))?;
+            task.set_completed(completed, now);
+            Ok(())
+        })
+    }
+
+    /// Change the total, including switching to or from an unknown total.
+    /// A changed total discards stale speed estimates and can reopen a finished task.
+    pub fn set_total(&self, id: TaskId, total: Option<u64>) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            if task.total != total {
+                task.total = total;
+                task.reconcile_clock(now);
+                task.reset_samples(now);
+            }
+            Ok(())
+        })
+    }
+
+    /// Change a task's plain or styled description.
+    pub fn set_description(
+        &self,
+        id: TaskId,
+        description: impl Into<Text>,
+    ) -> Result<(), ProgressError> {
+        let description = description.into();
+        self.with_task_mut(id, |task, _| {
+            task.description = description;
+            Ok(())
+        })
+    }
+
+    /// Hide or show a task without changing its work or timing.
+    pub fn set_visible(&self, id: TaskId, visible: bool) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, _| {
+            task.visible = visible;
+            Ok(())
+        })
+    }
+
+    /// Start a delayed task or resume a paused task, excluding time spent paused.
+    pub fn start_task(&self, id: TaskId) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            task.started = true;
+            task.paused = false;
+            task.reconcile_clock(now);
+            Ok(())
+        })
+    }
+
+    /// Pause a task's clock. The task remains visible and can still be updated.
+    pub fn stop_task(&self, id: TaskId) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            task.paused = true;
+            task.reconcile_clock(now);
+            Ok(())
+        })
+    }
+
+    /// Mark a task complete, including tasks whose total was unknown.
+    pub fn finish_task(&self, id: TaskId) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            let completed = task
+                .total
+                .map_or(task.completed, |total| total.max(task.completed));
+            task.total.get_or_insert(completed);
+            task.set_completed(completed, now);
+            Ok(())
+        })
+    }
+
+    /// Reset count and timing, retaining the task's identity, total, and visibility.
+    /// The task starts immediately after resetting.
+    pub fn reset(&self, id: TaskId) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            let options = TaskOptions {
+                total: task.total,
+                visible: task.visible,
+                ..TaskOptions::default()
+            };
+            *task = ProgressTask::new(id, task.description.clone(), options, now);
+            Ok(())
+        })
+    }
+
+    /// Reset an existing task with explicit state, retaining its description and ID.
+    pub fn reset_with_options(
+        &self,
+        id: TaskId,
+        options: TaskOptions,
+    ) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            *task = ProgressTask::new(id, task.description.clone(), options, now);
+            Ok(())
+        })
+    }
+
+    /// Remove a task and return its final snapshot. Its identifier is not reused.
+    pub fn remove_task(&self, id: TaskId) -> Result<TaskSnapshot, ProgressError> {
+        let task = lock_recover(&self.inner.state)
+            .tasks
+            .remove(&id)
+            .ok_or(ProgressError::UnknownTask(id))?;
+        Ok(task.snapshot_at(Instant::now()))
+    }
+
+    /// Read one task without exposing mutable shared state.
+    #[must_use]
+    pub fn task(&self, id: TaskId) -> Option<TaskSnapshot> {
+        lock_recover(&self.inner.state)
+            .tasks
+            .get(&id)
+            .map(|task| task.snapshot_at(Instant::now()))
+    }
+
+    /// Read all tasks at one instant, in creation order, including hidden tasks.
+    #[must_use]
+    pub fn tasks(&self) -> Vec<TaskSnapshot> {
+        lock_recover(&self.inner.state).snapshots()
+    }
+
+    /// Whether all tasks are complete. An empty display is finished.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        lock_recover(&self.inner.state)
+            .tasks
+            .values()
+            .all(ProgressTask::finished)
+    }
+
+    /// Access the console used by the live display.
+    #[must_use]
+    pub fn console(&self) -> &Arc<Console> {
+        &self.inner.console
+    }
+
+    /// Whether the display is active (independent of individual task clocks).
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        self.inner.started.load(Ordering::SeqCst)
+    }
+
+    /// Start rendering. Repeated starts are idempotent.
+    pub fn start(&self) -> io::Result<()> {
+        let _lifecycle = lock_recover(&self.inner.lifecycle);
+        if self.is_started() {
+            return Ok(());
+        }
+        if self.inner.interactive
+            && let Err(error) = self.inner.live.start(true)
+        {
+            let _ = self.inner.live.stop();
+            return Err(error);
+        }
+        self.inner.started.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Stop rendering, restoring terminal state or emitting the final pipe snapshot.
+    /// Repeated stops are idempotent. Task clocks are controlled separately.
+    pub fn stop(&self) -> io::Result<()> {
+        self.inner.stop()
+    }
+
+    /// Refresh an active interactive display. This is a no-op for files and pipes.
+    pub fn refresh(&self) -> io::Result<()> {
+        let _lifecycle = lock_recover(&self.inner.lifecycle);
+        if self.is_started() && self.inner.interactive {
+            self.inner.live.refresh()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct ProgressDisplay {
+    tasks: Vec<TaskSnapshot>,
+}
+
+impl ProgressDisplay {
+    fn render_row(task: &TaskSnapshot, width: usize) -> Vec<Segment<'static>> {
+        let description_lines = task.description.split_lines();
+        let mut description = Text::new(" ")
+            .join(description_lines.iter())
+            .expand_tabs(task.description.tab_size);
+        description.set_style(task.description.style().clone());
+        let status = task.total.map_or_else(
+            || task.completed.to_string(),
+            |total| format!("{}/{total} {:3.0}%", task.completed, task.percentage()),
+        );
+        let status_width = cells::cell_len(&status);
+        let description_width = description.cell_len().min(width / 3);
+        description.truncate(description_width, OverflowMethod::Ellipsis, false);
+        let mut row: Vec<_> = description
+            .render("")
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect();
+        let description_width = description.cell_len();
+        if description_width > 0 {
+            row.push(Segment::new(" ", None));
+        }
+        let bar_width = width
+            .saturating_sub(description_width)
+            .saturating_sub(status_width)
+            .saturating_sub(2);
+        if task.total.is_some() && bar_width >= 3 {
+            let mut bar = ProgressBar::new()
+                .width(bar_width)
+                .show_brackets(false)
+                .show_percentage(false);
+            bar.set_progress(task.percentage() / 100.0);
+            let mut bar_segments = bar.render(bar_width);
+            bar_segments.pop(); // The row supplies its own final newline.
+            row.extend(bar_segments);
+            row.push(Segment::new(" ", None));
+        } else if task.total.is_none() && bar_width > 0 {
+            let mut spinner =
+                Spinner::dots().style(Style::new().color_str("cyan").unwrap_or_default());
+            let ticks = task.elapsed.unwrap_or_default().as_millis() / 80;
+            spinner.frame_index =
+                usize::try_from(ticks % spinner.frames.len() as u128).unwrap_or(0);
+            row.push(spinner.render());
+            row.push(Segment::new(" ", None));
+        }
+        row.push(Segment::new(status, None));
+        let mut row = crate::segment::adjust_line_length(row, width, None, false);
+        row.push(Segment::line());
+        row
+    }
+}
+
+impl Renderable for ProgressDisplay {
+    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        if options.max_width == 0 {
+            return Vec::new();
+        }
+        self.tasks
+            .iter()
+            .filter(|task| task.visible)
+            .flat_map(|task| Self::render_row(task, options.max_width))
+            .collect()
+    }
+}
+
+impl Renderable for Progress {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        let display = ProgressDisplay {
+            tasks: self.tasks(),
+        };
+        display
+            .render(console, options)
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect()
+    }
+}
+
 /// Create an ASCII-style progress bar.
 #[must_use]
 pub fn ascii_bar() -> ProgressBar {
@@ -1189,6 +1875,292 @@ impl Default for TransferSpeedColumn {
 mod tests {
     use super::*;
     use crate::style::Attributes;
+
+    fn task_at(now: Instant, total: Option<u64>) -> ProgressTask {
+        ProgressTask::new(
+            TaskId(0),
+            Text::new("work"),
+            TaskOptions {
+                total,
+                ..TaskOptions::default()
+            },
+            now,
+        )
+    }
+
+    #[test]
+    fn test_progress_task_pauses_resumes_and_freezes_completion() {
+        let start = Instant::now();
+        let mut task = task_at(start, Some(100));
+        task.set_completed(20, start + Duration::from_secs(2));
+        let snapshot = task.snapshot_at(start + Duration::from_secs(2));
+        assert_eq!(snapshot.elapsed, Some(Duration::from_secs(2)));
+        assert_eq!(snapshot.speed, Some(10.0));
+        assert_eq!(snapshot.time_remaining, Some(Duration::from_secs(8)));
+
+        task.paused = true;
+        task.reconcile_clock(start + Duration::from_secs(3));
+        assert_eq!(
+            task.snapshot_at(start + Duration::from_secs(50)).elapsed,
+            Some(Duration::from_secs(3))
+        );
+        task.paused = false;
+        task.reconcile_clock(start + Duration::from_secs(50));
+        task.set_completed(100, start + Duration::from_secs(52));
+        let finished = task.snapshot_at(start + Duration::from_secs(100));
+        assert_eq!(finished.elapsed, Some(Duration::from_secs(5)));
+        assert!(finished.finished);
+        assert!(!finished.running);
+        assert_eq!(finished.time_remaining, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_progress_task_delayed_start_and_regression() {
+        let start = Instant::now();
+        let mut task = ProgressTask::new(
+            TaskId(1),
+            Text::new("queued"),
+            TaskOptions {
+                start: false,
+                completed: 25,
+                ..TaskOptions::default()
+            },
+            start,
+        );
+        assert_eq!(
+            task.snapshot_at(start + Duration::from_secs(100)).elapsed,
+            None
+        );
+        task.started = true;
+        task.paused = false;
+        task.reconcile_clock(start + Duration::from_secs(100));
+        task.set_completed(50, start + Duration::from_secs(105));
+        assert_eq!(
+            task.snapshot_at(start + Duration::from_secs(105)).speed,
+            Some(5.0)
+        );
+        task.set_completed(10, start + Duration::from_secs(106));
+        assert_eq!(
+            task.snapshot_at(start + Duration::from_secs(106)).speed,
+            None
+        );
+        task.set_completed(20, start + Duration::from_secs(108));
+        assert_eq!(
+            task.snapshot_at(start + Duration::from_secs(108)).speed,
+            Some(5.0)
+        );
+    }
+
+    #[test]
+    fn test_progress_samples_are_bounded_and_expire() {
+        let start = Instant::now();
+        let mut task = task_at(start, None);
+        for count in 1..=5000 {
+            task.set_completed(count, start + Duration::from_millis(count));
+        }
+        assert_eq!(task.samples.len(), MAX_PROGRESS_SAMPLES);
+        let snapshot = task.snapshot_at(start + Duration::from_secs(5));
+        assert!((snapshot.speed.unwrap() - 1000.0).abs() < 1e-8);
+        assert_eq!(snapshot.time_remaining, None);
+        assert!(!snapshot.finished);
+        assert_eq!(
+            task.snapshot_at(start + Duration::from_secs(36)).speed,
+            None
+        );
+    }
+
+    #[test]
+    fn test_progress_ids_reset_and_unknown_task_errors() {
+        let progress = Progress::new(Console::builder().force_terminal(false).build().shared());
+        let first = progress.add_task("first", Some(5));
+        let second = progress.add_task("second", None);
+        progress.update(first, 5).unwrap();
+        assert!(progress.task(first).unwrap().finished);
+        progress.reset(first).unwrap();
+        let reset = progress.task(first).unwrap();
+        assert_eq!(reset.completed, 0);
+        assert!(reset.running);
+        assert!(!reset.finished);
+        assert_eq!(reset.speed, None);
+        progress.remove_task(first).unwrap();
+        assert_eq!(
+            progress.advance(first, 1),
+            Err(ProgressError::UnknownTask(first))
+        );
+        let third = progress.add_task("third", Some(0));
+        assert!(third.value() > second.value());
+        assert_eq!(
+            progress
+                .tasks()
+                .iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+        assert!(!progress.finished());
+        progress.finish_task(second).unwrap();
+        assert!(progress.finished());
+    }
+
+    #[test]
+    fn test_progress_total_changes_reopen_and_overflow_is_atomic() {
+        let progress = Progress::new(Console::builder().force_terminal(false).build().shared());
+        let id = progress.add_task("work", Some(10));
+        progress.update(id, 10).unwrap();
+        progress.set_total(id, Some(20)).unwrap();
+        let reopened = progress.task(id).unwrap();
+        assert!(!reopened.finished);
+        assert!(reopened.running);
+        assert_eq!(reopened.speed, None);
+        progress.update(id, 25).unwrap();
+        progress.finish_task(id).unwrap();
+        let overcomplete = progress.task(id).unwrap();
+        assert_eq!(overcomplete.total, Some(20));
+        assert_eq!(overcomplete.completed, 25);
+        progress.set_total(id, None).unwrap();
+        assert_eq!(progress.task(id).unwrap().time_remaining, None);
+        progress.update(id, u64::MAX).unwrap();
+        assert_eq!(
+            progress.advance(id, 1),
+            Err(ProgressError::CounterOverflow(id))
+        );
+        assert_eq!(progress.task(id).unwrap().completed, u64::MAX);
+    }
+
+    #[test]
+    fn test_progress_render_bounds_styles_visibility_and_animation() {
+        let now = Instant::now();
+        let mut task = task_at(now, None);
+        task.description = Text::new("下载界面\nsecond line");
+        task.description.set_style(
+            Style::new()
+                .bold()
+                .color_str("red")
+                .unwrap()
+                .link("https://example.com/task"),
+        );
+        task.description.stylize(0, 2, Style::new().underline());
+        let early = task.snapshot_at(now);
+        let late = task.snapshot_at(now + Duration::from_millis(160));
+        let first: String = ProgressDisplay::render_row(&early, 40)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        let next: String = ProgressDisplay::render_row(&late, 40)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_ne!(
+            first, next,
+            "indeterminate tasks must animate without updates"
+        );
+        task.paused = true;
+        task.reconcile_clock(now + Duration::from_millis(160));
+        let paused = task.snapshot_at(now + Duration::from_secs(50));
+        let paused_line: String = ProgressDisplay::render_row(&paused, 40)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(
+            paused_line, next,
+            "pausing must freeze the current spinner frame"
+        );
+        for width in 1..=45 {
+            let segments = ProgressDisplay::render_row(&late, width);
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.lines().count(), 1);
+            assert!(
+                cells::cell_len(plain.trim_end_matches('\n')) <= width,
+                "width={width}, {plain:?}"
+            );
+        }
+        assert!(
+            ProgressDisplay::render_row(&late, 40)
+                .iter()
+                .any(|segment| {
+                    segment.text.contains('下')
+                        && segment.style.as_ref().is_some_and(|style| {
+                            style
+                                .attributes
+                                .contains(Attributes::BOLD | Attributes::UNDERLINE)
+                                && style.color == task.description.style().color
+                                && style.link.as_deref() == Some("https://example.com/task")
+                        })
+                })
+        );
+
+        let console = Console::new();
+        let mut hidden = late.clone();
+        hidden.visible = false;
+        let display = ProgressDisplay {
+            tasks: vec![hidden],
+        };
+        assert_eq!(
+            display.render(&console, &console.options()),
+            Vec::<Segment<'_>>::new()
+        );
+    }
+
+    #[test]
+    fn test_progress_snapshot_changes_do_not_mutate_shared_tasks() {
+        let progress = Progress::new(Console::builder().force_terminal(false).build().shared());
+        let id = progress.add_task("original", Some(10));
+        let mut snapshot = progress.task(id).unwrap();
+        snapshot.description.append(" changed");
+        snapshot.completed = 999;
+        let current = progress.task(id).unwrap();
+        assert_eq!(current.description.plain(), "original");
+        assert_eq!(current.completed, 0);
+        progress.set_description(id, "renamed").unwrap();
+        progress.set_visible(id, false).unwrap();
+        progress.stop_task(id).unwrap();
+        let paused = progress.task(id).unwrap();
+        assert_eq!(paused.description.plain(), "renamed");
+        assert!(!paused.visible);
+        assert!(!paused.running);
+        progress.start_task(id).unwrap();
+        assert!(progress.task(id).unwrap().running);
+    }
+
+    #[test]
+    fn test_progress_render_releases_task_lock_before_output() {
+        type SharedProgressState = Arc<Mutex<ProgressState>>;
+        struct InspectWriter {
+            state: Arc<Mutex<Option<SharedProgressState>>>,
+            inspected: Arc<AtomicBool>,
+        }
+        impl io::Write for InspectWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(state) = lock_recover(&self.state).as_ref() {
+                    assert!(state.try_lock().is_ok(), "task state held during output");
+                    self.inspected.store(true, Ordering::SeqCst);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let state = Arc::new(Mutex::new(None));
+        let inspected = Arc::new(AtomicBool::new(false));
+        let console = Console::builder()
+            .force_terminal(false)
+            .file(Box::new(InspectWriter {
+                state: Arc::clone(&state),
+                inspected: Arc::clone(&inspected),
+            }))
+            .build()
+            .shared();
+        let progress = Progress::new(console);
+        *lock_recover(&state) = Some(Arc::clone(&progress.inner.state));
+        progress.add_task("work", Some(1));
+        progress.start().unwrap();
+        progress.stop().unwrap();
+        assert!(inspected.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn test_progress_bar_new() {

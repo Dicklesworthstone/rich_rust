@@ -159,24 +159,23 @@ fn main() {
     }
 
     // ========================================================================
-    // Multiple Progress Bars (simulating concurrent tasks)
+    // Multiple Tasks Sharing One Progress Manager
     // ========================================================================
     println!("=== Multiple Progress Bars ===\n");
 
-    let tasks = [
-        ("Task 1", 0.90),
-        ("Task 2", 0.65),
-        ("Task 3", 0.30),
-        ("Task 4", 0.10),
-    ];
-
-    for (name, progress) in tasks {
-        let mut task_progress = ProgressBar::new().width(25).description(name);
-        task_progress.set_progress(progress);
-        for seg in task_progress.render(width) {
-            print!("{}", seg.text);
-        }
+    let progress = Progress::new(Console::new().shared());
+    for (name, completed) in [
+        ("Task 1", 90),
+        ("Task 2", 65),
+        ("Task 3", 30),
+        ("Task 4", 10),
+    ] {
+        let task = progress.add_task(name, Some(100));
+        progress.update(task, completed).expect("task exists");
     }
+    let discovery = progress.add_task("Discovering files", None);
+    progress.advance(discovery, 12).expect("task exists");
+    console.print_renderable(&progress);
 
     // ========================================================================
     // Spinners

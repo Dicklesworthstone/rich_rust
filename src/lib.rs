@@ -215,10 +215,11 @@ pub mod prelude {
     pub use crate::renderables::{
         Align, AlignLines, AlignMethod, BarStyle, Cell, Column, Columns, Constrain, Control,
         DownloadColumn, Emoji, FileSizeColumn, Inspect, InspectOptions, Layout, LayoutSplitter,
-        Padding, PaddingDimensions, Panel, Pretty, PrettyOptions, ProgressBar, Region,
-        RenderableAlign, RenderablePadding, Row, Rule, Spinner, Table, TableEntry,
-        TotalFileSizeColumn, Traceback, TracebackFrame, TransferSpeedColumn, Tree, TreeGuides,
-        TreeNode, VerticalAlign, VerticalAlignMethod, align_text, inspect, print_exception,
+        Padding, PaddingDimensions, Panel, Pretty, PrettyOptions, Progress, ProgressBar,
+        ProgressError, Region, RenderableAlign, RenderablePadding, Row, Rule, Spinner, Table,
+        TableEntry, TaskId, TaskOptions, TaskSnapshot, TotalFileSizeColumn, Traceback,
+        TracebackFrame, TransferSpeedColumn, Tree, TreeGuides, TreeNode, VerticalAlign,
+        VerticalAlignMethod, align_text, inspect, print_exception,
     };
     pub use crate::segment::{
         ControlCode, ControlType, Segment, escape_control_codes, strip_control_codes,

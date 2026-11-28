@@ -242,8 +242,9 @@ impl Live {
             return Ok(());
         }
 
-        if !self.inner.console.set_live(&self.inner) {
-            self.inner.nested.store(true, Ordering::SeqCst);
+        let nested = !self.inner.console.set_live(&self.inner);
+        self.inner.nested.store(nested, Ordering::SeqCst);
+        if nested {
             return Ok(());
         }
 
@@ -526,9 +527,14 @@ impl LiveInner {
     }
 
     fn start_refresh_thread(self: &Arc<Self>) {
-        if self.refresh_stop.load(Ordering::Relaxed) {
-            self.refresh_stop.store(false, Ordering::Relaxed);
+        // Publish the thread handle before a stop can try to wake/join it.
+        // Keeping this lock through shutdown also prevents a restart from
+        // clearing the old worker's stop flag before that worker exits.
+        let mut refresh_thread = lock_recover(&self.refresh_thread);
+        if refresh_thread.is_some() {
+            return;
         }
+        self.refresh_stop.store(false, Ordering::Relaxed);
 
         let inner = Arc::clone(self);
         let interval = {
@@ -539,19 +545,23 @@ impl LiveInner {
 
         let handle = thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                thread::sleep(interval);
+                // An unpark token is retained if stop runs immediately before
+                // this wait, so shutdown cannot lose its wakeup.
+                thread::park_timeout(interval);
                 if !stop.load(Ordering::Relaxed) {
                     let _ = inner.refresh_display();
                 }
             }
         });
 
-        *lock_recover(&self.refresh_thread) = Some(handle);
+        *refresh_thread = Some(handle);
     }
 
     fn stop_refresh_thread(&self) {
+        let mut refresh_thread = lock_recover(&self.refresh_thread);
         self.refresh_stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = lock_recover(&self.refresh_thread).take() {
+        if let Some(handle) = refresh_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }

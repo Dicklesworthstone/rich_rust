@@ -45,7 +45,7 @@ This document is the source of truth. If code or docs change, update this file, 
 | ANSI | ANSI decode (`rich.ansi` / `Text.from_ansi`) | Implemented | `src/ansi.rs`, `src/text.rs`, `src/live.rs` | Conformance fixtures: `text/from_ansi_basic`, `text/from_ansi_osc8_link`. Live proxy writer buffers by line and decodes ANSI (FileProxy parity). |
 | Emoji | Emoji code replacement (`:smile:`) | Implemented | `src/emoji.rs`, `src/console.rs` | Unit tests + Python fixture conformance |
 | Theme | Theme + named styles (`rule.line`, `[warning]`) | Implemented | `src/theme.rs`, `src/console.rs` | Unit tests + Python fixture conformance (`text/theme_named_style`) |
-| Text | Styled spans, wrapping | Implemented | `src/text.rs` | E2E + property tests |
+| Text | Styled spans, wrapping | Implemented | `src/text.rs` | E2E + property tests. Renderable text and strings honor allocated width, overflow, and justification; explicit heights clip while normal output scrolls. Right/center padding preserves base styles and span overrides. |
 | Measurement | Min/max width protocol | Implemented | `src/measure.rs` | Unit + property tests |
 | Unicode width | CJK/emoji width | Implemented | `src/cells.rs` | Unit + regression tests |
 | Terminal detection | Color + width detection | Implemented | `src/terminal.rs` | Regression tests |
@@ -59,12 +59,13 @@ This document is the source of truth. If code or docs change, update this file, 
 | Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | E2E and golden tests cover tables. Grid and row tests cover implicit columns, ragged rows, styled cells, collapsed gutters, expansion, multiline alignment, and no-wrap overflow. Nested renderables receive the column width and the active console. Tests cover resizing, blank lines, style spans, and nested tables. |
 | Panel | Panels with titles, subtitles, and nested renderables | Implemented | `src/renderables/panel.rs` | `tests/e2e_panel.rs` covers rendering children at the available interior width and height through the enclosing console. |
 | Rule | Horizontal rules | Implemented | `src/renderables/rule.rs` | E2E + golden tests |
-| Tree | Hierarchical trees | Implemented | `src/renderables/tree.rs` | E2E + golden tests |
+| Tree | Hierarchical trees | Partial | `src/renderables/tree.rs` | Golden and inline tests cover width-aware labels, explicit blank lines, styled links, icons, collapsed nodes, and ancestor continuation guides. Wrapping expectations include Python Rich 13.9.4 reference output. Arbitrary renderables as node labels remain planned. |
 | Progress | Progress bars + spinners | Implemented | `src/renderables/progress.rs` | E2E + golden tests |
-| Columns | Multi-column layout | Implemented | `src/renderables/columns.rs` | Golden tests |
+| Progress | Multi-task progress manager | Partial | `Progress`, `TaskId`, `TaskOptions`, `TaskSnapshot` | Shared worker handles, atomic counts, snapshots, delayed starts, pause/resume, reset/removal, visibility, unknown totals, bounded speed samples, and Live integration. Inline tests plus `tests/e2e_live.rs` and `tests/thread_safety.rs` cover timing, concurrency, lifecycle, and pipe output. Custom columns/fields and iterator/file adapters remain planned. |
+| Columns | Multi-column layout | Partial | `src/renderables/columns.rs` | Golden tests cover text entries. Arbitrary renderable entries and preserved multiline cell layout remain planned. |
 | Emoji | Emoji renderable | Implemented | `src/renderables/emoji.rs` | Unit tests |
-| Padding | Padding | Implemented | `src/renderables/padding.rs` | Golden tests |
-| Align | Alignment | Implemented | `src/renderables/align.rs` | Golden tests |
+| Padding | Padding | Implemented | `src/renderables/padding.rs` | Golden tests and inline responsive-composition tests. `Padding::from_renderable` accepts owned/borrowed children, forwards the active console and reduced dimensions, and preserves styles and explicit blank rows. |
+| Align | Alignment | Implemented | `src/renderables/align.rs` | Golden and inline tests cover responsive child rendering, multiline block alignment, vertical placement, optional fill, and explicit size bounds. |
 | Constrain | Constrain renderable width (`rich.constrain`) | Implemented | `src/renderables/constrain.rs` | Python fixture conformance: `constrain/rule_width_10`, `constrain/none_passthrough`. |
 | Control | Terminal control renderable + control-code helpers (`rich.control`) | Implemented | `src/renderables/control.rs`, `src/segment.rs`, `src/console.rs` | Python fixture conformance: `control/clear`, `control/move_to_column_offset`, `control/title`. Includes `strip_control_codes` and `escape_control_codes`. |
 | Pretty / Inspect | Debug-based pretty printing + type inspection | Implemented | `src/renderables/pretty.rs` | Unit tests + snapshots in `src/renderables/snapshots/` |
@@ -74,6 +75,18 @@ This document is the source of truth. If code or docs change, update this file, 
 | JSON | JSON pretty-print | Implemented | `src/renderables/json.rs` (feature `json`) | Python fixture conformance covers `json/basic`, `json/nested`, `json/compact_indent_none`, `json/indent_tab`, `json/bools_null`, `json/ensure_ascii`. Supports Python Rich compatible options: `indent: None|int|str`, `sort_keys`, `ensure_ascii`, `highlight`, plus `from_data` constructor parity. |
 
 ---
+
+Markdown's nested quote/list regressions in `tests/e2e_markdown.rs` cover restored
+outer quote context, ordered marker widths, styled links, and available-width
+accounting for contained code, tables, and rules. The tests check structure and
+content preservation using this crate's established visual conventions.
+
+Syntax's default Rust compatibility scanner preserves nested block-comment,
+quoted-string, and raw-string state across source lines and seeds that state
+before rendering an excerpt. Character literals cannot accidentally open a
+multiline string. Inline regressions check source preservation, lexical styles,
+CRLF, Unicode, raw delimiters, and repeated rendering. The established palette
+and ANSI fixtures remain unchanged; this does not imply complete Pygments parity.
 
 ## Output / Export
 
@@ -89,8 +102,8 @@ This document is the source of truth. If code or docs change, update this file, 
 
 | Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
-| Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs` | Nested Live supported; stdout/stderr can be redirected process-wide in interactive terminals (see `LiveOptions.redirect_stdout` / `redirect_stderr`). |
-| Layout | Layout engine | Implemented | `src/renderables/layout.rs` | Ratio-based row/column splits with named lookups. |
+| Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs` | Nested Live supported; stdout/stderr can be redirected process-wide in interactive terminals (see `LiveOptions.redirect_stdout` / `redirect_stderr`). E2E tests cover nested-to-root restart cleanup and interruptible shutdown at long refresh intervals. |
+| Layout | Layout engine | Implemented | `src/renderables/layout.rs` | Ratio-based row/column splits with named lookups. Integer allocation freezes binding minimums and carries fractional remainders without exceeding the viewport. Regression tests exercise four-pane narrow resizes, fixed sizes, and extreme ratios/minimums. Infeasible minimums are clipped to the available region. |
 | Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` implements the `log` crate; optional `RichTracingLayer` via `tracing` feature. |
 
 ---
