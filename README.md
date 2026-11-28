@@ -318,6 +318,17 @@ table.add_row_cells(["status", "active"]);
 console.print_renderable(&table);
 ```
 
+For a borderless label/value layout, use a grid. Both table constructors create
+unnamed columns when a row supplies more cells than the table currently has.
+
+```rust
+let grid = Table::grid()
+    .padding(1, 0)
+    .with_row_cells(["Version", "1.0.0"])
+    .with_row_cells(["Status", "active"]);
+console.print_renderable(&grid);
+```
+
 ### 4. Create a Panel
 
 ```rust

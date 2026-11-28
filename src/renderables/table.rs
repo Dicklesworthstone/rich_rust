@@ -392,7 +392,7 @@ pub struct Table {
     /// Minimum width.
     min_width: Option<usize>,
     /// Box style.
-    box_style: &'static BoxChars,
+    box_style: Option<&'static BoxChars>,
     /// Force ASCII boxes.
     safe_box: Option<bool>,
     /// Cell padding (horizontal, vertical).
@@ -442,7 +442,7 @@ impl Default for Table {
             caption: None,
             width: None,
             min_width: None,
-            box_style: &HEAVY_HEAD,
+            box_style: Some(&HEAVY_HEAD),
             safe_box: None,
             padding: (1, 0),
             collapse_padding: false,
@@ -473,6 +473,23 @@ impl Table {
         Self::default()
     }
 
+    /// Create a borderless grid with no header or outer padding.
+    ///
+    /// Rows create columns as needed. Set horizontal padding to leave a gutter
+    /// between columns, for example when positioning labels next to values.
+    #[must_use]
+    pub fn grid() -> Self {
+        Self {
+            box_style: None,
+            show_header: false,
+            show_edge: false,
+            padding: (0, 0),
+            pad_edge: false,
+            collapse_padding: true,
+            ..Self::default()
+        }
+    }
+
     /// Add a column to the table.
     pub fn add_column(&mut self, column: Column) {
         self.columns.push(column);
@@ -497,27 +514,32 @@ impl Table {
         self
     }
 
-    /// Add a row to the table.
+    /// Add a row, creating unnamed columns for any extra cells.
     pub fn add_row(&mut self, row: Row) {
+        if row.cells.len() > self.columns.len() {
+            self.columns.resize_with(row.cells.len(), Column::default);
+        }
         self.rows.push(row);
     }
 
     /// Add multiple rows to the table.
     pub fn add_rows(&mut self, rows: impl IntoIterator<Item = Row>) {
-        self.rows.extend(rows);
+        for row in rows {
+            self.add_row(row);
+        }
     }
 
     /// Add a row (builder pattern).
     #[must_use]
     pub fn with_row(mut self, row: Row) -> Self {
-        self.rows.push(row);
+        self.add_row(row);
         self
     }
 
     /// Add multiple rows (builder pattern).
     #[must_use]
     pub fn with_rows(mut self, rows: impl IntoIterator<Item = Row>) -> Self {
-        self.rows.extend(rows);
+        self.add_rows(rows);
         self
     }
 
@@ -528,7 +550,7 @@ impl Table {
     /// [`Table::add_row_markup`] if you want markup parsing.
     pub fn add_row_cells<T: Into<Cell>>(&mut self, cells: impl IntoIterator<Item = T>) {
         let cells: Vec<Cell> = cells.into_iter().map(Into::into).collect();
-        self.rows.push(Row::new(cells));
+        self.add_row(Row::new(cells));
     }
 
     /// Add a row from cell values (builder pattern).
@@ -555,7 +577,7 @@ impl Table {
             .into_iter()
             .map(|s| Cell::from_markup(s.as_ref()))
             .collect();
-        self.rows.push(Row::new(cells));
+        self.add_row(Row::new(cells));
     }
 
     /// Add a row from markup strings (builder pattern).
@@ -596,14 +618,14 @@ impl Table {
     /// Set the box style.
     #[must_use]
     pub fn box_style(mut self, style: &'static BoxChars) -> Self {
-        self.box_style = style;
+        self.box_style = Some(style);
         self
     }
 
     /// Use ASCII boxes.
     #[must_use]
     pub fn ascii(mut self) -> Self {
-        self.box_style = &ASCII;
+        self.box_style = Some(&ASCII);
         self.safe_box = Some(true);
         self
     }
@@ -728,13 +750,34 @@ impl Table {
     }
 
     /// Get the effective box characters.
-    fn effective_box(&self) -> &'static BoxChars {
-        let safe = self.safe_box.unwrap_or(false);
-        if safe && !self.box_style.ascii {
+    fn effective_box(&self) -> Option<&'static BoxChars> {
+        let style = self.box_style?;
+        Some(if self.safe_box.unwrap_or(false) && !style.ascii {
             &ASCII
         } else {
-            self.box_style
-        }
+            style
+        })
+    }
+
+    fn column_padding(&self, index: usize, count: usize) -> (bool, bool) {
+        let left = if index == 0 {
+            self.pad_edge
+        } else {
+            !self.collapse_padding
+        };
+        (left, index + 1 < count || self.pad_edge)
+    }
+
+    fn width_overhead(&self, count: usize) -> usize {
+        let gaps = count.saturating_sub(1);
+        let borders = if self.box_style.is_some() {
+            gaps + 2 * usize::from(self.show_edge)
+        } else {
+            0
+        };
+        let padding =
+            gaps * (1 + usize::from(!self.collapse_padding)) + 2 * usize::from(self.pad_edge);
+        borders + padding * self.padding.0
     }
 
     /// Calculate column widths.
@@ -747,19 +790,7 @@ impl Table {
         let base_max_width = self.width.unwrap_or(max_width).min(max_width);
 
         // Calculate overhead (borders + padding)
-        let border_width = if self.show_edge { 2 } else { 0 };
-        let separator_width = if num_cols > 1 {
-            if self.collapse_padding {
-                num_cols - 1
-            } else {
-                (num_cols - 1) * (1 + self.padding.0 * 2)
-            }
-        } else {
-            0
-        };
-        let edge_padding = if self.pad_edge { self.padding.0 * 2 } else { 0 };
-
-        let overhead = border_width + separator_width + edge_padding;
+        let overhead = self.width_overhead(num_cols);
         let available = base_max_width.saturating_sub(overhead);
 
         // Calculate natural widths for each column
@@ -769,8 +800,14 @@ impl Table {
             .enumerate()
             .map(|(i, col)| {
                 // Get max width from header, footer, and all cells
-                let mut max_w = col.header_width();
-                max_w = max_w.max(col.footer_width());
+                let mut max_w = if self.show_header {
+                    col.header_width()
+                } else {
+                    0
+                };
+                if self.show_footer {
+                    max_w = max_w.max(col.footer_width());
+                }
 
                 for row in &self.rows {
                     if let Some(cell) = row.cells.get(i) {
@@ -998,8 +1035,10 @@ impl Table {
         }
 
         // Top border
-        if self.show_edge {
-            let top = self.build_separator(box_chars, &widths, RowLevel::Top);
+        if self.show_edge
+            && let Some(chars) = box_chars
+        {
+            let top = self.build_separator(chars, &widths, RowLevel::Top);
             segments.push(Segment::new(top, Some(self.border_style.clone())));
             segments.push(Segment::line());
         }
@@ -1055,9 +1094,11 @@ impl Table {
             }
 
             // Header separator
-            let sep = self.build_separator(box_chars, &widths, RowLevel::HeadRow);
-            segments.push(Segment::new(sep, Some(self.border_style.clone())));
-            segments.push(Segment::line());
+            if let Some(chars) = box_chars {
+                let sep = self.build_separator(chars, &widths, RowLevel::HeadRow);
+                segments.push(Segment::new(sep, Some(self.border_style.clone())));
+                segments.push(Segment::line());
+            }
         }
 
         // Data rows
@@ -1133,8 +1174,11 @@ impl Table {
             }
 
             // Row separator (if show_lines or end_section)
-            if (self.show_lines || row.end_section) && !is_last {
-                let sep = self.build_separator(box_chars, &widths, RowLevel::Row);
+            if (self.show_lines || row.end_section)
+                && !is_last
+                && let Some(chars) = box_chars
+            {
+                let sep = self.build_separator(chars, &widths, RowLevel::Row);
                 segments.push(Segment::new(sep, Some(self.border_style.clone())));
                 segments.push(Segment::line());
             }
@@ -1143,9 +1187,11 @@ impl Table {
         // Footer
         if self.show_footer && !self.columns.is_empty() {
             // Footer separator
-            let sep = self.build_separator(box_chars, &widths, RowLevel::FootRow);
-            segments.push(Segment::new(sep, Some(self.border_style.clone())));
-            segments.push(Segment::line());
+            if let Some(chars) = box_chars {
+                let sep = self.build_separator(chars, &widths, RowLevel::FootRow);
+                segments.push(Segment::new(sep, Some(self.border_style.clone())));
+                segments.push(Segment::line());
+            }
 
             let footer_cells: Vec<&Text> = self.columns.iter().map(|c| &c.footer).collect();
             let footer_styles: Vec<&Style> = self.columns.iter().map(|c| &c.footer_style).collect();
@@ -1185,8 +1231,10 @@ impl Table {
         }
 
         // Bottom border
-        if self.show_edge {
-            let bottom = self.build_separator(box_chars, &widths, RowLevel::Bottom);
+        if self.show_edge
+            && let Some(chars) = box_chars
+        {
+            let bottom = self.build_separator(chars, &widths, RowLevel::Bottom);
             segments.push(Segment::new(bottom, Some(self.border_style.clone())));
             segments.push(Segment::line());
         }
@@ -1220,15 +1268,9 @@ impl Table {
             result.push(left);
         }
 
-        let last_idx = widths.len().saturating_sub(1);
-
         for (i, &width) in widths.iter().enumerate() {
             // Left padding
-            let pad_left = if self.collapse_padding {
-                self.pad_edge && i == 0
-            } else {
-                self.pad_edge || i > 0
-            };
+            let (pad_left, pad_right) = self.column_padding(i, widths.len());
             if pad_left {
                 for _ in 0..self.padding.0 {
                     result.push(mid);
@@ -1241,11 +1283,6 @@ impl Table {
             }
 
             // Right padding
-            let pad_right = if self.collapse_padding {
-                self.pad_edge && i == last_idx
-            } else {
-                self.pad_edge || i < widths.len() - 1
-            };
             if pad_right {
                 for _ in 0..self.padding.0 {
                     result.push(mid);
@@ -1267,26 +1304,14 @@ impl Table {
 
     /// Calculate total row width.
     fn total_row_width(&self, widths: &[usize]) -> usize {
-        let content: usize = widths.iter().sum();
-        let separators = if widths.len() > 1 {
-            if self.collapse_padding {
-                widths.len() - 1
-            } else {
-                (widths.len() - 1) * (1 + self.padding.0 * 2)
-            }
-        } else {
-            0
-        };
-        let edge_padding = if self.pad_edge { self.padding.0 * 2 } else { 0 };
-        let edges = if self.show_edge { 2 } else { 0 };
-        content + separators + edge_padding + edges
+        widths.iter().sum::<usize>() + self.width_overhead(widths.len())
     }
 
     /// Render a row's content.
     #[allow(clippy::too_many_arguments)]
     fn render_row_content(
         &self,
-        box_chars: &BoxChars,
+        box_chars: Option<&BoxChars>,
         widths: &[usize],
         cells: &[&Text],
         cell_styles: &[&Style],
@@ -1296,11 +1321,10 @@ impl Table {
     ) -> Vec<Segment<'static>> {
         let mut segments = Vec::new();
         let pad_str = " ".repeat(self.padding.0);
-        let last_idx = widths.len().saturating_sub(1);
-        let cell_chars = match row_level {
-            RowLevel::HeadRow => &box_chars.head,
-            _ => &box_chars.foot,
-        };
+        let cell_chars = box_chars.map(|chars| match row_level {
+            RowLevel::HeadRow => &chars.head,
+            _ => &chars.foot,
+        });
 
         // Prepare cell content (split into lines)
         let mut row_cells_lines: Vec<Vec<Vec<Segment<'static>>>> = Vec::with_capacity(widths.len());
@@ -1366,9 +1390,11 @@ impl Table {
 
         for h in 0..max_height {
             // Left edge
-            if self.show_edge {
+            if self.show_edge
+                && let Some(chars) = cell_chars
+            {
                 segments.push(Segment::new(
-                    cell_chars[0].to_string(),
+                    chars[0].to_string(),
                     Some(self.border_style.clone()),
                 ));
             }
@@ -1385,11 +1411,7 @@ impl Table {
                 combined_style = combined_style.combine(cells[i].style());
 
                 // Left padding
-                let pad_left = if self.collapse_padding {
-                    self.pad_edge && i == 0
-                } else {
-                    self.pad_edge || i > 0
-                };
+                let (pad_left, pad_right) = self.column_padding(i, widths.len());
                 if pad_left {
                     segments.push(Segment::new(pad_str.clone(), Some(combined_style.clone())));
                 }
@@ -1407,28 +1429,27 @@ impl Table {
                 }
 
                 // Right padding
-                let pad_right = if self.collapse_padding {
-                    self.pad_edge && i == last_idx
-                } else {
-                    self.pad_edge || i < widths.len() - 1
-                };
                 if pad_right {
                     segments.push(Segment::new(pad_str.clone(), Some(combined_style)));
                 }
 
                 // Cell divider
-                if i < widths.len() - 1 {
+                if i < widths.len() - 1
+                    && let Some(chars) = cell_chars
+                {
                     segments.push(Segment::new(
-                        cell_chars[2].to_string(),
+                        chars[2].to_string(),
                         Some(self.border_style.clone()),
                     ));
                 }
             }
 
             // Right edge
-            if self.show_edge {
+            if self.show_edge
+                && let Some(chars) = cell_chars
+            {
                 segments.push(Segment::new(
-                    cell_chars[3].to_string(),
+                    chars[3].to_string(),
                     Some(self.border_style.clone()),
                 ));
             }
@@ -1444,7 +1465,7 @@ impl Table {
     #[allow(clippy::too_many_arguments)]
     fn render_leading_lines(
         &self,
-        box_chars: &BoxChars,
+        box_chars: Option<&BoxChars>,
         widths: &[usize],
         row_style: &Style,
         cell_styles: &[&Style],
@@ -1602,6 +1623,42 @@ mod tests {
         table.add_row_cells(["Bob", "25"]);
 
         assert_eq!(table.rows.len(), 2);
+    }
+
+    #[test]
+    fn grid_grows_with_ragged_rows_and_pads_earlier_rows() {
+        let mut grid = Table::grid()
+            .padding(1, 0)
+            .with_row_cells(["A"])
+            .with_row(Row::new(vec![Cell::new("BB"), Cell::new("12")]));
+        grid.add_rows([Row::new(vec![
+            Cell::new("C"),
+            Cell::new("3"),
+            Cell::from_markup("[bold]Z[/]"),
+        ])]);
+
+        assert_eq!(grid.render_plain(80), "A      \nBB 12  \nC  3  Z\n");
+        assert!(grid.render(80).iter().any(|seg| {
+            seg.text == "Z"
+                && seg
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+        }));
+    }
+
+    #[test]
+    fn grid_only_measures_visible_cells_and_has_no_border_in_safe_mode() {
+        let grid = Table::grid()
+            .safe_box(true)
+            .with_column(Column::new("invisible header").footer("invisible footer"))
+            .with_row_markup(["[bold]x[/]", "y"]);
+        assert_eq!(grid.render_plain(40), "xy\n");
+        let headed = grid.show_header(true).show_footer(true);
+        let output = headed.render_plain(40);
+        assert_eq!(output.lines().count(), 3);
+        assert!(output.contains("invisible header"));
+        assert!(output.contains("invisible footer"));
     }
 
     #[test]

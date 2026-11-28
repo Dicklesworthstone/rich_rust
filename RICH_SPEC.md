@@ -1519,6 +1519,11 @@ impl Box {
 
 > Source: `rich/table.py` (1006 lines)
 
+Rows can introduce unnamed columns. Missing cells in shorter rows render as
+empty cells. `Table::grid()` starts with no box, header, footer, or padding.
+With symmetric horizontal padding, a grid leaves one gutter between adjacent
+columns and no space at either outer edge by default.
+
 ### 9.1 Table Data Structures
 
 ```rust

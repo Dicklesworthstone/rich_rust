@@ -56,7 +56,7 @@ This document is the source of truth. If code or docs change, update this file, 
 
 | Renderable | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
-| Table | Auto-sizing tables | Implemented | `src/renderables/table.rs` | E2E + golden tests |
+| Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | E2E and golden tests cover tables. Grid tests cover implicit columns, ragged rows, styled cells, collapsed gutters, and hidden headers and footers. |
 | Panel | Panels with titles/subtitles | Implemented | `src/renderables/panel.rs` | E2E + golden tests |
 | Rule | Horizontal rules | Implemented | `src/renderables/rule.rs` | E2E + golden tests |
 | Tree | Hierarchical trees | Implemented | `src/renderables/tree.rs` | E2E + golden tests |
