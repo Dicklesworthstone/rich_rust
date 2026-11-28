@@ -115,14 +115,14 @@ pub mod traceback;
 pub mod tree;
 
 // Re-export commonly used types
-pub use align::{Align, AlignLines, AlignMethod, VerticalAlignMethod, align_text};
+pub use align::{Align, AlignLines, AlignMethod, RenderableAlign, VerticalAlignMethod, align_text};
 pub use columns::Columns;
 pub use constrain::Constrain;
 pub use control::Control;
 pub use emoji::{Emoji, NoEmoji};
 pub use group::{Group, group};
 pub use layout::{Layout, LayoutSplitter, Region};
-pub use padding::{Padding, PaddingDimensions};
+pub use padding::{Padding, PaddingDimensions, RenderablePadding};
 pub use panel::Panel;
 pub use pretty::{Inspect, InspectOptions, Pretty, PrettyOptions, inspect};
 pub use progress::{
@@ -154,7 +154,8 @@ impl Renderable for str {
         // Apply Console highlighter when enabled (parity with Python Rich's default string pipeline).
         console.apply_highlighter_to_text(options, &mut text);
 
-        text.render("")
+        text.tab_size = console.tab_size();
+        <Text as Renderable>::render(&text, console, options)
             .into_iter()
             .map(Segment::into_owned)
             .collect()

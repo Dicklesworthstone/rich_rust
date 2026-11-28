@@ -377,12 +377,20 @@ impl<'a> Panel<'a> {
         }
 
         if panel_width == 1 {
-            let body_rows = content_lines.len().saturating_add(pad_top).saturating_add(pad_bottom);
+            let body_rows = content_lines
+                .len()
+                .saturating_add(pad_top)
+                .saturating_add(pad_bottom);
             let edges = std::iter::once(box_chars.top[0])
                 .chain(std::iter::repeat_n(box_chars.head[0], body_rows))
                 .chain(std::iter::once(box_chars.bottom[0]));
             return edges
-                .flat_map(|edge| [Segment::new(edge.to_string(), Some(self.border_style.clone())), Segment::line()])
+                .flat_map(|edge| {
+                    [
+                        Segment::new(edge.to_string(), Some(self.border_style.clone())),
+                        Segment::line(),
+                    ]
+                })
                 .collect();
         }
 
@@ -598,7 +606,11 @@ impl<'a> Panel<'a> {
     }
 
     /// Render the bottom border with optional subtitle.
-    fn render_bottom_border(&self, box_chars: &BoxChars, inner_width: usize) -> Vec<Segment<'static>> {
+    fn render_bottom_border(
+        &self,
+        box_chars: &BoxChars,
+        inner_width: usize,
+    ) -> Vec<Segment<'static>> {
         let mut segments = Vec::new();
 
         if let Some(subtitle) = &self.subtitle {
@@ -724,7 +736,10 @@ impl Renderable for Panel<'_> {
 impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
     fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
         let frame = &self.frame;
-        let width = frame.width.unwrap_or(options.max_width).min(options.max_width);
+        let width = frame
+            .width
+            .unwrap_or(options.max_width)
+            .min(options.max_width);
         let inner_width = width.saturating_sub(2);
         let child_width = inner_width
             .saturating_sub(frame.padding.left)
@@ -739,8 +754,8 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
         let mut child_options = options.update_width(child_width);
         child_options.min_width = child_options.min_width.min(child_width);
         child_options.height = height.map(interior_height);
-        child_options.max_height = interior_height(options.max_height)
-            .min(child_options.height.unwrap_or(usize::MAX));
+        child_options.max_height =
+            interior_height(options.max_height).min(child_options.height.unwrap_or(usize::MAX));
 
         if child_width == 0 || child_options.height == Some(0) {
             return frame.render_lines(options.max_width, height, console.safe_box(), Vec::new());

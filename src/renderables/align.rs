@@ -17,8 +17,9 @@
 
 use crate::cells::cell_len;
 use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
-use crate::segment::Segment;
+use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 
 /// Horizontal alignment method.
@@ -58,7 +59,45 @@ pub struct Align<'a> {
     pad_style: Style,
 }
 
+/// A renderable aligned within the current console's available rectangle.
+#[derive(Debug, Clone)]
+pub struct RenderableAlign<'a, R> {
+    frame: Align<'a>,
+    child: R,
+    vertical: VerticalAlignMethod,
+    height: Option<usize>,
+    pad: bool,
+}
+
 impl<'a> Align<'a> {
+    /// Align an owned or borrowed child using the available width on every draw.
+    ///
+    /// ```
+    /// use rich_rust::renderables::{Align, Panel, VerticalAlignMethod};
+    /// let centered = Align::from_renderable(Panel::from_text("Ready").expand(false))
+    ///     .center()
+    ///     .vertical(VerticalAlignMethod::Middle)
+    ///     .height(8);
+    /// # rich_rust::Console::new().print_renderable(&centered);
+    /// ```
+    #[must_use]
+    pub fn from_renderable<R: Renderable>(child: R) -> RenderableAlign<'a, R> {
+        Self::new(Vec::new(), usize::MAX).with_renderable(child)
+    }
+
+    /// Replace pre-rendered segments with a child that is rendered on every draw.
+    #[must_use]
+    pub fn with_renderable<R: Renderable>(mut self, child: R) -> RenderableAlign<'a, R> {
+        self.content.clear();
+        RenderableAlign {
+            frame: self,
+            child,
+            vertical: VerticalAlignMethod::Top,
+            height: None,
+            pad: true,
+        }
+    }
+
     /// Create a new Align wrapper for single-line content.
     #[must_use]
     pub fn new(content: impl IntoIterator<Item = Segment<'a>>, width: usize) -> Self {
@@ -171,13 +210,174 @@ impl<'a> Align<'a> {
 }
 
 impl Renderable for Align<'_> {
-    fn render<'b>(&'b self, _console: &Console, _options: &ConsoleOptions) -> Vec<Segment<'b>> {
-        // Since Align consumes self in render(), we need to clone it if we want to implement Renderable for &Align
-        // But Renderable takes &self.
-        // Align::render(self).
-        // Align is cheap to clone (Vec<Segment> might be expensive if deep).
-        // Ideally Align::render should take &self.
-        self.clone().render().into_iter().collect()
+    fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+        let mut frame = self.clone();
+        frame.width = frame.width.min(options.max_width);
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if frame.width == 0 || height == 0 {
+            return Vec::new();
+        }
+        frame.content = adjust_line_length(frame.content, frame.width, None, false);
+        frame.render()
+    }
+}
+
+impl<R> RenderableAlign<'_, R> {
+    /// Set the horizontal alignment.
+    #[must_use]
+    pub fn method(mut self, method: AlignMethod) -> Self {
+        self.frame.method = method;
+        self
+    }
+
+    /// Align the child's block to the left.
+    #[must_use]
+    pub fn left(self) -> Self {
+        self.method(AlignMethod::Left)
+    }
+
+    /// Center the child's block horizontally.
+    #[must_use]
+    pub fn center(self) -> Self {
+        self.method(AlignMethod::Center)
+    }
+
+    /// Align the child's block to the right.
+    #[must_use]
+    pub fn right(self) -> Self {
+        self.method(AlignMethod::Right)
+    }
+
+    /// Set the vertical placement within the available height.
+    #[must_use]
+    pub fn vertical(mut self, vertical: VerticalAlignMethod) -> Self {
+        self.vertical = vertical;
+        self
+    }
+
+    /// Limit the aligned canvas width to this many terminal cells.
+    #[must_use]
+    pub fn width(mut self, width: usize) -> Self {
+        self.frame.width = width;
+        self
+    }
+
+    /// Set an aligned canvas height, bounded by the parent's available height.
+    #[must_use]
+    pub fn height(mut self, height: usize) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    /// Set the fill style. Child styles are combined over this base style.
+    #[must_use]
+    pub fn pad_style(mut self, style: Style) -> Self {
+        self.frame.pad_style = style;
+        self
+    }
+
+    /// Set whether to fill trailing space and vertical blank rows with spaces.
+    #[must_use]
+    pub fn pad(mut self, pad: bool) -> Self {
+        self.pad = pad;
+        self
+    }
+}
+
+impl<R: Renderable> Renderable for RenderableAlign<'_, R> {
+    fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+        let width = self.frame.width.min(options.max_width);
+        let max_height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = self
+            .height
+            .or(options.height)
+            .map(|height| height.min(max_height));
+        let max_height = height.unwrap_or(max_height);
+        if width == 0 || max_height == 0 {
+            return Vec::new();
+        }
+        let mut child_options = options.update_width(width);
+        child_options.size.width = width;
+        child_options.size.height = child_options.size.height.min(max_height);
+        // Render natural content height before adding vertical space. Children
+        // still receive the height budget, so they cannot overflow their parent.
+        child_options.height = None;
+        child_options.max_height = options.max_height.min(max_height);
+        let mut lines = split_lines(self.child.render(console, &child_options).into_iter());
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        lines.truncate(max_height);
+        let block_width = lines
+            .iter()
+            .map(|line| line_length(line))
+            .max()
+            .unwrap_or(0)
+            .min(width);
+        let excess_width = width - block_width;
+        let left = match self.frame.method {
+            AlignMethod::Left => 0,
+            AlignMethod::Center => excess_width / 2,
+            AlignMethod::Right => excess_width,
+        };
+        let right = if self.pad { excess_width - left } else { 0 };
+        let height = height.unwrap_or(lines.len());
+        let excess_height = height - lines.len();
+        let top = match self.vertical {
+            VerticalAlignMethod::Top => 0,
+            VerticalAlignMethod::Middle => excess_height / 2,
+            VerticalAlignMethod::Bottom => excess_height,
+        };
+        let mut segments = Vec::new();
+        let mut content_lines = lines.into_iter();
+        for row in 0..height {
+            if row > 0 {
+                segments.push(Segment::line());
+            }
+            if row < top || row >= height - (excess_height - top) {
+                if self.pad {
+                    segments.push(Segment::new(
+                        " ".repeat(width),
+                        Some(self.frame.pad_style.clone()),
+                    ));
+                }
+                continue;
+            }
+            if left > 0 {
+                segments.push(Segment::new(
+                    " ".repeat(left),
+                    Some(self.frame.pad_style.clone()),
+                ));
+            }
+            let line = content_lines.next().unwrap_or_default();
+            let mut line =
+                adjust_line_length(line, block_width, Some(self.frame.pad_style.clone()), true);
+            for segment in line.iter_mut().filter(|segment| !segment.is_control()) {
+                segment.style = Some(match segment.style.take() {
+                    Some(style) => self.frame.pad_style.combine(&style),
+                    None => self.frame.pad_style.clone(),
+                });
+            }
+            segments.extend(line);
+            if right > 0 {
+                segments.push(Segment::new(
+                    " ".repeat(right),
+                    Some(self.frame.pad_style.clone()),
+                ));
+            }
+        }
+        segments
+    }
+}
+
+impl<R: RichMeasure> RichMeasure for RenderableAlign<'_, R> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        let options = options.update_width(self.frame.width.min(options.max_width));
+        Measurement::get(console, &options, Some(&self.child))
     }
 }
 
@@ -260,8 +460,22 @@ impl<'a> AlignLines<'a> {
 }
 
 impl Renderable for AlignLines<'_> {
-    fn render<'b>(&'b self, _console: &Console, _options: &ConsoleOptions) -> Vec<Segment<'b>> {
-        let lines = self.clone().render();
+    fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+        let mut frame = self.clone();
+        frame.width = frame.width.min(options.max_width);
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if frame.width == 0 || height == 0 {
+            return Vec::new();
+        }
+        frame.lines.truncate(height);
+        frame.lines = frame
+            .lines
+            .into_iter()
+            .map(|line| adjust_line_length(line, frame.width, None, false))
+            .collect();
+        let lines = frame.render();
         let mut result = Vec::new();
         for (i, line) in lines.into_iter().enumerate() {
             if i > 0 {
@@ -302,6 +516,168 @@ pub fn align_text(text: &str, width: usize, method: AlignMethod) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_renderable_align_centers_a_panel_in_both_dimensions() {
+        use crate::renderables::Panel;
+
+        let panel = Panel::from_text("ok").padding(0).expand(false);
+        let aligned = Align::from_renderable(panel)
+            .center()
+            .vertical(VerticalAlignMethod::Middle)
+            .height(5);
+        let console = Console::builder().safe_box(true).build();
+        for width in [12, 20] {
+            let segments =
+                Renderable::render(&aligned, &console, &console.options().update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            let side = " ".repeat((width - 4) / 2);
+            assert_eq!(
+                plain.split('\n').collect::<Vec<_>>(),
+                [
+                    " ".repeat(width),
+                    format!("{side}+--+{side}"),
+                    format!("{side}|ok|{side}"),
+                    format!("{side}+--+{side}"),
+                    " ".repeat(width),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn test_renderable_align_places_multiline_text_as_one_block() {
+        use crate::text::Text;
+
+        let console = Console::builder().width(8).build();
+        let aligned = Align::from_renderable(Text::new("abcd\nx")).center();
+        let segments = Renderable::render(&aligned, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        // Expected block alignment from Python Rich 13.9.4 Align.center.
+        assert_eq!(plain, "  abcd  \n  x     ");
+        let unpadded = aligned.pad(false);
+        let segments = Renderable::render(&unpadded, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "  abcd\n  x   ");
+    }
+
+    #[test]
+    fn test_renderable_align_does_not_clip_scrolling_output() {
+        use crate::text::Text;
+
+        let console = Console::builder().width(3).height(2).build();
+        let aligned = Align::from_renderable(Text::new("a\nb\nc")).center();
+        let segments = Renderable::render(&aligned, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, " a \n b \n c ");
+    }
+
+    #[test]
+    fn test_renderable_align_preserves_styles_and_parent_height_limit() {
+        use crate::text::Text;
+
+        let mut text = Text::new("界");
+        text.stylize(0, 1, Style::new().bold().link("https://example.com"));
+        let background = Style::parse("on blue").unwrap();
+        let aligned = Align::from_renderable(text)
+            .right()
+            .vertical(VerticalAlignMethod::Bottom)
+            .height(100)
+            .pad_style(background.clone());
+        let console = Console::new();
+        let options = console.options().update_dimensions(6, 3);
+        let segments = Renderable::render(&aligned, &console, &options);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "      \n      \n    界");
+        let style = segments
+            .iter()
+            .find(|segment| segment.text == "界")
+            .unwrap()
+            .style
+            .as_ref()
+            .unwrap();
+        assert_eq!(style.link.as_deref(), Some("https://example.com"));
+        assert_eq!(style.bgcolor, background.bgcolor);
+        assert!(style.attributes.contains(crate::style::Attributes::BOLD));
+    }
+
+    #[test]
+    fn test_renderable_align_propagates_options_without_forcing_child_height() {
+        struct Probe;
+        impl Renderable for Probe {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert!(console.safe_box());
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.max_width, 6);
+                assert_eq!(options.max_height, 4);
+                assert_eq!(options.height, None);
+                vec![Segment::new("done", None), Segment::line()]
+            }
+        }
+        let console = Console::builder().markup(false).safe_box(true).build();
+        let aligned = Align::from_renderable(Probe).width(6).height(4);
+        let segments = Renderable::render(&aligned, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "done  \n      \n      \n      ");
+    }
+
+    #[test]
+    fn test_align_zero_dimensions_do_not_render_child() {
+        struct NeverRender;
+        impl Renderable for NeverRender {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("zero-sized alignment must not render its child");
+            }
+        }
+        let console = Console::new();
+        let aligned = Align::from_renderable(NeverRender);
+        assert_eq!(
+            Renderable::render(&aligned, &console, &console.options().update_width(0)),
+            Vec::<Segment<'_>>::new()
+        );
+        assert_eq!(
+            Renderable::render(&aligned, &console, &console.options().update_height(0)),
+            Vec::<Segment<'_>>::new()
+        );
+    }
+
+    #[test]
+    fn test_segment_align_wrappers_obey_parent_width_and_height() {
+        let console = Console::new();
+        let options = console.options().update_dimensions(3, 1);
+        let aligned = Align::from_str("界界", 80);
+        let segments = Renderable::render(&aligned, &console, &options);
+        assert_eq!(line_length(&segments), 3);
+        let aligned_lines = AlignLines::new(vec![vec![Segment::new("abcdef", None)]; 3], 80);
+        let segments = Renderable::render(&aligned_lines, &console, &options);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "abc");
+    }
 
     #[test]
     fn test_align_method_default() {

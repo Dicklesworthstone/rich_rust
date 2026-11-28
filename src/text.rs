@@ -835,27 +835,23 @@ impl Text {
 
         let padding = width - current_width;
 
-        match align {
-            JustifyMethod::Left | JustifyMethod::Default => {
-                self.append(&" ".repeat(padding));
+        let (left, right) = match align {
+            JustifyMethod::Right => (padding, 0),
+            JustifyMethod::Center => (padding / 2, padding - padding / 2),
+            // Full justification of a single line currently pads on the right.
+            JustifyMethod::Left | JustifyMethod::Default | JustifyMethod::Full => (0, padding),
+        };
+        if left > 0 {
+            // Modify the existing text so its base style and rendering options
+            // survive alignment along with the shifted span styles.
+            self.plain.insert_str(0, &" ".repeat(left));
+            self.length += left;
+            for span in &mut self.spans {
+                *span = span.move_right(left, self.length);
             }
-            JustifyMethod::Right => {
-                let mut new_text = Self::new(" ".repeat(padding));
-                new_text.append_text(self);
-                *self = new_text;
-            }
-            JustifyMethod::Center => {
-                let left_pad = padding / 2;
-                let right_pad = padding - left_pad;
-                let mut new_text = Self::new(" ".repeat(left_pad));
-                new_text.append_text(self);
-                new_text.append(&" ".repeat(right_pad));
-                *self = new_text;
-            }
-            JustifyMethod::Full => {
-                // Full justify doesn't make sense for single text, just right-pad
-                self.append(&" ".repeat(padding));
-            }
+        }
+        if right > 0 {
+            self.append(&" ".repeat(right));
         }
     }
 
@@ -1183,8 +1179,49 @@ impl Text {
 }
 
 impl Renderable for Text {
-    fn render<'a>(&'a self, _console: &Console, _options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.render("")
+    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        let width = options.max_width;
+        // max_height describes the viewport even for scrolling output. Only an
+        // explicit height allocates a bounded region and permits clipping.
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+
+        let justify = options.justify.unwrap_or(self.justify);
+        if !self.plain.contains(['\n', '\t'])
+            && self.cell_len() <= width
+            && matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
+        {
+            return self.render("");
+        }
+
+        let mut text = self.clone();
+        text.justify = justify;
+        text.overflow = options.overflow.unwrap_or(self.overflow);
+        text.no_wrap = options.no_wrap.unwrap_or(self.no_wrap);
+        let mut lines = text.wrap(width);
+        lines.truncate(height);
+
+        let mut segments = Vec::new();
+        for (index, mut line) in lines.into_iter().enumerate() {
+            // no_wrap still crops/ellipsizes when requested. A wide character
+            // that cannot fit a single-cell line is also handled here.
+            line.truncate(width, text.overflow, false);
+            if matches!(
+                justify,
+                JustifyMethod::Center | JustifyMethod::Right | JustifyMethod::Full
+            ) {
+                line.pad(width, justify);
+            }
+            if index > 0 {
+                segments.push(Segment::line());
+            }
+            segments.extend(line.render("").into_iter().map(Segment::into_owned));
+        }
+        segments
     }
 }
 
@@ -1232,6 +1269,136 @@ impl From<String> for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_renderable_text_wraps_with_styles_and_preserves_blank_lines() {
+        let console = Console::builder().width(4).build();
+        let mut text = Text::new("abcdef\n\nxy\n");
+        text.stylize(0, 6, Style::new().bold().link("https://example.com"));
+        let segments = Renderable::render(&text, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "abcd\nef\n\nxy\n");
+        for segment in segments
+            .iter()
+            .filter(|segment| segment.text.contains(['a', 'e']))
+        {
+            let style = segment.style.as_ref().unwrap();
+            assert_eq!(style.link.as_deref(), Some("https://example.com"));
+            assert!(style.attributes.contains(crate::style::Attributes::BOLD));
+        }
+    }
+
+    #[test]
+    fn test_renderable_text_respects_overflow_and_justification() {
+        let console = Console::builder().width(5).build();
+        let text = Text::new("abcdefgh");
+        let mut options = console.options();
+        options.no_wrap = Some(true);
+        options.overflow = Some(OverflowMethod::Ellipsis);
+        let plain = |segments: Vec<Segment<'_>>| {
+            segments
+                .into_iter()
+                .map(|segment| segment.text.into_owned())
+                .collect::<String>()
+        };
+        assert_eq!(
+            plain(Renderable::render(&text, &console, &options)),
+            "ab..."
+        );
+        options.overflow = Some(OverflowMethod::Ignore);
+        assert_eq!(
+            plain(Renderable::render(&text, &console, &options)),
+            "abcdefgh"
+        );
+
+        options.justify = Some(JustifyMethod::Right);
+        let short = Text::new("界");
+        assert_eq!(
+            plain(Renderable::render(&short, &console, &options)),
+            "   界"
+        );
+        assert_eq!(
+            Renderable::render(&text, &console, &options.update_width(0)),
+            Vec::<Segment<'_>>::new()
+        );
+        assert_eq!(
+            Renderable::render(&text, &console, &options.update_height(0)),
+            Vec::<Segment<'_>>::new()
+        );
+    }
+
+    #[test]
+    fn test_renderable_justification_preserves_base_style_and_span_overrides() {
+        let console = Console::builder().width(6).build();
+        let base = Style::parse("bold red")
+            .unwrap()
+            .link("https://example.com");
+        let override_style = Style::parse("not bold blue").unwrap();
+        for justify in [JustifyMethod::Right, JustifyMethod::Center] {
+            let mut text = Text::styled("AB", base.clone());
+            text.stylize(1, 2, override_style.clone());
+            let mut options = console.options();
+            options.justify = Some(justify);
+            let segments = Renderable::render(&text, &console, &options);
+            let first = segments
+                .iter()
+                .find(|segment| segment.text.contains('A'))
+                .unwrap();
+            let second = segments
+                .iter()
+                .find(|segment| segment.text.contains('B'))
+                .unwrap();
+            assert_eq!(first.style.as_ref(), Some(&base));
+            assert_eq!(second.style, Some(base.combine(&override_style)));
+            assert_eq!(segments.iter().map(Segment::cell_length).sum::<usize>(), 6);
+
+            text.no_wrap = true;
+            text.overflow = OverflowMethod::Ellipsis;
+            text.end = "!".to_string();
+            text.tab_size = 3;
+            text.pad(6, justify);
+            assert_eq!(text.style(), &base);
+            assert!(text.no_wrap);
+            assert_eq!(text.overflow, OverflowMethod::Ellipsis);
+            assert_eq!(text.end, "!");
+            assert_eq!(text.tab_size, 3);
+        }
+    }
+
+    #[test]
+    fn test_text_inside_layout_wraps_instead_of_losing_content() {
+        use crate::renderables::Layout;
+        let console = Console::builder().width(4).height(3).build();
+        let layout = Layout::from_renderable(Text::new("abcdefghij"));
+        let segments = Renderable::render(&layout, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "abcd\nefgh\nij  ");
+    }
+
+    #[test]
+    fn test_renderable_text_scrolls_unless_height_is_explicit() {
+        let console = Console::builder().width(4).height(2).build();
+        let text = Text::new("a\nb\nc");
+        let options = console.options();
+        let segments = Renderable::render(&text, &console, &options);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "a\nb\nc");
+        let segments = Renderable::render(&text, &console, &options.update_height(2));
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "a\nb");
+    }
 
     #[test]
     fn test_text_new() {

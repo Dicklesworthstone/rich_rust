@@ -712,7 +712,7 @@ mod tests {
             for width in 0..=24 {
                 let rendered = tree.render_with_width(width);
                 if width == 0 {
-                    assert!(rendered.is_empty());
+                    assert_eq!(rendered, Vec::<Segment<'_>>::new());
                 } else {
                     for line in crate::segment::split_lines(rendered.into_iter()) {
                         assert!(line.iter().map(Segment::cell_length).sum::<usize>() <= width);
@@ -741,7 +741,7 @@ mod tests {
                 .collapsed(),
         )
         .hide_root();
-        assert!(hidden.render().is_empty());
+        assert_eq!(hidden.render(), Vec::<Segment<'_>>::new());
     }
 
     #[test]

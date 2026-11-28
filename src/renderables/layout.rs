@@ -980,7 +980,7 @@ mod tests {
                 let options = console.options().update_dimensions(size, size);
                 let rendered = layout.render(&console, &options);
                 if size == 0 {
-                    assert!(rendered.is_empty());
+                    assert_eq!(rendered, Vec::<Segment<'_>>::new());
                     continue;
                 }
                 let lines = split_lines(rendered.into_iter());

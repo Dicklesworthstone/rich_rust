@@ -340,7 +340,7 @@ impl<T: Into<Text>> From<T> for Cell {
 #[derive(Clone)]
 pub enum TableEntry {
     /// Text with an optional cell-specific style.
-    Text(Cell),
+    Text(Box<Cell>),
     /// An owned renderable shared when the table is cloned.
     Renderable(Arc<dyn Renderable + Send + Sync>),
 }
@@ -355,7 +355,7 @@ impl TableEntry {
 
 impl<T: Into<Cell>> From<T> for TableEntry {
     fn from(value: T) -> Self {
-        Self::Text(value.into())
+        Self::Text(Box::new(value.into()))
     }
 }
 
@@ -574,7 +574,7 @@ impl Table {
     /// Add a row, creating unnamed columns for any extra cells.
     pub fn add_row(&mut self, row: Row) {
         self.add_row_entries(Row {
-            cells: row.cells.into_iter().map(TableEntry::Text).collect(),
+            cells: row.cells.into_iter().map(TableEntry::from).collect(),
             style: row.style,
             end_section: row.end_section,
         });
@@ -620,7 +620,10 @@ impl Table {
 
     /// Add a row from cell values (builder pattern).
     #[must_use]
-    pub fn with_row_cells<T: Into<TableEntry>>(mut self, cells: impl IntoIterator<Item = T>) -> Self {
+    pub fn with_row_cells<T: Into<TableEntry>>(
+        mut self,
+        cells: impl IntoIterator<Item = T>,
+    ) -> Self {
         self.add_row_cells(cells);
         self
     }
@@ -813,11 +816,7 @@ impl Table {
     /// Get the effective box characters.
     fn effective_box(&self, safe: bool) -> Option<&'static BoxChars> {
         let style = self.box_style?;
-        Some(if safe && !style.ascii {
-            &ASCII
-        } else {
-            style
-        })
+        Some(if safe && !style.ascii { &ASCII } else { style })
     }
 
     fn column_padding(&self, index: usize, count: usize) -> (bool, bool) {
@@ -1488,7 +1487,10 @@ impl Table {
                     VerticalAlign::Middle => slack / 2,
                     VerticalAlign::Bottom => slack,
                 };
-                if let Some(line) = h.checked_sub(offset).and_then(|index| cell_lines.get(index)) {
+                if let Some(line) = h
+                    .checked_sub(offset)
+                    .and_then(|index| cell_lines.get(index))
+                {
                     segments.extend(line.iter().cloned());
                 } else {
                     // Empty line (padding for shorter cells)
@@ -1977,7 +1979,6 @@ mod tests {
         assert_eq!(cell_len(line), 12);
     }
 
-
     #[test]
     fn expansion_assigns_every_spare_cell_once() {
         for ratio in [None, Some(1), Some(usize::MAX)] {
@@ -1993,7 +1994,10 @@ mod tests {
                 let widths = grid.calculate_widths(width);
                 assert_eq!(widths.iter().sum::<usize>(), width);
                 assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
-                assert_eq!(cell_len(grid.render_plain(width).trim_end_matches('\n')), width);
+                assert_eq!(
+                    cell_len(grid.render_plain(width).trim_end_matches('\n')),
+                    width
+                );
             }
         }
     }
@@ -2043,7 +2047,12 @@ mod tests {
     #[test]
     fn no_wrap_honors_ellipsis_and_explicit_line_breaks() {
         let grid = Table::grid()
-            .with_column(Column::default().width(5).no_wrap().overflow(OverflowMethod::Ellipsis))
+            .with_column(
+                Column::default()
+                    .width(5)
+                    .no_wrap()
+                    .overflow(OverflowMethod::Ellipsis),
+            )
             .with_row_cells(["abcdefghijkl\nnext"]);
         assert_eq!(grid.render_plain(40), "ab...\nnext \n");
     }
@@ -2052,7 +2061,11 @@ mod tests {
     fn nested_grid_receives_remaining_width_and_the_enclosing_console() {
         struct Probe;
         impl Renderable for Probe {
-            fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
                 assert!(console.safe_box());
                 assert_eq!(options.markup, Some(false));
                 assert_eq!(options.min_width, options.max_width);
@@ -2080,7 +2093,7 @@ mod tests {
             assert_eq!(lines.len(), 3);
             assert!(lines.iter().all(|line| cell_len(line) == width));
             assert_eq!(lines[0].trim_end(), "x 界");
-            assert!(lines[1].trim().is_empty());
+            assert_eq!(lines[1].trim(), "");
             assert_eq!(lines[2].trim(), format!("w{}", width - 2));
             assert!(segments.iter().any(|s| {
                 s.text == "界"
