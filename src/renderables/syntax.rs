@@ -474,10 +474,10 @@ impl Syntax {
     fn resolve_syntax(&self) -> Option<(&SyntaxSet, &SyntaxReference)> {
         let set = self.custom_syntax_set.as_deref().unwrap_or(&SYNTAX_SET);
         if self.source_path.is_some() {
-            return Some(set.find_syntax_by_name(&self.language).map_or_else(
-                || self.plain_text_syntax(),
-                |syntax| (set, syntax),
-            ));
+            return Some(
+                set.find_syntax_by_name(&self.language)
+                    .map_or_else(|| self.plain_text_syntax(), |syntax| (set, syntax)),
+            );
         }
         if let Some(syntax) = set
             .find_syntax_by_token(&self.language)
@@ -540,6 +540,7 @@ impl Syntax {
     ) -> Vec<Segment<'static>> {
         let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&syntax.name);
         let mut highlighter = HighlightLines::new(syntax, theme);
+        let mut rust_state = RustLexState::Normal;
         let mut segments: Vec<Segment<'static>> = Vec::new();
 
         // Background used for padding/fill and for styling indent guides.
@@ -633,7 +634,10 @@ impl Syntax {
 
             if idx < source_lines.start {
                 // Multiline tokens may begin before the visible excerpt.
-                if !use_python_rich_rust {
+                if use_python_rich_rust {
+                    let _ =
+                        self.python_rich_rust_highlight(&line_for_highlight, &bg, &mut rust_state);
+                } else {
                     let _ = highlighter.highlight_line(&line_for_highlight, ps);
                 }
                 continue;
@@ -641,7 +645,9 @@ impl Syntax {
 
             let mut line_text = Text::new("");
             if use_python_rich_rust {
-                for (text, style) in self.python_rich_rust_highlight(&line_for_highlight, &bg) {
+                for (text, style) in
+                    self.python_rich_rust_highlight(&line_for_highlight, &bg, &mut rust_state)
+                {
                     line_text.append_styled(&text, style);
                 }
             } else {
@@ -847,12 +853,95 @@ impl Syntax {
         style
     }
 
-    fn python_rich_rust_highlight(&self, line: &str, background: &Color) -> Vec<(String, Style)> {
+    fn python_rich_rust_highlight(
+        &self,
+        line: &str,
+        background: &Color,
+        state: &mut RustLexState,
+    ) -> Vec<(String, Style)> {
         let mut out: Vec<(String, Style)> = Vec::new();
         let bytes = line.as_bytes();
         let mut i = 0usize;
 
         while i < bytes.len() {
+            match *state {
+                RustLexState::BlockComment { mut depth } => {
+                    let start = i;
+                    while i < bytes.len() {
+                        if bytes[i..].starts_with(b"/*") {
+                            depth += 1;
+                            i += 2;
+                        } else if bytes[i..].starts_with(b"*/") {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    *state = if depth == 0 {
+                        RustLexState::Normal
+                    } else {
+                        RustLexState::BlockComment { depth }
+                    };
+                    out.push((
+                        line[start..i].to_string(),
+                        Self::python_rich_style(RustTokenKind::Comment, background),
+                    ));
+                    continue;
+                }
+                RustLexState::QuotedString => {
+                    let start = i;
+                    // A backslash at a physical line's end escapes that newline,
+                    // not the first character on the following source line.
+                    let mut escaped = false;
+                    while i < bytes.len() {
+                        if escaped {
+                            escaped = false;
+                        } else if bytes[i] == b'\\' {
+                            escaped = true;
+                        } else if bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if start < i {
+                        out.push((
+                            line[start..i].to_string(),
+                            Self::python_rich_style(RustTokenKind::String, background),
+                        ));
+                    }
+                    if i < bytes.len() {
+                        out.push((
+                            "\"".to_string(),
+                            Self::python_rich_style(RustTokenKind::String, background),
+                        ));
+                        i += 1;
+                        *state = RustLexState::Normal;
+                    }
+                    continue;
+                }
+                RustLexState::RawString { hashes } => {
+                    let start = i;
+                    while i < bytes.len() {
+                        if let Some(end) = rust_raw_string_end(bytes, i, hashes) {
+                            i = end;
+                            *state = RustLexState::Normal;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    out.push((
+                        line[start..i].to_string(),
+                        Self::python_rich_style(RustTokenKind::String, background),
+                    ));
+                    continue;
+                }
+                RustLexState::Normal => {}
+            }
+
             let b = bytes[i];
 
             if b.is_ascii_whitespace() {
@@ -876,47 +965,44 @@ impl Syntax {
                 break;
             }
 
+            if bytes[i..].starts_with(b"/*") {
+                out.push((
+                    "/*".to_string(),
+                    Self::python_rich_style(RustTokenKind::Comment, background),
+                ));
+                i += 2;
+                *state = RustLexState::BlockComment { depth: 1 };
+                continue;
+            }
+
+            if let Some((end, hashes)) = rust_raw_string_start(bytes, i) {
+                out.push((
+                    line[i..end].to_string(),
+                    Self::python_rich_style(RustTokenKind::String, background),
+                ));
+                i = end;
+                *state = RustLexState::RawString { hashes };
+                continue;
+            }
+
+            // A quote inside a complete character literal (including '\"')
+            // must not open a string that consumes subsequent source lines.
+            if let Some(end) = rust_character_end(line, i) {
+                out.push((
+                    line[i..end].to_string(),
+                    Self::python_rich_style(RustTokenKind::String, background),
+                ));
+                i = end;
+                continue;
+            }
+
             if b == b'"' {
                 out.push((
                     "\"".to_string(),
                     Self::python_rich_style(RustTokenKind::String, background),
                 ));
                 i += 1;
-
-                let string_start = i;
-                let mut escaped = false;
-                while i < bytes.len() {
-                    let current = bytes[i];
-                    if escaped {
-                        escaped = false;
-                        i += 1;
-                        continue;
-                    }
-                    if current == b'\\' {
-                        escaped = true;
-                        i += 1;
-                        continue;
-                    }
-                    if current == b'"' {
-                        break;
-                    }
-                    i += 1;
-                }
-
-                if string_start < i {
-                    out.push((
-                        line[string_start..i].to_string(),
-                        Self::python_rich_style(RustTokenKind::String, background),
-                    ));
-                }
-
-                if i < bytes.len() && bytes[i] == b'"' {
-                    out.push((
-                        "\"".to_string(),
-                        Self::python_rich_style(RustTokenKind::String, background),
-                    ));
-                    i += 1;
-                }
+                *state = RustLexState::QuotedString;
                 continue;
             }
 
@@ -969,6 +1055,9 @@ impl Syntax {
                 let start = i;
                 i += 1;
                 while i < bytes.len() && is_operator_byte(bytes[i]) {
+                    if bytes[i..].starts_with(b"//") || bytes[i..].starts_with(b"/*") {
+                        break;
+                    }
                     i += 1;
                 }
                 out.push((
@@ -994,6 +1083,90 @@ impl Syntax {
     pub fn plain_text(&self) -> String {
         self.code.clone()
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RustLexState {
+    Normal,
+    BlockComment { depth: usize },
+    QuotedString,
+    RawString { hashes: usize },
+}
+
+fn rust_raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut index = start;
+    if matches!(bytes.get(index), Some(b'b' | b'c')) {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'r') {
+        return None;
+    }
+    index += 1;
+    let hash_start = index;
+    while bytes.get(index) == Some(&b'#') {
+        index += 1;
+    }
+    (bytes.get(index) == Some(&b'"')).then_some((index + 1, index - hash_start))
+}
+
+fn rust_raw_string_end(bytes: &[u8], start: usize, hashes: usize) -> Option<usize> {
+    if bytes[start] != b'"' {
+        return None;
+    }
+    let end = start.checked_add(1)?.checked_add(hashes)?;
+    bytes
+        .get(start + 1..end)?
+        .iter()
+        .all(|byte| *byte == b'#')
+        .then_some(end)
+}
+
+fn rust_character_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let quote = if bytes[start] == b'b' {
+        start + 1
+    } else {
+        start
+    };
+    if bytes.get(quote) != Some(&b'\'') {
+        return None;
+    }
+    let mut end = quote + 1;
+    let character = line.get(end..)?.chars().next()?;
+    if character == '\\' {
+        end += 1;
+        match bytes.get(end)? {
+            b'u' if bytes.get(end + 1) == Some(&b'{') => {
+                end += 2;
+                while bytes
+                    .get(end)
+                    .is_some_and(|byte| byte.is_ascii_hexdigit() || *byte == b'_')
+                {
+                    end += 1;
+                }
+                if bytes.get(end) != Some(&b'}') {
+                    return None;
+                }
+                end += 1;
+            }
+            b'x' => {
+                if !bytes
+                    .get(end + 1..end + 3)?
+                    .iter()
+                    .all(u8::is_ascii_hexdigit)
+                {
+                    return None;
+                }
+                end += 3;
+            }
+            _ => end += 1,
+        }
+    } else if character == '\'' {
+        return None;
+    } else {
+        end += character.len_utf8();
+    }
+    (bytes.get(end) == Some(&b'\'')).then_some(end + 1)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1446,6 +1619,189 @@ mod tests {
         assert_ne!(string_style, return_style(&syntax.line_range(4..)));
     }
 
+    fn assert_rust_marker_color(segments: &[Segment<'_>], marker: &str, expected: &Color) {
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        let start = plain.find(marker).expect("marker must be retained");
+        let end = start + marker.len();
+        let mut offset = 0;
+        for segment in segments {
+            let next = offset + segment.text.len();
+            if offset < end && next > start {
+                assert_eq!(
+                    segment
+                        .style
+                        .as_ref()
+                        .and_then(|style| style.color.as_ref()),
+                    Some(expected),
+                    "incorrect lexical color for {marker:?} in {:?}",
+                    segment.text
+                );
+            }
+            offset = next;
+        }
+    }
+
+    #[test]
+    fn rust_nested_block_comments_preserve_context_and_resume_code() {
+        // Classifications checked independently with Rich 13.9.4's Rust lexer.
+        // Keep this crate's established compatibility palette unchanged.
+        let code = "let a=/* outer\n /* nested */ still outer\n*/42; // line\nlet b = 7;\n";
+        let syntax = Syntax::new(code, "rust");
+        let segments = syntax.render(None).unwrap();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, code);
+        for marker in ["/* outer", "/* nested */ still outer", "// line"] {
+            assert_rust_marker_color(&segments, marker, &Color::from_rgb(117, 113, 94));
+        }
+        for marker in ["42", "7"] {
+            assert_rust_marker_color(&segments, marker, &Color::from_rgb(174, 129, 255));
+        }
+        let excerpt_syntax = syntax.line_range(2..=3);
+        let excerpt = excerpt_syntax.render(None).unwrap();
+        let plain: String = excerpt
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, " /* nested */ still outer\n*/42; // line\n");
+        assert_rust_marker_color(&excerpt, "still outer", &Color::from_rgb(117, 113, 94));
+        assert_rust_marker_color(&excerpt, "42", &Color::from_rgb(174, 129, 255));
+    }
+
+    #[test]
+    fn rust_multiline_quoted_strings_keep_comment_delimiters_literal() {
+        let code = concat!(
+            "let s = \"alpha\n",
+            "// not a comment \\\"quoted\\\" /* neither */\n",
+            "omega\"; let n = 42;\n",
+        );
+        let syntax = Syntax::new(code, "rust");
+        let segments = syntax.render(None).unwrap();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, code);
+        for marker in [
+            "alpha",
+            "// not a comment",
+            "quoted",
+            "/* neither */",
+            "omega",
+        ] {
+            assert_rust_marker_color(&segments, marker, &Color::from_rgb(230, 219, 116));
+        }
+        assert_rust_marker_color(&segments, "42", &Color::from_rgb(174, 129, 255));
+        let excerpt_syntax = syntax.line_range(2..=3);
+        let excerpt = excerpt_syntax.render(None).unwrap();
+        assert_rust_marker_color(
+            &excerpt,
+            "// not a comment",
+            &Color::from_rgb(230, 219, 116),
+        );
+        assert_rust_marker_color(&excerpt, "omega", &Color::from_rgb(230, 219, 116));
+        assert_rust_marker_color(&excerpt, "42", &Color::from_rgb(174, 129, 255));
+    }
+
+    #[test]
+    fn rust_raw_strings_match_hash_counts_across_lines_and_excerpts() {
+        for (prefix, hash_count) in [("r", 0), ("r", 1), ("r", 3), ("br", 2), ("cr", 2)] {
+            let hashes = "#".repeat(hash_count);
+            let incomplete_delimiter = if hash_count == 0 {
+                "no quote".to_string()
+            } else {
+                format!("\"{}", "#".repeat(hash_count - 1))
+            };
+            let code = format!(
+                "let s = {prefix}{hashes}\"alpha\n/* not comment */ {incomplete_delimiter} still raw\nomega\"{hashes};42;\n"
+            );
+            let syntax = Syntax::new(&code, "rust");
+            let segments = syntax.render(None).unwrap();
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, code);
+            for marker in ["alpha", "/* not comment */", "still raw", "omega"] {
+                assert_rust_marker_color(&segments, marker, &Color::from_rgb(230, 219, 116));
+            }
+            assert_rust_marker_color(&segments, "42", &Color::from_rgb(174, 129, 255));
+            let excerpt_syntax = syntax.line_range(2..=3);
+            let excerpt = excerpt_syntax.render(None).unwrap();
+            assert_rust_marker_color(&excerpt, "still raw", &Color::from_rgb(230, 219, 116));
+            assert_rust_marker_color(&excerpt, "omega", &Color::from_rgb(230, 219, 116));
+            assert_rust_marker_color(&excerpt, "42", &Color::from_rgb(174, 129, 255));
+        }
+    }
+
+    #[test]
+    fn rust_character_literals_and_lifetimes_do_not_open_multiline_strings() {
+        let code = r#"fn identity<'a>(value: &'a str) -> &'a str { value }
+let quote = '"'; let byte = b'"'; let apostrophe = '\'';
+let unicode = '\u{22}'; let scalar = '界'; let hex = '\x22';
+let after = 42;
+"#;
+        let syntax = Syntax::new(code, "rust");
+        let segments = syntax.render(None).unwrap();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, code);
+        for marker in ["'\"'", "b'\"'", "'\\''", "'\\u{22}'", "'界'", "'\\x22'"] {
+            assert_rust_marker_color(&segments, marker, &Color::from_rgb(230, 219, 116));
+        }
+        assert_rust_marker_color(&segments, "42", &Color::from_rgb(174, 129, 255));
+    }
+
+    #[test]
+    fn rust_escaped_newline_does_not_escape_next_lines_closing_quote() {
+        let code = "let s = \"first\\\r\n\"; let n = 42;\r\n";
+        let syntax = Syntax::new(code, "rust");
+        let segments = syntax.render(None).unwrap();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, code.replace("\r\n", "\n"));
+        assert_rust_marker_color(&segments, "42", &Color::from_rgb(174, 129, 255));
+        let excerpt_syntax = syntax.line_range(2..);
+        let excerpt = excerpt_syntax.render(None).unwrap();
+        assert_rust_marker_color(&excerpt, "42", &Color::from_rgb(174, 129, 255));
+    }
+
+    #[test]
+    fn rust_unterminated_tokens_preserve_utf8_and_reset_for_each_render() {
+        for (source, color) in [
+            ("/* open\n世界 \" tail", Color::from_rgb(117, 113, 94)),
+            (
+                "let s = \"open\n世界 /* tail",
+                Color::from_rgb(230, 219, 116),
+            ),
+            (
+                "let s = br##\"open\n世界 \"# tail",
+                Color::from_rgb(230, 219, 116),
+            ),
+        ] {
+            let syntax = Syntax::new(source, "rust");
+            for _ in 0..2 {
+                let segments = syntax.render(None).unwrap();
+                let plain: String = segments
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect();
+                assert_eq!(plain, source);
+                assert_rust_marker_color(&segments, "世界", &color);
+                assert_rust_marker_color(&segments, "tail", &color);
+            }
+        }
+    }
+
     #[test]
     fn test_render_unknown_language() {
         let syntax = Syntax::new("code", "nonexistent_lang_xyz");
@@ -1675,7 +2031,11 @@ mod tests {
     fn test_python_rich_rust_token_styles() {
         let syntax = Syntax::new("", "rust");
         let background = Color::from_rgb(39, 40, 34);
-        let highlighted = syntax.python_rich_rust_highlight("let x = 1234;", &background);
+        let highlighted = syntax.python_rich_rust_highlight(
+            "let x = 1234;",
+            &background,
+            &mut RustLexState::Normal,
+        );
 
         let eq_style = highlighted
             .iter()
