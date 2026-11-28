@@ -2,8 +2,6 @@
 
 use std::ops::{Index, IndexMut};
 
-use num_rational::Ratio;
-
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
@@ -396,101 +394,127 @@ fn divide_column<'a>(children: &'a [&Layout], region: Region) -> Vec<(Region, &'
 }
 
 fn ratio_resolve(total: usize, children: &[&Layout]) -> Vec<usize> {
-    if children.is_empty() {
-        return Vec::new();
-    }
+    let mins: Vec<usize> = children.iter().map(|child| child.minimum_size).collect();
+    let mut sizes: Vec<Option<usize>> = children
+        .iter()
+        .map(|child| child.size.map(|size| size.max(child.minimum_size)))
+        .collect();
 
-    let mut sizes = Vec::with_capacity(children.len());
-    let mut mins = Vec::with_capacity(children.len());
-    let mut ratios = Vec::with_capacity(children.len());
-
-    let mut fixed_total = 0usize;
-    let mut flex_min_total = 0usize;
-
-    for child in children {
-        let min_size = child.minimum_size.max(1);
-        mins.push(min_size);
-        if let Some(size) = child.size {
-            let size = size.max(min_size);
-            sizes.push(size);
-            ratios.push(0);
-            fixed_total += size;
-        } else {
-            sizes.push(min_size);
-            ratios.push(child.ratio.max(1));
-            flex_min_total += min_size;
+    loop {
+        let flexible: Vec<usize> = sizes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, size)| size.is_none().then_some(index))
+            .collect();
+        if flexible.is_empty() {
+            break;
         }
-    }
 
-    let mut remaining = total.saturating_sub(fixed_total + flex_min_total);
-    let total_ratio: usize = ratios.iter().sum();
-    if total_ratio > 0 && remaining > 0 {
-        let mut distributed = 0usize;
-        let mut flex_idx = 0usize;
-        let flex_count = ratios.iter().filter(|&&r| r > 0).count();
-        for (i, &ratio) in ratios.iter().enumerate() {
-            if ratio > 0 {
-                flex_idx += 1;
-                let share = Ratio::new(ratio, total_ratio);
-                let extra = if flex_idx == flex_count {
-                    remaining - distributed
-                } else {
-                    (share * remaining).round().to_integer()
-                };
-                sizes[i] = sizes[i].saturating_add(extra);
-                distributed += extra;
+        // Use wide intermediates: several perfectly valid usize sizes or ratios
+        // may add up to more than usize::MAX even when the viewport is tiny.
+        let fixed_total: u128 = sizes.iter().flatten().map(|&size| size as u128).sum();
+        let remaining = (total as u128).saturating_sub(fixed_total);
+        if remaining == 0 {
+            for index in flexible {
+                sizes[index] = Some(mins[index]);
             }
+            break;
         }
-        remaining = remaining.saturating_sub(distributed);
+        let total_ratio: u128 = flexible
+            .iter()
+            .map(|&index| children[index].ratio as u128)
+            .sum();
+
+        // Minimums are constraints, not a base allocation added to each ratio.
+        // Freeze one binding minimum, then recompute the remaining proportions.
+        if let Some(&index) = flexible.iter().find(|&&index| {
+            remaining * children[index].ratio as u128 / total_ratio < mins[index] as u128
+        }) {
+            sizes[index] = Some(mins[index]);
+            continue;
+        }
+
+        let mut carry = 0;
+        for index in flexible {
+            let numerator = remaining * children[index].ratio as u128;
+            let mut size = numerator / total_ratio;
+            let remainder = numerator % total_ratio;
+            // Carry the fractional cell forward without ever adding two
+            // potentially large u128 remainders or rounding past the budget.
+            if remainder >= total_ratio - carry {
+                size += 1;
+                carry = remainder - (total_ratio - carry);
+            } else {
+                carry += remainder;
+            }
+            sizes[index] = Some(usize::try_from(size).expect("a share fits in the viewport"));
+        }
+        break;
     }
 
-    if remaining > 0 {
-        let mut i = 0usize;
-        while remaining > 0 && !sizes.is_empty() {
-            sizes[i] = sizes[i].saturating_add(1);
-            remaining = remaining.saturating_sub(1);
-            i = (i + 1) % sizes.len();
-        }
-    }
-
+    let sizes = sizes.into_iter().map(Option::unwrap_or_default).collect();
     clamp_sizes(sizes, &mins, total)
 }
 
 fn clamp_sizes(mut sizes: Vec<usize>, mins: &[usize], total: usize) -> Vec<usize> {
-    let mut sum: usize = sizes.iter().sum();
+    let sum: u128 = sizes.iter().map(|&size| size as u128).sum();
+    let total = total as u128;
     if sum <= total {
         return sizes;
     }
 
-    while sum > total {
-        let mut reduced = false;
-        for idx in (0..sizes.len()).rev() {
-            if sizes[idx] > mins[idx] {
-                sizes[idx] -= 1;
-                sum -= 1;
-                reduced = true;
-                if sum == total {
-                    break;
-                }
-            }
+    // Preserve the existing clipping order when constraints cannot fit, but
+    // remove whole rounds at once. Runtime must not grow with discarded cells.
+    let excess = shrink_sizes(&mut sizes, mins, sum - total, true);
+    if excess > 0 {
+        shrink_sizes(&mut sizes, &vec![0; mins.len()], excess, false);
+    }
+    sizes
+}
+
+fn shrink_sizes(sizes: &mut [usize], floors: &[usize], excess: u128, reverse: bool) -> u128 {
+    let capacities: Vec<usize> = sizes
+        .iter()
+        .zip(floors)
+        .map(|(&size, &floor)| size.saturating_sub(floor))
+        .collect();
+    let capacity: u128 = capacities.iter().map(|&value| value as u128).sum();
+    let target = excess.min(capacity);
+    let mut low = 0;
+    let mut high = capacities.iter().copied().max().unwrap_or(0);
+    while low < high {
+        let middle = low + (high - low) / 2 + (high - low) % 2;
+        let removed: u128 = capacities
+            .iter()
+            .map(|&value| value.min(middle) as u128)
+            .sum();
+        if removed <= target {
+            low = middle;
+        } else {
+            high = middle - 1;
         }
-        if !reduced {
+    }
+    let mut remaining = target;
+    for (size, &capacity) in sizes.iter_mut().zip(&capacities) {
+        let removed = capacity.min(low);
+        *size -= removed;
+        remaining -= removed as u128;
+    }
+    for offset in 0..sizes.len() {
+        if remaining == 0 {
             break;
         }
-    }
-
-    if sum > total {
-        let mut idx = 0usize;
-        while sum > total {
-            if sizes[idx] > 0 {
-                sizes[idx] -= 1;
-                sum -= 1;
-            }
-            idx = (idx + 1) % sizes.len();
+        let index = if reverse {
+            sizes.len() - 1 - offset
+        } else {
+            offset
+        };
+        if capacities[index] > low {
+            sizes[index] -= 1;
+            remaining -= 1;
         }
     }
-
-    sizes
+    excess - target
 }
 
 #[cfg(test)]
@@ -849,6 +873,135 @@ mod tests {
         assert_eq!(sizes.len(), 2);
         // Sizes should be clamped to total of 10
         assert_eq!(sizes.iter().sum::<usize>(), 10);
+    }
+
+    #[test]
+    fn test_ratio_resolve_carries_rounding_across_four_children() {
+        let children: Vec<Layout> = (0..4).map(|_| Layout::new()).collect();
+        let refs: Vec<&Layout> = children.iter().collect();
+
+        // Independent rounding used to assign three extra cells out of a
+        // budget of two, then underflow on the final child.
+        assert_eq!(ratio_resolve(6, &refs), vec![1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn test_ratio_resolve_matches_rich_when_minimums_fit() {
+        // Expected results from Python Rich 13.9.4's rich._ratio.ratio_resolve.
+        for (total, ratios, minimums, expected) in [
+            (10, vec![1, 2], vec![1, 1], vec![3, 7]),
+            (100, vec![1, 1], vec![10, 1], vec![50, 50]),
+            (20, vec![1, 3], vec![8, 1], vec![8, 12]),
+            (20, vec![1, 1, 3], vec![8, 5, 1], vec![8, 5, 7]),
+            (11, vec![1, 1, 1], vec![1, 1, 1], vec![3, 4, 4]),
+        ] {
+            let children: Vec<Layout> = ratios
+                .into_iter()
+                .zip(minimums)
+                .map(|(ratio, minimum)| Layout::new().ratio(ratio).minimum_size(minimum))
+                .collect();
+            let refs: Vec<&Layout> = children.iter().collect();
+            assert_eq!(ratio_resolve(total, &refs), expected);
+        }
+    }
+
+    #[test]
+    fn test_ratio_resolve_preserves_fixed_sizes_with_unused_space() {
+        let children = [Layout::new().size(3), Layout::new().size(5)];
+        let refs: Vec<&Layout> = children.iter().collect();
+        assert_eq!(ratio_resolve(20, &refs), vec![3, 5]);
+    }
+
+    #[test]
+    fn test_ratio_resolve_handles_extreme_ratios_and_minimums() {
+        let children: Vec<Layout> = (0..4).map(|_| Layout::new().ratio(usize::MAX)).collect();
+        let refs: Vec<&Layout> = children.iter().collect();
+        let sizes = ratio_resolve(usize::MAX, &refs);
+        assert_eq!(sizes.iter().sum::<usize>(), usize::MAX);
+        assert!(sizes.iter().max().unwrap() - sizes.iter().min().unwrap() <= 1);
+
+        let children = [
+            Layout::new().size(usize::MAX),
+            Layout::new().minimum_size(usize::MAX),
+        ];
+        let refs: Vec<&Layout> = children.iter().collect();
+        // The fixed child's surplus is removed first. When the remaining
+        // minimums still cannot fit, forward clipping exhausts its last cell.
+        assert_eq!(ratio_resolve(3, &refs), vec![0, 3]);
+        assert_eq!(ratio_resolve(0, &refs), vec![0, 0]);
+
+        let children = [Layout::new().size(7), Layout::new().minimum_size(7)];
+        let refs: Vec<&Layout> = children.iter().collect();
+        assert_eq!(ratio_resolve(3, &refs), vec![0, 3]);
+    }
+
+    #[test]
+    fn test_ratio_resolve_fits_every_small_viewport() {
+        for count in 1..=12 {
+            for total in 0..=48 {
+                let children: Vec<Layout> = (0..count)
+                    .map(|index| {
+                        Layout::new()
+                            .ratio(index % 3 + 1)
+                            .minimum_size(index % 4 + 1)
+                    })
+                    .collect();
+                let refs: Vec<&Layout> = children.iter().collect();
+                let sizes = ratio_resolve(total, &refs);
+                assert_eq!(sizes.len(), count);
+                assert_eq!(sizes.iter().sum::<usize>(), total);
+                if children
+                    .iter()
+                    .map(|child| child.minimum_size)
+                    .sum::<usize>()
+                    <= total
+                {
+                    for (size, child) in sizes.iter().zip(&children) {
+                        assert!(*size >= child.minimum_size);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_four_pane_layout_survives_narrow_resize() {
+        let console = Console::builder().width(20).height(8).build();
+        for splitter in [LayoutSplitter::Row, LayoutSplitter::Column] {
+            let mut layout = Layout::new();
+            layout.split(
+                ["A", "B", "C", "D"]
+                    .into_iter()
+                    .map(Layout::from_renderable)
+                    .collect(),
+                splitter,
+            );
+            for size in 0..=12 {
+                let options = console.options().update_dimensions(size, size);
+                let rendered = layout.render(&console, &options);
+                if size == 0 {
+                    assert!(rendered.is_empty());
+                    continue;
+                }
+                let lines = split_lines(rendered.into_iter());
+                assert!(lines.len() <= size);
+                assert!(
+                    lines.iter().all(|line| {
+                        line.iter().map(Segment::cell_length).sum::<usize>() <= size
+                    })
+                );
+                if size == 6 {
+                    let text: String = lines
+                        .iter()
+                        .flatten()
+                        .map(|segment| segment.text.as_ref())
+                        .collect();
+                    for label in ["A", "B", "C", "D"] {
+                        assert!(text.contains(label));
+                    }
+                }
+            }
+        }
     }
 
     // =========================================================================
