@@ -4,11 +4,10 @@
 //! title and subtitle.
 
 use crate::r#box::{ASCII, BoxChars, ROUNDED, SQUARE};
-use crate::cells;
 use crate::console::{Console, ConsoleOptions};
 use crate::markup;
 use crate::renderables::Renderable;
-use crate::segment::{Segment, adjust_line_length};
+use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
@@ -45,6 +44,13 @@ pub struct Panel<'a> {
     subtitle_align: JustifyMethod,
 }
 
+/// A panel that renders its child at the available interior width on every draw.
+#[derive(Debug, Clone)]
+pub struct RenderablePanel<'a, R> {
+    frame: Panel<'a>,
+    child: R,
+}
+
 impl Default for Panel<'_> {
     fn default() -> Self {
         Self {
@@ -66,6 +72,22 @@ impl Default for Panel<'_> {
 }
 
 impl<'a> Panel<'a> {
+    /// Set the panel's content to a renderable, which may be owned or borrowed.
+    /// The child receives the active console and the space inside the border and padding.
+    ///
+    /// ```
+    /// use rich_rust::renderables::{Panel, Rule};
+    ///
+    /// let panel = Panel::default().title("Status").with_renderable(Rule::new());
+    /// # let console = rich_rust::console::Console::new();
+    /// # console.print_renderable(&panel);
+    /// ```
+    #[must_use]
+    pub fn with_renderable<R: Renderable>(mut self, child: R) -> RenderablePanel<'a, R> {
+        self.content_lines = Vec::new();
+        RenderablePanel { frame: self, child }
+    }
+
     /// Create a new panel with content lines.
     #[must_use]
     pub fn new(content_lines: Vec<Vec<Segment<'a>>>) -> Self {
@@ -265,8 +287,8 @@ impl<'a> Panel<'a> {
     }
 
     /// Get the effective box characters.
-    fn effective_box(&self) -> &'static BoxChars {
-        let safe = self.safe_box.unwrap_or(false);
+    fn effective_box(&self, default_safe: bool) -> &'static BoxChars {
+        let safe = self.safe_box.unwrap_or(default_safe);
         if safe && !self.box_style.ascii {
             &ASCII
         } else {
@@ -274,35 +296,46 @@ impl<'a> Panel<'a> {
         }
     }
 
-    /// Calculate content width from content lines.
-    fn content_width(&self) -> usize {
-        self.content_lines
-            .iter()
-            .map(|line: &Vec<Segment<'a>>| line.iter().map(|seg| cells::cell_len(&seg.text)).sum())
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Render the panel to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'a>> {
-        let box_chars = self.effective_box();
+        self.render_lines(max_width, self.height, false, self.content_lines.clone())
+    }
+
+    fn render_lines<'s>(
+        &self,
+        max_width: usize,
+        height: Option<usize>,
+        default_safe: bool,
+        mut content_lines: Vec<Vec<Segment<'s>>>,
+    ) -> Vec<Segment<'s>> {
+        let box_chars = self.effective_box(default_safe);
+        let max_content_width = content_lines
+            .iter()
+            .map(|line| line_length(line))
+            .max()
+            .unwrap_or(0);
 
         // Calculate panel width
         let panel_width = if self.expand {
             self.width.unwrap_or(max_width).min(max_width)
         } else {
-            let content_w = self.content_width();
-            let min_width = content_w + 2 + self.padding.horizontal();
+            let min_width = max_content_width
+                .saturating_add(2)
+                .saturating_add(self.padding.left)
+                .saturating_add(self.padding.right);
             self.width.unwrap_or(min_width).min(max_width)
         };
+
+        if panel_width == 0 {
+            return Vec::new();
+        }
 
         // Inner width (inside borders)
         let inner_width = panel_width.saturating_sub(2);
 
-        let mut pad_left = self.padding.left;
-        let mut pad_right = self.padding.right;
-        let max_content_width = self.content_width();
+        let mut pad_left = self.padding.left.min(inner_width);
+        let mut pad_right = self.padding.right.min(inner_width - pad_left);
         if max_content_width <= inner_width {
             let available_for_padding = inner_width.saturating_sub(max_content_width);
             if pad_left + pad_right > available_for_padding {
@@ -318,9 +351,7 @@ impl<'a> Panel<'a> {
 
         let mut pad_top = self.padding.top;
         let mut pad_bottom = self.padding.bottom;
-        let mut content_lines = self.content_lines.clone();
-
-        if let Some(height) = self.height {
+        if let Some(height) = height {
             let max_inner_lines = height.saturating_sub(2);
             if content_lines.len() > max_inner_lines {
                 content_lines.truncate(max_inner_lines);
@@ -343,6 +374,16 @@ impl<'a> Panel<'a> {
                     );
                 }
             }
+        }
+
+        if panel_width == 1 {
+            let body_rows = content_lines.len().saturating_add(pad_top).saturating_add(pad_bottom);
+            let edges = std::iter::once(box_chars.top[0])
+                .chain(std::iter::repeat_n(box_chars.head[0], body_rows))
+                .chain(std::iter::once(box_chars.bottom[0]));
+            return edges
+                .flat_map(|edge| [Segment::new(edge.to_string(), Some(self.border_style.clone())), Segment::line()])
+                .collect();
         }
 
         let mut segments = Vec::new();
@@ -372,7 +413,7 @@ impl<'a> Panel<'a> {
         let left_pad = " ".repeat(pad_left);
         let right_pad = " ".repeat(pad_right);
 
-        for line in &content_lines {
+        for line in content_lines {
             // Left border
             segments.push(Segment::new(
                 box_chars.head[0].to_string(),
@@ -385,10 +426,9 @@ impl<'a> Panel<'a> {
             }
 
             // Content (truncate/pad to content width)
-            let mut content_segments: Vec<Segment<'a>> = line
-                .iter()
-                .cloned()
-                .map(|mut seg: Segment<'a>| {
+            let mut content_segments: Vec<_> = line
+                .into_iter()
+                .map(|mut seg| {
                     if !seg.is_control() {
                         seg.style = Some(match seg.style.take() {
                             Some(existing) => self.style.combine(&existing),
@@ -446,7 +486,7 @@ impl<'a> Panel<'a> {
     }
 
     /// Render the top border with optional title.
-    fn render_top_border(&self, box_chars: &BoxChars, inner_width: usize) -> Vec<Segment<'a>> {
+    fn render_top_border(&self, box_chars: &BoxChars, inner_width: usize) -> Vec<Segment<'static>> {
         let border_style = Some(self.border_style.clone());
         if let Some(title) = &self.title {
             let mut segments = Vec::new();
@@ -558,7 +598,7 @@ impl<'a> Panel<'a> {
     }
 
     /// Render the bottom border with optional subtitle.
-    fn render_bottom_border(&self, box_chars: &BoxChars, inner_width: usize) -> Vec<Segment<'a>> {
+    fn render_bottom_border(&self, box_chars: &BoxChars, inner_width: usize) -> Vec<Segment<'static>> {
         let mut segments = Vec::new();
 
         if let Some(subtitle) = &self.subtitle {
@@ -672,13 +712,46 @@ impl<'a> Panel<'a> {
 
 impl Renderable for Panel<'_> {
     fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
-        if self.safe_box.is_some() {
-            return self.render(options.max_width).into_iter().collect();
-        }
+        self.render_lines(
+            options.max_width,
+            self.height,
+            console.safe_box(),
+            self.content_lines.clone(),
+        )
+    }
+}
 
-        // Inherit the Console's safe_box setting unless explicitly overridden.
-        let effective = self.clone().safe_box(console.safe_box());
-        effective.render(options.max_width).into_iter().collect()
+impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
+    fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+        let frame = &self.frame;
+        let width = frame.width.unwrap_or(options.max_width).min(options.max_width);
+        let inner_width = width.saturating_sub(2);
+        let child_width = inner_width
+            .saturating_sub(frame.padding.left)
+            .saturating_sub(frame.padding.right)
+            .max(inner_width.min(1));
+        let height = frame.height.or(options.height);
+        let interior_height = |h: usize| {
+            h.saturating_sub(2)
+                .saturating_sub(frame.padding.top)
+                .saturating_sub(frame.padding.bottom)
+        };
+        let mut child_options = options.update_width(child_width);
+        child_options.min_width = child_options.min_width.min(child_width);
+        child_options.height = height.map(interior_height);
+        child_options.max_height = interior_height(options.max_height)
+            .min(child_options.height.unwrap_or(usize::MAX));
+
+        if child_width == 0 || child_options.height == Some(0) {
+            return frame.render_lines(options.max_width, height, console.safe_box(), Vec::new());
+        }
+        let child_segments = self.child.render(console, &child_options);
+        let mut lines = split_lines(child_segments.into_iter());
+        // A final newline terminates a row. Earlier empty rows are real child content.
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        frame.render_lines(options.max_width, height, console.safe_box(), lines)
     }
 }
 

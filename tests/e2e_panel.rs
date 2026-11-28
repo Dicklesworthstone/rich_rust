@@ -11,6 +11,68 @@ use common::init_test_logging;
 use rich_rust::r#box::{DOUBLE, HEAVY, MINIMAL};
 use rich_rust::prelude::*;
 
+#[test]
+fn nested_rule_rerenders_at_each_console_width() {
+    let rule = Rule::new().character("=").style(Style::new().bold());
+    let panel = Panel::default().padding((0, 2)).with_renderable(&rule);
+    for width in [13, 24] {
+        let console = Console::builder().width(width).safe_box(true).build();
+        console.begin_capture();
+        console.print_renderable(&panel);
+        let captured = console.end_capture();
+        let plain: String = captured.iter().map(|s| s.text.as_ref()).collect();
+        let lines: Vec<_> = plain.lines().collect();
+        assert_eq!(lines.len(), 3, "the child's final newline ends its row");
+        assert!(lines[0].starts_with('+'));
+        assert_eq!(lines[1], format!("|  {}  |", "=".repeat(width - 6)));
+        assert!(captured.iter().any(|s| s.text.contains('=')
+            && s.style.as_ref().is_some_and(|st| st.attributes.contains(Attributes::BOLD))));
+    }
+}
+
+#[test]
+fn nested_panel_fits_content_and_preserves_interior_blank_lines() {
+    let child = Panel::from_text("A\n\nB").padding(0).expand(false);
+    let panel = Panel::default().padding(0).expand(false).with_renderable(child);
+    let console = Console::builder().width(24).safe_box(true).build();
+    console.begin_capture();
+    console.print_renderable(&panel);
+    let captured = console.end_capture();
+    let plain: String = captured.iter().map(|s| s.text.as_ref()).collect();
+    assert_eq!(
+        plain.lines().collect::<Vec<_>>(),
+        ["+---+", "|+-+|", "||A||", "|| ||", "||B||", "|+-+|", "+---+"]
+    );
+}
+
+#[test]
+fn child_layout_receives_height_inside_panel_border_and_padding() {
+    let mut layout = Layout::new();
+    layout.split_column(vec![Layout::new().renderable("top"), Layout::new().renderable("bottom")]);
+    let panel = Panel::default().height(8).padding(1).with_renderable(layout);
+    let console = Console::builder().width(12).safe_box(true).build();
+    console.begin_capture();
+    console.print_renderable(&panel);
+    let captured = console.end_capture();
+    let plain: String = captured.iter().map(|s| s.text.as_ref()).collect();
+    let lines: Vec<_> = plain.lines().collect();
+    assert_eq!(lines.len(), 8);
+    assert_eq!(lines[2], "| top      |");
+    assert_eq!(lines[4], "| bottom   |");
+}
+
+#[test]
+fn composed_panel_fits_even_when_only_one_border_cell_is_available() {
+    let console = Console::builder().safe_box(true).build();
+    let panel = Panel::default().width(1).with_renderable(Rule::new());
+    console.begin_capture();
+    console.print_renderable(&panel);
+    let captured = console.end_capture();
+    let plain: String = captured.iter().map(|s| s.text.as_ref()).collect();
+    assert_eq!(plain, "+\n+\n");
+}
+
+
 // =============================================================================
 // Scenario 1: Basic Panel
 // =============================================================================
