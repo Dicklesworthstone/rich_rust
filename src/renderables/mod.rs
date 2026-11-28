@@ -183,11 +183,7 @@ pub use syntax::{Syntax, SyntaxError};
 #[cfg(feature = "syntax")]
 impl Renderable for Syntax {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.render(Some(options.max_width))
-            .unwrap_or_default()
-            .into_iter()
-            .map(Segment::into_owned) // Ensure static/owned segments
-            .collect()
+        self.render_for_console(options.max_width)
     }
 }
 

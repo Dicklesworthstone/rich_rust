@@ -414,6 +414,38 @@ fn test_default_background() {
 // Unknown/Invalid Languages
 // =============================================================================
 
+#[test]
+fn console_preserves_source_and_layout_for_an_unknown_language() {
+    let source = "ignored\nabcdef\nhidden";
+    let snippet = |language| {
+        Syntax::new(source, language)
+            .line_range(2..=2)
+            .line_numbers(true)
+            .highlight_lines([2])
+            .word_wrap(Some(4))
+    };
+    let unknown = render_syntax_to_text(&snippet("nonexistent-language-xyz"));
+    assert_eq!(unknown, render_syntax_to_text(&snippet("text")));
+    let lines: Vec<_> = unknown.lines().map(str::trim_end).collect();
+    assert_eq!(lines, ["❱ 2 abcd", "    ef"]);
+}
+
+#[test]
+fn console_preserves_highlighting_for_an_unknown_theme() {
+    let syntax = Syntax::new("let x = 42;", "rust");
+    let html = render_syntax_to_html(&syntax.clone().theme("nonexistent-theme-xyz"), 24);
+    assert!(html.contains("42"));
+    assert_eq!(html, render_syntax_to_html(&syntax, 24));
+}
+
+#[test]
+fn plain_text_survives_a_custom_set_without_a_plain_text_definition() {
+    let empty = syntect::parsing::SyntaxSetBuilder::new().build();
+    let syntax = Syntax::new("custom set", "text").syntax_set(std::sync::Arc::new(empty));
+    assert!(syntax.render(None).is_ok());
+    assert!(render_syntax_to_text(&syntax).contains("custom set"));
+}
+
 /// Test: unknown language returns error.
 #[test]
 fn test_unknown_language_error() {

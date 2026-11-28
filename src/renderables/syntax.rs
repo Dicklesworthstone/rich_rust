@@ -99,7 +99,7 @@ use std::sync::LazyLock;
 
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
+use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -430,47 +430,77 @@ impl Syntax {
             .collect()
     }
 
-    /// Render the syntax-highlighted code to segments.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the theme or language is not found.
-    pub fn render(&self, max_width: Option<usize>) -> Result<Vec<Segment<'_>>, SyntaxError> {
-        let ps: &SyntaxSet = self.custom_syntax_set.as_deref().unwrap_or(&*SYNTAX_SET);
-        let ts: &ThemeSet = self.custom_theme_set.as_deref().unwrap_or(&*THEME_SET);
-        let use_python_rich_theme = self.uses_python_rich_theme();
-        let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&self.language);
+    fn plain_text_syntax(&self) -> (&SyntaxSet, &SyntaxReference) {
+        if let Some(set) = self.custom_syntax_set.as_deref()
+            && let Some(plain) = set.find_syntax_by_name("Plain Text")
+        {
+            return (set, plain);
+        }
+        (&SYNTAX_SET, SYNTAX_SET.find_syntax_plain_text())
+    }
 
-        // Find the syntax definition (recognize common plain-text lexer aliases
-        // such as Python Rich/Pygments' `"text"` in addition to syntect tokens/extensions).
-        let syntax = ps
+    fn resolve_syntax(&self) -> Option<(&SyntaxSet, &SyntaxReference)> {
+        let set = self.custom_syntax_set.as_deref().unwrap_or(&SYNTAX_SET);
+        if let Some(syntax) = set
             .find_syntax_by_token(&self.language)
-            .or_else(|| ps.find_syntax_by_extension(&self.language))
-            .or_else(|| {
-                if matches!(
-                    self.language.to_ascii_lowercase().as_str(),
-                    "text" | "plaintext" | "plain" | "txt"
-                ) {
-                    Some(ps.find_syntax_plain_text())
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| SyntaxError::UnknownLanguage(self.language.clone()))?;
+            .or_else(|| set.find_syntax_by_extension(&self.language))
+        {
+            return Some((set, syntax));
+        }
+        // User-loaded sets need not contain the built-in plain text definition.
+        matches!(
+            self.language.to_ascii_lowercase().as_str(),
+            "text" | "plaintext" | "plain" | "txt"
+        )
+        .then(|| self.plain_text_syntax())
+    }
 
-        // Get the theme. The Python-Rich compatibility theme name is an alias; use a built-in
-        // syntect theme as fallback for non-Rust languages and any behavior that still depends on
-        // syntect internals.
-        let resolved_theme_name = if use_python_rich_theme {
+    fn resolve_theme(&self) -> Option<&Theme> {
+        let themes = self.custom_theme_set.as_deref().unwrap_or(&THEME_SET);
+        let name = if self.uses_python_rich_theme() {
             PYTHON_RICH_FALLBACK_THEME
         } else {
             &self.theme_name
         };
-        let theme = ts
-            .themes
-            .get(resolved_theme_name)
-            .ok_or_else(|| SyntaxError::UnknownTheme(self.theme_name.clone()))?;
+        themes.themes.get(name)
+    }
 
+    /// Render the syntax-highlighted code to segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the theme or language is not found. Printing through
+    /// [`Console`](crate::console::Console) falls back to plain text for an
+    /// unknown language and the built-in default theme for an unknown theme.
+    pub fn render(&self, max_width: Option<usize>) -> Result<Vec<Segment<'_>>, SyntaxError> {
+        let syntax = self
+            .resolve_syntax()
+            .ok_or_else(|| SyntaxError::UnknownLanguage(self.language.clone()))?;
+        let theme = self
+            .resolve_theme()
+            .ok_or_else(|| SyntaxError::UnknownTheme(self.theme_name.clone()))?;
+        Ok(self.render_resolved(max_width, syntax, theme, self.uses_python_rich_theme()))
+    }
+
+    pub(super) fn render_for_console(&self, width: usize) -> Vec<Segment<'static>> {
+        let syntax = self
+            .resolve_syntax()
+            .unwrap_or_else(|| self.plain_text_syntax());
+        let (theme, use_python_rich_theme) = match self.resolve_theme() {
+            Some(theme) => (theme, self.uses_python_rich_theme()),
+            None => (&THEME_SET.themes[PYTHON_RICH_FALLBACK_THEME], true),
+        };
+        self.render_resolved(Some(width), syntax, theme, use_python_rich_theme)
+    }
+
+    fn render_resolved(
+        &self,
+        max_width: Option<usize>,
+        (ps, syntax): (&SyntaxSet, &SyntaxReference),
+        theme: &Theme,
+        use_python_rich_theme: bool,
+    ) -> Vec<Segment<'static>> {
+        let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&syntax.name);
         let mut highlighter = HighlightLines::new(syntax, theme);
         let mut segments: Vec<Segment<'static>> = Vec::new();
 
@@ -691,9 +721,9 @@ impl Syntax {
         }
 
         if let Some(width) = max_width.filter(|value| *value > 0) {
-            Ok(pad_segments_to_width(segments, width, Some(&base_bg_style)))
+            pad_segments_to_width(segments, width, Some(&base_bg_style))
         } else {
-            Ok(segments)
+            segments
         }
     }
 
