@@ -100,7 +100,7 @@
 use crate::r#box::SQUARE;
 use crate::cells;
 use crate::renderables::{Column, Table};
-use crate::segment::Segment;
+use crate::segment::{Segment, adjust_line_length, line_length};
 use crate::style::Style;
 use crate::text::{JustifyMethod, Text};
 
@@ -338,6 +338,7 @@ impl Markdown {
         let mut blockquote_first_paragraph = false;
         let mut current_link_url = String::new();
         let mut image_style_pushed = false;
+        let mut prose_start = None;
 
         // Table state
         let mut table: Option<Table> = None;
@@ -395,6 +396,22 @@ impl Markdown {
         }
 
         for event in parser {
+            if max_width > 0 {
+                let inline = !in_code_block && table.is_none() && is_prose_event(&event);
+                if inline && prose_start.is_none() {
+                    ensure_blockquote_prefix!(segments);
+                    ensure_list_prefix!(segments);
+                    prose_start = Some(segments.len());
+                } else if !inline && let Some(start) = prose_start.take() {
+                    wrap_prose(
+                        &mut segments,
+                        start,
+                        max_width,
+                        in_blockquote.then_some(&self.quote_style),
+                        list_item_prefix_len.last().copied().unwrap_or(0),
+                    );
+                }
+            }
             match event {
                 Event::Start(tag) => {
                     match tag {
@@ -726,15 +743,7 @@ impl Markdown {
                             }
                         }
                         TagEnd::TableCell => {
-                            let mut cell = Text::new("");
-                            for segment in segments.drain(cell_start..) {
-                                if let Some(style) = segment.style {
-                                    cell.append_styled(&segment.text, style);
-                                } else {
-                                    cell.append(&segment.text);
-                                }
-                            }
-                            current_row.push(cell);
+                            current_row.push(take_styled_text(&mut segments, cell_start));
                         }
                         _ => {}
                     }
@@ -749,22 +758,20 @@ impl Markdown {
                     }
                 }
                 Event::Code(code) => {
-                    if table.is_some() {
-                        let style = combined_style(&style_stack)
-                            .unwrap_or_default()
-                            .combine(&self.code_style);
-                        segments.push(Segment::new(code.to_string(), Some(style)));
+                    ensure_blockquote_prefix!(segments);
+                    ensure_list_prefix!(segments);
+                    let label = if table.is_some() {
+                        code.to_string()
                     } else {
-                        ensure_blockquote_prefix!(segments);
-                        ensure_list_prefix!(segments);
-                        segments.push(Segment::new(
-                            format!(" {code} "),
-                            Some(self.code_style.clone()),
-                        ));
-                    }
+                        format!(" {code} ")
+                    };
+                    let style = combined_style(&style_stack)
+                        .unwrap_or_default()
+                        .combine(&self.code_style);
+                    segments.push(Segment::new(label, Some(style)));
                 }
                 Event::SoftBreak => {
-                    segments.push(Segment::new(" ", None));
+                    segments.push(Segment::new(" ", combined_style(&style_stack)));
                 }
                 Event::HardBreak => {
                     if table.is_some() {
@@ -815,6 +822,84 @@ impl Markdown {
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
+    }
+}
+
+/// Inline tokens form one word-wrapping unit, even when a word changes style midway.
+fn is_prose_event(event: &Event<'_>) -> bool {
+    matches!(
+        event,
+        Event::Text(_)
+            | Event::Code(_)
+            | Event::SoftBreak
+            | Event::InlineHtml(_)
+            | Event::FootnoteReference(_)
+            | Event::TaskListMarker(_)
+            | Event::Start(
+                Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }
+            )
+            | Event::End(
+                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image
+            )
+    )
+}
+
+fn take_styled_text(segments: &mut Vec<Segment<'_>>, start: usize) -> Text {
+    let mut text = Text::new("");
+    for segment in segments.drain(start..) {
+        if let Some(style) = segment.style {
+            text.append_styled(&segment.text, style);
+        } else {
+            text.append(&segment.text);
+        }
+    }
+    text
+}
+
+fn wrap_prose(
+    segments: &mut Vec<Segment<'_>>,
+    start: usize,
+    width: usize,
+    quote_style: Option<&Style>,
+    indent: usize,
+) {
+    let gutter_width = indent.saturating_add(if quote_style.is_some() { 2 } else { 0 });
+    let content_width = width.saturating_sub(gutter_width).max(1);
+    if gutter_width < width && line_length(&segments[start..]) <= content_width {
+        return;
+    }
+
+    let text = take_styled_text(segments, start);
+    let gutter_limit = width - content_width;
+    if gutter_width > gutter_limit {
+        // On a very narrow terminal, leave one cell for content even when the
+        // original quote/list marker and indentation fill the whole line.
+        let prefix_start = segments
+            .iter()
+            .rposition(|segment| segment.text.ends_with('\n'))
+            .map_or(0, |index| index + 1);
+        let prefix = segments.split_off(prefix_start);
+        segments.extend(adjust_line_length(prefix, gutter_limit, None, false));
+    }
+    for (index, line) in text.wrap(content_width).into_iter().enumerate() {
+        if index > 0 {
+            segments.push(Segment::line());
+            let mut remaining = gutter_limit;
+            if let Some(style) = quote_style {
+                let quote = match remaining {
+                    0 => "",
+                    1 => "│",
+                    _ => "│ ",
+                };
+                segments.push(Segment::new(quote, Some(style.clone())));
+                remaining = remaining.saturating_sub(2);
+            }
+            if remaining > 0 {
+                segments.push(Segment::new(" ".repeat(remaining), None));
+            }
+        }
+        let rendered = line.render("").into_iter().map(Segment::into_owned).collect();
+        segments.extend(adjust_line_length(rendered, content_width, None, false));
     }
 }
 
@@ -1161,6 +1246,49 @@ mod tests {
                 .iter()
                 .all(|s| s.style.as_ref().is_none_or(|st| st.link.is_none()))
         );
+    }
+
+    #[test]
+    fn prose_wraps_at_words_across_inline_styles_and_preserves_links() {
+        let md = Markdown::new("alpha [**beta gamma**](https://example.org)  \ndelta");
+        let segments = md.render(10);
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        let lines: Vec<_> = plain.lines().map(str::trim_end).collect();
+        assert_eq!(lines, ["alpha beta", "gamma", "delta"]);
+        for word in ["beta", "gamma"] {
+            let style = segments
+                .iter()
+                .find(|s| s.text.trim() == word)
+                .and_then(|s| s.style.as_ref())
+                .unwrap();
+            assert_eq!(style.link.as_deref(), Some("https://example.org"));
+            assert!(style.attributes.contains(Attributes::BOLD));
+        }
+    }
+
+    #[test]
+    fn linked_inline_code_preserves_both_styles_across_lines() {
+        let md = Markdown::new("[`abcdefgh`](https://example.org)").code_style(Style::new().italic());
+        let segments = md.render(5);
+        let mut label = String::new();
+        for segment in &segments {
+            if segment.text.chars().any(|c| c.is_ascii_alphabetic()) {
+                let style = segment.style.as_ref().unwrap();
+                assert_eq!(style.link.as_deref(), Some("https://example.org"));
+                assert!(style.attributes.contains(Attributes::ITALIC));
+                label.push_str(segment.text.trim());
+            }
+        }
+        assert_eq!(label, "abcdefgh");
+    }
+
+    #[test]
+    fn wrapped_list_items_and_quotes_repeat_the_hanging_indent() {
+        let md = Markdown::new("- one two three\n\n> 四五六七八");
+        let plain: String = md.render(10).iter().map(|s| s.text.as_ref()).collect();
+        assert!(plain.lines().all(|line| cells::cell_len(line) == 10));
+        let lines: Vec<_> = plain.lines().map(str::trim_end).filter(|s| !s.is_empty()).collect();
+        assert_eq!(lines, ["  • one", "    two", "    three", "│ 四五六七", "│ 八"]);
     }
 
     #[test]

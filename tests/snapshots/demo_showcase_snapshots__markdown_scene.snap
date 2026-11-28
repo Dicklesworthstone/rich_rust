@@ -12,11 +12,13 @@ Nebula API v2.4.1
 
 What's New
 
-This release brings performance improvements and stability fixes for production deployments.
+This release brings performance improvements and stability fixes for
+production deployments.
 
 Features
   • Rolling deployments: Zero-downtime updates with configurable surge
-  • Health check improvements: Faster failure detection with exponential backoff
+  • Health check improvements: Faster failure detection with exponential
+    backoff
   • Metrics endpoint: New  /metrics  endpoint for Prometheus integration
 
 
