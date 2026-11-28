@@ -67,7 +67,6 @@ use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length};
 use crate::style::Style;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
-use num_rational::Ratio;
 
 // PaddingDimensions is available but not needed for current implementation
 
@@ -850,11 +849,7 @@ impl Table {
 
         if should_expand && total < target_available {
             // Expand to fill target width
-            if self.columns.iter().any(|col| col.ratio.unwrap_or(0) > 0) {
-                widths = self.expand_widths(&widths, target_available);
-            } else if self.width.is_some() || self.min_width.is_some() {
-                widths = self.expand_widths_by_weights(&widths, target_available);
-            }
+            self.distribute_extra_width(&mut widths, target_available - total);
         }
 
         widths
@@ -925,87 +920,32 @@ impl Table {
         result
     }
 
-    /// Expand column widths to fill available space.
-    fn expand_widths(&self, widths: &[usize], available: usize) -> Vec<usize> {
-        let total: usize = widths.iter().sum();
-        if total >= available {
-            return widths.to_vec();
-        }
-
-        let remaining = available - total;
-        let mut sizes = widths.to_vec();
-
-        let ratios: Vec<usize> = self
-            .columns
-            .iter()
-            .zip(sizes.iter())
-            .map(|(col, &size)| {
-                let ratio = col.ratio.unwrap_or(0);
-                if ratio > 0 && size < available {
-                    ratio
-                } else {
-                    0
-                }
-            })
-            .collect();
-
-        let total_ratio: usize = ratios.iter().sum();
-        if total_ratio == 0 {
-            return sizes;
-        }
-
-        let flexible_count = ratios.iter().filter(|&&r| r > 0).count();
-        let mut distributed = 0;
-        let mut flex_idx = 0;
-
-        for (i, &ratio) in ratios.iter().enumerate() {
-            if ratio > 0 {
-                flex_idx += 1;
-                let share = Ratio::new(ratio, total_ratio);
-                let extra = if flex_idx == flexible_count {
-                    remaining - distributed
-                } else {
-                    (share * remaining).round().to_integer()
-                };
-                sizes[i] = sizes[i].saturating_add(extra);
-                distributed += extra;
-            }
-        }
-
-        sizes
-    }
-
-    /// Expand column widths proportionally to their current sizes.
-    fn expand_widths_by_weights(&self, widths: &[usize], available: usize) -> Vec<usize> {
-        let total: usize = widths.iter().sum();
-        if total >= available {
-            return widths.to_vec();
-        }
-
-        let remaining = available - total;
-        let mut sizes = widths.to_vec();
-        let weights: Vec<usize> = sizes.iter().map(|&size| size.max(1)).collect();
-        let total_weight: usize = weights.iter().sum();
-        if total_weight == 0 {
-            return sizes;
-        }
-
-        let mut distributed = 0;
-        let mut weight_idx = 0;
-
-        for (i, &weight) in weights.iter().enumerate() {
-            weight_idx += 1;
-            let share = Ratio::new(weight, total_weight);
-            let extra = if weight_idx == weights.len() {
-                remaining - distributed
+    /// Share spare cells between ratio columns, or all columns if none has a ratio.
+    fn distribute_extra_width(&self, widths: &mut [usize], mut remaining: usize) {
+        let has_ratios = self.columns.iter().any(|col| col.ratio.unwrap_or(0) > 0);
+        let weights = self.columns.iter().zip(widths.iter()).map(|(col, &width)| {
+            if has_ratios {
+                col.ratio.unwrap_or(0)
             } else {
-                (share * remaining).round().to_integer()
-            };
-            sizes[i] = sizes[i].saturating_add(extra);
-            distributed += extra;
-        }
+                width.max(1)
+            }
+        });
+        let weights: Vec<usize> = weights.collect();
+        let mut remaining_weight: u128 = weights.iter().map(|&weight| weight as u128).sum();
 
-        sizes
+        for (width, weight) in widths.iter_mut().zip(weights) {
+            if weight == 0 {
+                continue;
+            }
+            // Round up as in Rich's ratio_distribute, then use the remaining
+            // budget and weights so rounding can never overspend the last column.
+            let weight = weight as u128;
+            let share = (weight * remaining as u128).div_ceil(remaining_weight);
+            let extra = usize::try_from(share).expect("share cannot exceed remaining width");
+            *width += extra;
+            remaining -= extra;
+            remaining_weight -= weight;
+        }
     }
 
     /// Render the table to segments.
@@ -1343,26 +1283,17 @@ impl Table {
             let mut cell_text = cell.clone();
             cell_text.set_style(combined_style.clone());
 
-            let overflow = self
-                .columns
-                .get(i)
-                .map_or(OverflowMethod::Fold, |c| c.overflow);
-
-            // Handle wrapping/truncation
-            cell_text.overflow = overflow;
-
-            // If overflow is Crop/Ellipsis/Ignore, wrap() handles them (returning single line or truncated line)
-            // If overflow is Fold, wrap() handles wrapping.
-            // Note: wrap() handles explicit newlines via split_lines() internally first.
-            let lines: Vec<Text> = cell_text.wrap(width);
-
-            let justify = self
-                .columns
-                .get(i)
-                .map_or(JustifyMethod::Left, |c| c.justify);
+            let column = &self.columns[i];
+            cell_text.overflow = column.overflow;
+            cell_text.no_wrap |= column.no_wrap;
+            let lines = cell_text.wrap(width);
+            let justify = column.justify;
             let mut cell_lines_segments = Vec::with_capacity(lines.len());
 
             for mut line in lines {
+                if line.no_wrap {
+                    line.truncate(width, column.overflow, false);
+                }
                 if line.cell_len() < width {
                     line.pad(width, justify);
                     // Re-apply style to ensure padding gets background color
@@ -1417,9 +1348,14 @@ impl Table {
                 }
 
                 // Content
-                if h < cell_lines.len() {
-                    // Existing line
-                    segments.extend(cell_lines[h].iter().cloned());
+                let slack = max_height - cell_lines.len();
+                let offset = match self.columns[i].vertical {
+                    VerticalAlign::Top => 0,
+                    VerticalAlign::Middle => slack / 2,
+                    VerticalAlign::Bottom => slack,
+                };
+                if let Some(line) = h.checked_sub(offset).and_then(|index| cell_lines.get(index)) {
+                    segments.extend(line.iter().cloned());
                 } else {
                     // Empty line (padding for shorter cells)
                     segments.push(Segment::new(
@@ -1909,6 +1845,41 @@ mod tests {
         assert_eq!(cell_len(line), 12);
     }
 
+
+    #[test]
+    fn expansion_assigns_every_spare_cell_once() {
+        for ratio in [None, Some(1), Some(usize::MAX)] {
+            let column = Column {
+                ratio,
+                ..Column::default()
+            };
+            let grid = Table::grid()
+                .expand(true)
+                .with_columns(vec![column; 4])
+                .with_row_cells(["a", "b", "c", "d"]);
+            for width in 4..24 {
+                let widths = grid.calculate_widths(width);
+                assert_eq!(widths.iter().sum::<usize>(), width);
+                assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+                assert_eq!(cell_len(grid.render_plain(width).trim_end_matches('\n')), width);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_ratios_assign_spare_cells_only_to_flexible_columns() {
+        let grid = Table::grid()
+            .expand(true)
+            .with_columns([
+                Column::default(),
+                Column::default().ratio(1),
+                Column::default().ratio(0),
+                Column::default().ratio(3),
+            ])
+            .with_row_cells(["a", "b", "c", "d"]);
+        assert_eq!(grid.calculate_widths(12), [1, 3, 1, 7]);
+    }
+
     #[test]
     fn test_table_min_width_expands_to_minimum() {
         let mut table = Table::new().with_column(Column::new("A")).min_width(10);
@@ -1924,6 +1895,25 @@ mod tests {
     fn test_vertical_align() {
         let col = Column::new("Test").vertical(VerticalAlign::Middle);
         assert_eq!(col.vertical, VerticalAlign::Middle);
+    }
+
+    #[test]
+    fn multiline_grid_positions_cells_within_the_rendered_row() {
+        let grid = Table::grid()
+            .padding(1, 0)
+            .with_column(Column::default().vertical(VerticalAlign::Middle))
+            .with_column(Column::default())
+            .with_column(Column::default().vertical(VerticalAlign::Bottom))
+            .with_row_cells(["M", "1\n2\n3\n4", "B"]);
+        assert_eq!(grid.render_plain(40), "  1  \nM 2  \n  3  \n  4 B\n");
+    }
+
+    #[test]
+    fn no_wrap_honors_ellipsis_and_explicit_line_breaks() {
+        let grid = Table::grid()
+            .with_column(Column::default().width(5).no_wrap().overflow(OverflowMethod::Ellipsis))
+            .with_row_cells(["abcdefghijkl\nnext"]);
+        assert_eq!(grid.render_plain(40), "ab...\nnext \n");
     }
 
     #[test]

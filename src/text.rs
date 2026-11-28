@@ -1058,14 +1058,14 @@ impl Text {
 
         let expanded = self.expand_tabs(self.tab_size);
 
-        if expanded.no_wrap || expanded.cell_len() <= width {
+        if !expanded.plain.contains('\n') && (expanded.no_wrap || expanded.cell_len() <= width) {
             return vec![expanded];
         }
 
         let mut lines = Vec::new();
 
         for line in expanded.split_lines() {
-            if line.cell_len() <= width {
+            if line.no_wrap || line.cell_len() <= width {
                 lines.push(line);
             } else {
                 lines.extend(self.wrap_line(&line, width));
@@ -1663,6 +1663,22 @@ mod tests {
         let lines = text.wrap(20);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].plain(), "hello");
+    }
+
+    #[test]
+    fn explicit_line_breaks_survive_wrapping_at_any_width() {
+        let mut text = Text::new("one\n\n界\n");
+        text.stylize(5, 6, Style::new().bold());
+        for (width, no_wrap) in [(80, false), (2, true)] {
+            text.no_wrap = no_wrap;
+            let lines = text.wrap(width);
+            assert_eq!(
+                lines.iter().map(Text::plain).collect::<Vec<_>>(),
+                ["one", "", "界", ""]
+            );
+            assert_eq!(lines[2].spans()[0].start, 0);
+            assert_eq!(lines[2].spans()[0].end, 1);
+        }
     }
 
     #[test]
