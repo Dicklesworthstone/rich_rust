@@ -216,7 +216,7 @@ pub mod prelude {
         Align, AlignLines, AlignMethod, BarStyle, Cell, Column, Columns, Constrain, Control,
         DownloadColumn, Emoji, FileSizeColumn, Inspect, InspectOptions, Layout, LayoutSplitter,
         PaddingDimensions, Panel, Pretty, PrettyOptions, ProgressBar, Region, Row, Rule, Spinner,
-        Table, TotalFileSizeColumn, Traceback, TracebackFrame, TransferSpeedColumn, Tree,
+        Table, TableEntry, TotalFileSizeColumn, Traceback, TracebackFrame, TransferSpeedColumn, Tree,
         TreeGuides, TreeNode, VerticalAlign, VerticalAlignMethod, align_text, inspect,
         print_exception,
     };

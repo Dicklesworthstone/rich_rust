@@ -130,7 +130,7 @@ pub use progress::{
     TransferSpeedColumn,
 };
 pub use rule::Rule;
-pub use table::{Cell, Column, Row, Table, VerticalAlign};
+pub use table::{Cell, Column, Row, Table, TableEntry, VerticalAlign};
 pub use traceback::{Traceback, TracebackFrame, print_exception};
 pub use tree::{Tree, TreeGuides, TreeNode};
 

@@ -329,6 +329,18 @@ let grid = Table::grid()
 console.print_renderable(&grid);
 ```
 
+Cells can also hold renderables. The table lays them out at the column width
+each time it renders, so the same table can be printed at different widths.
+
+```rust
+use rich_rust::prelude::*;
+
+let mut dashboard = Table::grid().padding(1, 0);
+let status = Panel::from_text("Online").title("Service");
+dashboard.add_row_cells([TableEntry::from("API"), TableEntry::renderable(status)]);
+Console::new().print_renderable(&dashboard);
+```
+
 ### 4. Create a Panel
 
 ```rust

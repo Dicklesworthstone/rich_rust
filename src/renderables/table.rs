@@ -67,6 +67,9 @@ use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length};
 use crate::style::Style;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
+use std::cell::OnceCell;
+use std::fmt;
+use std::sync::Arc;
 
 // PaddingDimensions is available but not needed for current implementation
 
@@ -333,15 +336,57 @@ impl<T: Into<Text>> From<T> for Cell {
     }
 }
 
-/// A table row.
-#[derive(Debug, Clone, Default)]
-pub struct Row {
+/// Contents of a table cell. A nested renderable receives its allocated column width.
+#[derive(Clone)]
+pub enum TableEntry {
+    /// Text with an optional cell-specific style.
+    Text(Cell),
+    /// An owned renderable shared when the table is cloned.
+    Renderable(Arc<dyn Renderable + Send + Sync>),
+}
+
+impl TableEntry {
+    /// Place a renderable in a cell using the enclosing console and its settings.
+    #[must_use]
+    pub fn renderable(child: impl Renderable + Send + Sync + 'static) -> Self {
+        Self::Renderable(Arc::new(child))
+    }
+}
+
+impl<T: Into<Cell>> From<T> for TableEntry {
+    fn from(value: T) -> Self {
+        Self::Text(value.into())
+    }
+}
+
+impl fmt::Debug for TableEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(cell) => fmt::Debug::fmt(cell, f),
+            Self::Renderable(_) => f.write_str("Renderable(..)"),
+        }
+    }
+}
+
+/// A table row. The default cell type accepts text, including styled text spans.
+#[derive(Debug, Clone)]
+pub struct Row<T = Cell> {
     /// Cells in this row.
-    pub cells: Vec<Cell>,
+    pub cells: Vec<T>,
     /// Row-level style.
     pub style: Style,
     /// Draw separator after this row.
     pub end_section: bool,
+}
+
+impl<T> Default for Row<T> {
+    fn default() -> Self {
+        Self {
+            cells: Vec::new(),
+            style: Style::default(),
+            end_section: false,
+        }
+    }
 }
 
 impl Row {
@@ -353,7 +398,20 @@ impl Row {
             ..Self::default()
         }
     }
+}
 
+impl Row<TableEntry> {
+    /// Create a row containing text and nested renderables.
+    #[must_use]
+    pub fn from_entries(cells: impl IntoIterator<Item = TableEntry>) -> Self {
+        Self {
+            cells: cells.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl<T> Row<T> {
     /// Set row style.
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
@@ -381,7 +439,7 @@ pub struct Table {
     /// Column definitions.
     columns: Vec<Column>,
     /// Data rows.
-    rows: Vec<Row>,
+    rows: Vec<Row<TableEntry>>,
     /// Table title.
     title: Option<Text>,
     /// Table caption (below).
@@ -515,6 +573,15 @@ impl Table {
 
     /// Add a row, creating unnamed columns for any extra cells.
     pub fn add_row(&mut self, row: Row) {
+        self.add_row_entries(Row {
+            cells: row.cells.into_iter().map(TableEntry::Text).collect(),
+            style: row.style,
+            end_section: row.end_section,
+        });
+    }
+
+    /// Add a row of text and renderables with its own style and section boundary.
+    pub fn add_row_entries(&mut self, row: Row<TableEntry>) {
         if row.cells.len() > self.columns.len() {
             self.columns.resize_with(row.cells.len(), Column::default);
         }
@@ -547,14 +614,13 @@ impl Table {
     /// This does **NOT** parse Rich markup. If you pass strings like
     /// `"[bold]text[/]"`, the literal markup will be shown. Use
     /// [`Table::add_row_markup`] if you want markup parsing.
-    pub fn add_row_cells<T: Into<Cell>>(&mut self, cells: impl IntoIterator<Item = T>) {
-        let cells: Vec<Cell> = cells.into_iter().map(Into::into).collect();
-        self.add_row(Row::new(cells));
+    pub fn add_row_cells<T: Into<TableEntry>>(&mut self, cells: impl IntoIterator<Item = T>) {
+        self.add_row_entries(Row::from_entries(cells.into_iter().map(Into::into)));
     }
 
     /// Add a row from cell values (builder pattern).
     #[must_use]
-    pub fn with_row_cells<T: Into<Cell>>(mut self, cells: impl IntoIterator<Item = T>) -> Self {
+    pub fn with_row_cells<T: Into<TableEntry>>(mut self, cells: impl IntoIterator<Item = T>) -> Self {
         self.add_row_cells(cells);
         self
     }
@@ -572,11 +638,7 @@ impl Table {
     /// table.add_row_markup(["[bold]Name[/]", "[green]Status[/]"]);
     /// ```
     pub fn add_row_markup<S: AsRef<str>>(&mut self, cells: impl IntoIterator<Item = S>) {
-        let cells: Vec<Cell> = cells
-            .into_iter()
-            .map(|s| Cell::from_markup(s.as_ref()))
-            .collect();
-        self.add_row(Row::new(cells));
+        self.add_row_cells(cells.into_iter().map(|s| Cell::from_markup(s.as_ref())));
     }
 
     /// Add a row from markup strings (builder pattern).
@@ -749,9 +811,9 @@ impl Table {
     }
 
     /// Get the effective box characters.
-    fn effective_box(&self) -> Option<&'static BoxChars> {
+    fn effective_box(&self, safe: bool) -> Option<&'static BoxChars> {
         let style = self.box_style?;
-        Some(if self.safe_box.unwrap_or(false) && !style.ascii {
+        Some(if safe && !style.ascii {
             &ASCII
         } else {
             style
@@ -792,7 +854,9 @@ impl Table {
         let overhead = self.width_overhead(num_cols);
         let available = base_max_width.saturating_sub(overhead);
 
-        // Calculate natural widths for each column
+        // A renderable without a fixed width shares the space left by text and
+        // fixed columns. No child is rendered speculatively to measure it.
+        let mut flexible_cells = Vec::new();
         let mut widths: Vec<usize> = self
             .columns
             .iter()
@@ -808,9 +872,13 @@ impl Table {
                     max_w = max_w.max(col.footer_width());
                 }
 
+                let mut has_renderable = false;
                 for row in &self.rows {
                     if let Some(cell) = row.cells.get(i) {
-                        max_w = max_w.max(cell.width());
+                        match cell {
+                            TableEntry::Text(cell) => max_w = max_w.max(cell.width()),
+                            TableEntry::Renderable(_) => has_renderable = true,
+                        }
                     }
                 }
 
@@ -822,12 +890,25 @@ impl Table {
                 let min_w = col.min_width.unwrap_or(1);
                 let max_col_w = col.max_width.unwrap_or(usize::MAX);
 
-                max_w.max(min_w).min(max_col_w)
+                let width = max_w.max(min_w).min(max_col_w);
+                if has_renderable && width < max_col_w {
+                    flexible_cells.push((i, max_col_w - width));
+                }
+                width
             })
             .collect();
 
-        // Calculate total and adjust if needed
         let mut total: usize = widths.iter().sum();
+        if !self.expand && self.width.is_none() && total < available && !flexible_cells.is_empty() {
+            // Fill capped columns first so their unused share goes to other children.
+            flexible_cells.sort_unstable_by_key(|&(index, capacity)| (capacity, index));
+            let count = flexible_cells.len();
+            for (position, (index, capacity)) in flexible_cells.into_iter().enumerate() {
+                let extra = (available - total).div_ceil(count - position).min(capacity);
+                widths[index] += extra;
+                total += extra;
+            }
+        }
 
         if total > available {
             // Need to shrink columns
@@ -951,7 +1032,53 @@ impl Table {
     /// Render the table to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'static>> {
-        let box_chars = self.effective_box();
+        let console = OnceCell::new();
+        self.render_with(max_width, self.safe_box.unwrap_or(false), |child, width| {
+            let console = console.get_or_init(Console::new);
+            Self::render_child(child, console, &console.options(), width)
+        })
+    }
+
+    fn render_child(
+        child: &dyn Renderable,
+        console: &Console,
+        options: &ConsoleOptions,
+        width: usize,
+    ) -> Text {
+        if width == 0 {
+            return Text::new("");
+        }
+        let mut options = options.clone();
+        options.min_width = width;
+        options.max_width = width;
+        options.height = None;
+        let mut text = Text::new("");
+        for segment in child.render(console, &options) {
+            if segment.is_control() {
+                continue;
+            }
+            if let Some(style) = segment.style {
+                text.append_styled(&segment.text, style);
+            } else {
+                text.append(&segment.text);
+            }
+        }
+        // The final newline terminates the child's last row. Interior blank
+        // lines belong to the child and must keep their place in the cell.
+        if text.plain().ends_with('\n') {
+            text = text.slice(0, text.len() - 1);
+        }
+        text.no_wrap = true;
+        text
+    }
+
+    fn render_with(
+        &self,
+        max_width: usize,
+        safe_box: bool,
+        render_child: impl Fn(&dyn Renderable, usize) -> Text,
+    ) -> Vec<Segment<'static>> {
+        let box_chars = self.effective_box(safe_box);
         let widths = self.calculate_widths(max_width);
 
         if widths.is_empty() {
@@ -1052,13 +1179,20 @@ impl Table {
             // Pad cells to match column count
             let mut cells: Vec<Text> = Vec::with_capacity(self.columns.len());
             let mut overrides: Vec<Option<Style>> = Vec::with_capacity(self.columns.len());
-            for i in 0..self.columns.len() {
-                if let Some(cell) = row.cells.get(i) {
-                    cells.push(cell.content.clone());
-                    overrides.push(cell.style.clone());
-                } else {
-                    cells.push(Text::new(""));
-                    overrides.push(None);
+            for (i, &width) in widths.iter().enumerate() {
+                match row.cells.get(i) {
+                    Some(TableEntry::Text(cell)) => {
+                        cells.push(cell.content.clone());
+                        overrides.push(cell.style.clone());
+                    }
+                    Some(TableEntry::Renderable(child)) => {
+                        cells.push(render_child(child.as_ref(), width));
+                        overrides.push(None);
+                    }
+                    None => {
+                        cells.push(Text::new(""));
+                        overrides.push(None);
+                    }
                 }
             }
             let cell_refs: Vec<&Text> = cells.iter().collect();
@@ -1510,13 +1644,11 @@ impl Table {
 
 impl Renderable for Table {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        if self.safe_box.is_some() {
-            return self.render(options.max_width).into_iter().collect();
-        }
-
-        // Inherit the Console's safe_box setting unless explicitly overridden.
-        let effective = self.clone().safe_box(console.safe_box());
-        effective.render(options.max_width).into_iter().collect()
+        self.render_with(
+            options.max_width,
+            self.safe_box.unwrap_or_else(|| console.safe_box()),
+            |child, width| Self::render_child(child, console, options, width),
+        )
     }
 }
 
@@ -1914,6 +2046,66 @@ mod tests {
             .with_column(Column::default().width(5).no_wrap().overflow(OverflowMethod::Ellipsis))
             .with_row_cells(["abcdefghijkl\nnext"]);
         assert_eq!(grid.render_plain(40), "ab...\nnext \n");
+    }
+
+    #[test]
+    fn nested_grid_receives_remaining_width_and_the_enclosing_console() {
+        struct Probe;
+        impl Renderable for Probe {
+            fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert!(console.safe_box());
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.min_width, options.max_width);
+                assert_eq!(options.height, None);
+                vec![
+                    Segment::styled("界", Style::new().bold()),
+                    Segment::line(),
+                    Segment::line(),
+                    Segment::new(format!("w{}", options.max_width), None),
+                    Segment::line(),
+                ]
+            }
+        }
+        let table = Table::grid()
+            .padding(1, 0)
+            .with_row_cells([TableEntry::from("x"), TableEntry::renderable(Probe)]);
+        let console = Console::builder().safe_box(true).markup(false).build();
+        for width in [8, 12] {
+            let mut options = console.options();
+            options.max_width = width;
+            options.height = Some(20);
+            let segments = Renderable::render(&table, &console, &options);
+            let output: String = segments.iter().map(|s| s.text.as_ref()).collect();
+            let lines: Vec<_> = output.lines().collect();
+            assert_eq!(lines.len(), 3);
+            assert!(lines.iter().all(|line| cell_len(line) == width));
+            assert_eq!(lines[0].trim_end(), "x 界");
+            assert!(lines[1].trim().is_empty());
+            assert_eq!(lines[2].trim(), format!("w{}", width - 2));
+            assert!(segments.iter().any(|s| {
+                s.text == "界"
+                    && s.style
+                        .as_ref()
+                        .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+            }));
+        }
+    }
+
+    #[test]
+    fn nested_tables_respect_fixed_and_capped_columns() {
+        let inner = || Table::grid().with_row_cells(["A", "B"]);
+        let table = Table::grid()
+            .padding(1, 0)
+            .with_column(Column::default().width(2))
+            .with_column(Column::default().max_width(3))
+            .with_column(Column::default())
+            .with_row_cells([
+                TableEntry::from("id"),
+                TableEntry::renderable(inner()),
+                TableEntry::renderable(inner()),
+            ]);
+        assert_eq!(table.calculate_widths(15), [2, 3, 8]);
+        assert_eq!(table.render_plain(15), "id AB  AB      \n");
     }
 
     #[test]
