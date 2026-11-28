@@ -537,9 +537,11 @@ cargo run --bin demo_showcase --features showcase -- --export
 ```rust
 use rich_rust::prelude::*;
 
-let code = r#"fn main() { println!("Hello"); }"#;
+let code = "fn main() {\n    run();\n}\n";
 let syntax = Syntax::new(code, "rust")
+    .line_range(1..=3)
     .line_numbers(true)
+    .highlight_lines([2])
     .theme("Solarized (dark)");
 
 console.print_renderable(&syntax);

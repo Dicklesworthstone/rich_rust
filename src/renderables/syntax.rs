@@ -90,7 +90,9 @@ use crate::segment::Segment;
 use crate::style::Style;
 use crate::text::Text;
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::ops::{Bound, Range, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -146,6 +148,10 @@ pub struct Syntax {
     line_numbers: bool,
     /// The starting line number (for excerpts).
     start_line: usize,
+    /// Zero-based, half-open physical source lines to display.
+    source_lines: Option<Range<usize>>,
+    /// Displayed line numbers to mark in the gutter.
+    highlight_lines: BTreeSet<usize>,
     /// The theme name to use.
     theme_name: String,
     /// Optional background color override.
@@ -173,6 +179,8 @@ impl Default for Syntax {
             language: String::from("text"),
             line_numbers: false,
             start_line: 1,
+            source_lines: None,
+            highlight_lines: BTreeSet::new(),
             theme_name: String::from(PYTHON_RICH_THEME),
             background_color: None,
             indent_guides: false,
@@ -321,6 +329,35 @@ impl Syntax {
         self
     }
 
+    /// Show a range of one-based source lines, preserving their syntax context.
+    ///
+    /// For example, `line_range(3..=5)` shows three lines, `line_range(..=5)`
+    /// shows the first five, and `line_range(3..)` continues to the end.
+    /// [`Self::start_line`] changes displayed numbers only.
+    #[must_use]
+    pub fn line_range(mut self, lines: impl RangeBounds<usize>) -> Self {
+        let start = match lines.start_bound() {
+            Bound::Included(&line) => line.saturating_sub(1),
+            Bound::Excluded(&line) => line,
+            Bound::Unbounded => 0,
+        };
+        let end = match lines.end_bound() {
+            Bound::Included(&line) => line,
+            Bound::Excluded(&line) => line.saturating_sub(1),
+            Bound::Unbounded => usize::MAX,
+        };
+        self.source_lines = Some(start..end);
+        self
+    }
+
+    /// Mark the supplied displayed line numbers with a pointer in the number gutter.
+    /// Wrapped continuations are left unmarked. Enable the gutter with [`Self::line_numbers`].
+    #[must_use]
+    pub fn highlight_lines(mut self, lines: impl IntoIterator<Item = usize>) -> Self {
+        self.highlight_lines = lines.into_iter().collect();
+        self
+    }
+
     /// Set the theme for syntax highlighting.
     ///
     /// Common themes: "python-rich-default", "base16-ocean.dark", "base16-ocean.light",
@@ -453,9 +490,18 @@ impl Syntax {
         let guide_style = base_bg_style.combine(&Style::new().dim());
 
         // Calculate line number width (digits only).
-        let line_count = self.code.lines().count();
-        let last_line = self.start_line.saturating_add(line_count.saturating_sub(1));
-        let line_num_width = last_line.to_string().len();
+        let source_lines = self.source_lines.clone().unwrap_or(0..usize::MAX);
+        let trailing_blank =
+            self.source_lines.is_some() && (self.code.is_empty() || self.code.ends_with('\n'));
+        let line_num_width = if self.line_numbers {
+            let line_count = self.code.lines().count() + usize::from(trailing_blank);
+            self.start_line
+                .saturating_add(line_count.saturating_sub(1))
+                .to_string()
+                .len()
+        } else {
+            0
+        };
         let line_number_padding = 2usize; // Rich-style line number gutter
         let line_prefix_width = if self.line_numbers {
             line_number_padding + line_num_width + 1 // +1 for trailing space after number
@@ -491,8 +537,12 @@ impl Syntax {
         }
 
         // Process each physical line (including an optional trailing newline per line).
-        for (idx, line) in LinesWithEndings::from(&self.code).enumerate() {
-            let line_num = self.start_line + idx;
+        for (idx, line) in LinesWithEndings::from(&self.code)
+            .chain(trailing_blank.then_some(""))
+            .take(source_lines.end)
+            .enumerate()
+        {
+            let line_num = self.start_line.saturating_add(idx);
 
             let normalized = line.replace("\r\n", "\n");
             let had_newline = normalized.ends_with('\n');
@@ -512,6 +562,14 @@ impl Syntax {
             } else {
                 tab_expanded
             };
+
+            if idx < source_lines.start {
+                // Multiline tokens may begin before the visible excerpt.
+                if !use_python_rich_rust {
+                    let _ = highlighter.highlight_line(&line_for_highlight, ps);
+                }
+                continue;
+            }
 
             let mut line_text = Text::new("");
             if use_python_rich_rust {
@@ -575,17 +633,23 @@ impl Syntax {
 
                 // Line number gutter (Rich-style: two-space gutter, number, trailing space).
                 if self.line_numbers {
-                    let gutter = if visual_idx == 0 {
-                        format!(
-                            "{}{:>width$} ",
-                            " ".repeat(line_number_padding),
-                            line_num,
-                            width = line_num_width
-                        )
+                    if visual_idx == 0 && self.highlight_lines.contains(&line_num) {
+                        content_line.push(Segment::styled(
+                            "❱ ",
+                            Style::new().color(Color::from_ansi(1)),
+                        ));
+                        content_line.push(Segment::styled(
+                            format!("{line_num:>line_num_width$} "),
+                            line_number_style.clone().bold(),
+                        ));
                     } else {
-                        " ".repeat(line_number_padding + line_num_width + 1)
-                    };
-                    content_line.push(Segment::new(gutter, Some(line_number_style.clone())));
+                        let gutter = if visual_idx == 0 {
+                            format!("  {line_num:>line_num_width$} ")
+                        } else {
+                            " ".repeat(line_prefix_width)
+                        };
+                        content_line.push(Segment::styled(gutter, line_number_style.clone()));
+                    }
                 }
 
                 // Highlighted code for this visual line.
@@ -615,7 +679,7 @@ impl Syntax {
 
                 // Newline between wrapped visual lines; preserve the original newline if present.
                 let is_last_visual = visual_idx + 1 == visual_lines.len();
-                if !is_last_visual || had_newline {
+                if !is_last_visual || had_newline || self.source_lines.is_some() {
                     segments.push(Segment::line());
                 }
             }
@@ -1243,6 +1307,75 @@ mod tests {
         let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
         assert!(text.contains('1'));
         assert!(text.contains('2'));
+    }
+
+    #[test]
+    fn excerpt_marks_displayed_line_once_across_wrapping() {
+        let syntax = Syntax::new("one\nabcdef\nend\nlast", "text")
+            .line_numbers(true)
+            .start_line(10)
+            .line_range(2..=3)
+            .highlight_lines([11])
+            .word_wrap(Some(3));
+        let segments = syntax.render(Some(8)).unwrap();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "❱ 11 abc\n     def\n  12 end\n");
+        let pointer = segments
+            .iter()
+            .find(|segment| segment.text == "❱ ")
+            .unwrap();
+        assert_eq!(
+            pointer.style.as_ref().unwrap().color,
+            Some(Color::from_ansi(1))
+        );
+    }
+
+    #[test]
+    fn excerpt_supports_open_and_empty_ranges_without_line_numbers() {
+        let syntax = Syntax::new("one\r\n\r\nthree\r\nfour", "text").highlight_lines([3]);
+        for (excerpt, expected) in [
+            (syntax.clone().line_range(..=2), "one\n\n"),
+            (syntax.clone().line_range(3..), "three\nfour\n"),
+            (syntax.clone().line_range(2..3), "\n"),
+            (syntax.clone().line_range(..1), ""),
+            (syntax.clone().line_range(5..), ""),
+            (syntax.line_range(..=usize::MAX), "one\n\nthree\nfour\n"),
+        ] {
+            let segments = excerpt.render(None).unwrap();
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, expected);
+        }
+    }
+
+    #[test]
+    fn excerpt_can_select_the_empty_line_at_eof() {
+        for (source, line) in [("one\n", 2), ("", 1)] {
+            let syntax = Syntax::new(source, "text").line_range(line..=line);
+            assert_eq!(syntax.render(None).unwrap(), vec![Segment::line()]);
+        }
+    }
+
+    #[test]
+    fn excerpt_starts_inside_a_multiline_token() {
+        let syntax = Syntax::new("s = \"\"\"\nreturn\n\"\"\"\nreturn\n", "python");
+        let return_style = |source: &Syntax| {
+            source
+                .render(None)
+                .unwrap()
+                .into_iter()
+                .find(|segment| segment.text == "return")
+                .and_then(|segment| segment.style)
+                .unwrap()
+        };
+        let string_style = return_style(&syntax.clone().line_range(2..=2));
+        assert_eq!(string_style, return_style(&syntax));
+        assert_ne!(string_style, return_style(&syntax.line_range(4..)));
     }
 
     #[test]
