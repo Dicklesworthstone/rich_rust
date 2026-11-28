@@ -202,6 +202,43 @@ fn test_md_nested_unordered_list() {
     assert!(text.contains("Back"));
 }
 
+/// Nested lists align to the parent's full marker, including multi-digit numbers.
+#[test]
+fn test_md_nested_list_hanging_indent_restores_parent() {
+    let source = "100. outer\n     - inner words that wrap\n\n     after\n101. next";
+    let text = render_md_text(source, 22);
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "  100. outer",
+            "         • inner words",
+            "           that wrap",
+            "       after",
+            "  101. next",
+        ]
+    );
+    assert!(
+        text.lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 22)
+    );
+}
+
+#[test]
+fn test_md_empty_parent_list_item_keeps_its_own_marker() {
+    let text = render_md_text("-\n  - child\n- next", 20);
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(lines, ["  •", "      • child", "  • next"]);
+}
+
 /// Test: Task list renders checkbox symbols.
 #[test]
 fn test_md_task_list() {
@@ -599,6 +636,183 @@ fn test_md_blockquote_multi_paragraph() {
         lines[1].starts_with("│ "),
         "second paragraph should have prefix"
     );
+}
+
+/// Closing an inner quote must retain the outer quote and its wrapping gutter.
+#[test]
+fn test_md_nested_blockquotes_restore_outer_context() {
+    let source = "> outer\n>\n> > inner words that wrap\n>\n> after\n\noutside";
+    let text = render_md_text(source, 16);
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "│ outer",
+            "│ │ inner words",
+            "│ │ that wrap",
+            "│ after",
+            "outside",
+        ]
+    );
+    assert!(
+        text.lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 16)
+    );
+}
+
+#[test]
+fn test_md_quote_and_list_prefixes_follow_document_order() {
+    let cases = [
+        (
+            "- > quoted words that wrap here\n  >\n  > after\n- next",
+            vec![
+                "  • │ quoted words",
+                "    │ that wrap",
+                "    │ here",
+                "    │ after",
+                "  • next",
+            ],
+        ),
+        (
+            "> - quoted words that wrap here\n> - next",
+            vec![
+                "│   • quoted words",
+                "│     that wrap",
+                "│     here",
+                "│   • next",
+            ],
+        ),
+    ];
+    for (source, expected) in cases {
+        let text = render_md_text(source, 18);
+        let lines: Vec<_> = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(lines, expected, "source: {source}");
+        assert!(
+            text.lines()
+                .all(|line| rich_rust::cells::cell_len(line) == 18)
+        );
+    }
+}
+
+#[test]
+fn test_md_nested_quote_preserves_wrapped_links_and_emphasis() {
+    let md = Markdown::new("> > [**abcdefghijklmno**](https://example.com)\n>\n> after");
+    let segments = md.render(10);
+    let text: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    let label: String = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.com"))
+        })
+        .map(|segment| {
+            assert!(
+                segment
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+            segment.text.as_ref()
+        })
+        .collect();
+    assert_eq!(label, "abcdefghijklmno");
+    assert!(
+        text.lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 10)
+    );
+    assert!(text.lines().any(|line| line.trim_end() == "│ after"));
+}
+
+/// Run with both markdown-only and full features: both code paths must respect
+/// container width and retain source text, including on one-cell terminals.
+#[test]
+fn test_md_nested_code_block_preserves_source_within_width() {
+    let code = "abcdefghijklmnopqrstuv";
+    let source = format!("> > ```text\n> > {code}\n> > ```");
+    for width in [1, 2, 3, 5, 12, 24] {
+        let text = render_md_text(&source, width);
+        assert!(
+            text.lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width),
+            "width {width}: {text:?}"
+        );
+        let retained: String = text.chars().filter(char::is_ascii_alphabetic).collect();
+        assert_eq!(retained, code, "width {width}: {text:?}");
+        if width >= 5 {
+            assert!(
+                text.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .all(|line| line.starts_with("│ │ "))
+            );
+        }
+    }
+}
+
+#[test]
+fn test_md_quoted_table_and_rule_keep_gutters_and_links() {
+    let source = "> > | Label | Value |\n> > | --- | --- |\n> > | [**abcdefghijklmno**](https://example.com) | 四五六 |\n> >\n> > ---\n>\n> after";
+    let md = Markdown::new(source);
+    let segments = md.render(26);
+    let text: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(
+        text.lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 26),
+        "{text:?}"
+    );
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        assert!(
+            line.starts_with("│ │ ") || line.trim_end() == "│ after",
+            "{line:?}"
+        );
+    }
+    assert!(
+        text.lines()
+            .any(|line| line == format!("│ │ {}", "─".repeat(22)))
+    );
+    let label: String = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.com"))
+        })
+        .map(|segment| {
+            assert!(
+                segment
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+            segment.text.as_ref()
+        })
+        .collect();
+    assert_eq!(label, "abcdefghijklmno");
+    let cjk: String = text
+        .chars()
+        .filter(|ch| matches!(ch, '四' | '五' | '六'))
+        .collect();
+    assert_eq!(cjk, "四五六");
 }
 
 /// Test: Blockquote content has quote_style (italic).

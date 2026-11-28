@@ -100,7 +100,7 @@
 use crate::r#box::SQUARE;
 use crate::cells;
 use crate::renderables::{Column, Table};
-use crate::segment::{Segment, adjust_line_length, line_length};
+use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::{JustifyMethod, Text};
 
@@ -325,17 +325,12 @@ impl Markdown {
         let mut segments = Vec::new();
         let mut style_stack: Vec<Style> = Vec::new();
         let mut list_stack: Vec<(bool, usize)> = Vec::new(); // (is_ordered, item_number)
-        let mut list_item_prefix_len: Vec<usize> = Vec::new();
-        let mut list_item_first_paragraph: Vec<bool> = Vec::new();
-        let mut list_item_prefix_pending = false;
+        let mut containers: Vec<MarkdownContainer> = Vec::new();
         let mut in_code_block = false;
         let mut code_block_text = String::new();
         let mut code_block_language = String::new();
         let mut code_block_use_syntax = false;
         let mut code_block_style_pushed = false;
-        let mut in_blockquote = false;
-        let mut blockquote_prefix_pending = false;
-        let mut blockquote_first_paragraph = false;
         let mut current_link_url = String::new();
         let mut image_style_pushed = false;
         let mut prose_start = None;
@@ -372,25 +367,15 @@ impl Markdown {
                 .to_string()
         };
 
-        // Helper macros to inline prefix logic (avoids borrow issues with closures)
-        macro_rules! ensure_blockquote_prefix {
+        macro_rules! ensure_prefix {
             ($segs:expr) => {
-                if table.is_none() && in_blockquote && blockquote_prefix_pending {
-                    $segs.push(Segment::new("│ ", Some(self.quote_style.clone())));
-                    blockquote_prefix_pending = false;
-                }
-            };
-        }
-
-        macro_rules! ensure_list_prefix {
-            ($segs:expr) => {
-                if table.is_none() && list_item_prefix_pending {
-                    if let Some(prefix_len) = list_item_prefix_len.last() {
-                        if *prefix_len > 0 {
-                            $segs.push(Segment::new(" ".repeat(*prefix_len), None));
-                        }
-                    }
-                    list_item_prefix_pending = false;
+                if table.is_none() {
+                    ensure_container_prefix(
+                        &mut $segs,
+                        &mut containers,
+                        &self.quote_style,
+                        max_width,
+                    );
                 }
             };
         }
@@ -399,16 +384,14 @@ impl Markdown {
             if max_width > 0 {
                 let inline = !in_code_block && table.is_none() && is_prose_event(&event);
                 if inline && prose_start.is_none() {
-                    ensure_blockquote_prefix!(segments);
-                    ensure_list_prefix!(segments);
+                    ensure_prefix!(segments);
                     prose_start = Some(segments.len());
                 } else if !inline && let Some(start) = prose_start.take() {
                     wrap_prose(
                         &mut segments,
                         start,
                         max_width,
-                        in_blockquote.then_some(&self.quote_style),
-                        list_item_prefix_len.last().copied().unwrap_or(0),
+                        &container_prefix(&containers, &self.quote_style, false),
                     );
                 }
             }
@@ -429,28 +412,18 @@ impl Markdown {
                             style_stack.push(style);
                         }
                         Tag::Paragraph => {
-                            if in_blockquote {
-                                if !blockquote_first_paragraph {
-                                    segments.push(Segment::new("\n", None));
+                            if let Some(container) = containers.last() {
+                                if !container.first_paragraph() {
+                                    finish_line(&mut segments);
                                 }
-                                blockquote_prefix_pending = true;
-                                blockquote_first_paragraph = false;
-                                if let Some(first) = list_item_first_paragraph.last_mut() {
-                                    if !*first {
-                                        list_item_prefix_pending = true;
-                                    }
-                                    *first = false;
+                                // An outer item's first paragraph may be contained in a quote.
+                                // Mark every enclosing container, retaining each one's state
+                                // when an inner quote or list item ends.
+                                for container in &mut containers {
+                                    container.mark_paragraph();
                                 }
                             } else if !segments.is_empty() && table.is_none() {
-                                if let Some(first) = list_item_first_paragraph.last_mut() {
-                                    if !*first {
-                                        segments.push(Segment::new("\n", None));
-                                        list_item_prefix_pending = true;
-                                    }
-                                    *first = false;
-                                } else {
-                                    segments.push(Segment::new("\n\n", None));
-                                }
+                                segments.push(Segment::new("\n\n", None));
                             }
                         }
                         Tag::Emphasis => {
@@ -497,8 +470,7 @@ impl Markdown {
                         }
                         Tag::Image { dest_url, .. } => {
                             // Python Rich renders images as an emoji + alt text, optionally linked.
-                            ensure_blockquote_prefix!(segments);
-                            ensure_list_prefix!(segments);
+                            ensure_prefix!(segments);
                             segments.push(Segment::new("🌆 ", None));
                             image_style_pushed = false;
                             if self.hyperlinks {
@@ -507,17 +479,23 @@ impl Markdown {
                             }
                         }
                         Tag::BlockQuote(_) => {
-                            in_blockquote = true;
-                            blockquote_first_paragraph = true;
-                            blockquote_prefix_pending = true;
                             if !segments.is_empty() {
-                                segments.push(Segment::new("\n", None));
+                                finish_line(&mut segments);
                             }
+                            containers.push(MarkdownContainer::Quote {
+                                first_paragraph: true,
+                            });
                             style_stack.push(self.quote_style.clone());
                         }
                         Tag::List(start_num) => {
+                            if containers
+                                .last()
+                                .is_some_and(MarkdownContainer::marker_pending)
+                            {
+                                ensure_prefix!(segments);
+                            }
                             if !segments.is_empty() {
-                                segments.push(Segment::new("\n", None));
+                                finish_line(&mut segments);
                             }
                             let is_ordered = start_num.is_some();
                             #[allow(clippy::cast_possible_truncation)]
@@ -525,27 +503,20 @@ impl Markdown {
                             list_stack.push((is_ordered, start));
                         }
                         Tag::Item => {
-                            ensure_blockquote_prefix!(segments);
-                            // Add indent based on list nesting
-                            let indent_len = list_stack.len() * self.list_indent;
-                            let indent = " ".repeat(indent_len);
-                            segments.push(Segment::new(indent, None));
-
                             if let Some((is_ordered, num)) = list_stack.last_mut() {
-                                if *is_ordered {
-                                    let marker = format!("{num}. ");
-                                    let marker_len = cells::cell_len(&marker);
-                                    segments.push(Segment::new(marker, None));
-                                    list_item_prefix_len.push(indent_len + marker_len);
-                                    *num += 1;
+                                let marker = if *is_ordered {
+                                    let marker = format!("{}{num}. ", " ".repeat(self.list_indent));
+                                    *num = num.saturating_add(1);
+                                    marker
                                 } else {
-                                    let marker = format!("{} ", self.bullet_char);
-                                    let marker_len = cells::cell_len(&marker);
-                                    segments.push(Segment::new(marker, None));
-                                    list_item_prefix_len.push(indent_len + marker_len);
-                                }
+                                    format!("{}{} ", " ".repeat(self.list_indent), self.bullet_char)
+                                };
+                                containers.push(MarkdownContainer::Item {
+                                    marker,
+                                    marker_pending: true,
+                                    first_paragraph: true,
+                                });
                             }
-                            list_item_first_paragraph.push(true);
                         }
                         Tag::Table(alignments) => {
                             table = Some(
@@ -578,9 +549,9 @@ impl Markdown {
                         }
                         TagEnd::CodeBlock => {
                             in_code_block = false;
+                            let content_width = container_content_width(max_width, &containers);
 
                             if code_block_use_syntax {
-                                // Render syntax-highlighted code block (plain layout parity; ANSI differs).
                                 #[cfg(feature = "syntax")]
                                 {
                                     let lang = if code_block_language.is_empty() {
@@ -589,69 +560,59 @@ impl Markdown {
                                         std::mem::take(&mut code_block_language)
                                     };
 
-                                    // Python Rich Markdown always enables `Syntax(word_wrap=True, padding=1)`.
-                                    // Model `word_wrap=True` by setting `word_wrap(Some(max_width))` so Syntax
-                                    // uses the available console width (it will clamp internally as needed).
+                                    // Enclosing containers own their gutters. Reserve those cells
+                                    // before Syntax lays out its code, and reserve the code padding
+                                    // before wrapping nested blocks so no source text is cropped.
+                                    let horizontal_padding = if content_width == 0 {
+                                        1
+                                    } else {
+                                        content_width.saturating_sub(1).min(2) / 2
+                                    };
+                                    let wrap_width = if containers.is_empty() || content_width == 0
+                                    {
+                                        content_width
+                                    } else {
+                                        content_width.saturating_sub(horizontal_padding * 2).max(1)
+                                    };
                                     let syntax = Syntax::new(code_block_text.clone(), lang)
-                                        .word_wrap(Some(max_width))
-                                        .padding(1, 1);
+                                        .word_wrap(Some(wrap_width))
+                                        .padding(1, horizontal_padding);
 
                                     // If the lexer name is unknown, fall back to plain text while keeping the
                                     // same layout/padding; never silently drop code block content.
-                                    let mut syntax_segments: Vec<Segment<'static>> =
-                                        if let Ok(segs) = syntax.render(Some(max_width)) {
+                                    let syntax_segments: Vec<Segment<'static>> = if let Ok(segs) =
+                                        syntax.render(Some(content_width))
+                                    {
+                                        segs.into_iter().map(Segment::into_owned).collect()
+                                    } else {
+                                        let fallback = Syntax::new(code_block_text.clone(), "text")
+                                            .word_wrap(Some(wrap_width))
+                                            .padding(1, horizontal_padding);
+                                        if let Ok(segs) = fallback.render(Some(content_width)) {
                                             segs.into_iter().map(Segment::into_owned).collect()
                                         } else {
-                                            let fallback =
-                                                Syntax::new(code_block_text.clone(), "text")
-                                                    .word_wrap(Some(max_width))
-                                                    .padding(1, 1);
-                                            if let Ok(segs) = fallback.render(Some(max_width)) {
-                                                segs.into_iter().map(Segment::into_owned).collect()
-                                            } else {
-                                                code_block_text
-                                                    .lines()
-                                                    .flat_map(|line| {
-                                                        [
-                                                            Segment::new(
-                                                                format!("  {line}"),
-                                                                Some(self.code_block_style.clone()),
-                                                            ),
-                                                            Segment::new("\n", None),
-                                                        ]
-                                                    })
-                                                    .collect()
-                                            }
-                                        };
-
-                                    // Ensure blockquote/list indentation prefixes are applied per line,
-                                    // using the same mechanism as the non-syntax code block path.
-                                    let needs_quote_prefix = in_blockquote;
-                                    let needs_list_prefix = !list_item_prefix_len.is_empty();
-                                    let mut at_line_start = true;
-                                    for seg in syntax_segments.drain(..) {
-                                        if at_line_start {
-                                            blockquote_prefix_pending = needs_quote_prefix;
-                                            list_item_prefix_pending = needs_list_prefix;
-                                            ensure_blockquote_prefix!(segments);
-                                            ensure_list_prefix!(segments);
-                                            at_line_start = false;
+                                            code_block_text
+                                                .lines()
+                                                .flat_map(|line| {
+                                                    [
+                                                        Segment::new(
+                                                            format!("  {line}"),
+                                                            Some(self.code_block_style.clone()),
+                                                        ),
+                                                        Segment::new("\n", None),
+                                                    ]
+                                                })
+                                                .collect()
                                         }
-                                        let is_newline = seg.text == "\n";
-                                        segments.push(seg);
-                                        if is_newline {
-                                            at_line_start = true;
-                                        }
-                                    }
+                                    };
 
-                                    // If we're still inside a blockquote/list, the next block should
-                                    // start with the appropriate prefix.
-                                    if in_blockquote {
-                                        blockquote_prefix_pending = true;
-                                    }
-                                    if !list_item_prefix_len.is_empty() {
-                                        list_item_prefix_pending = true;
-                                    }
+                                    append_container_block(
+                                        &mut segments,
+                                        syntax_segments,
+                                        &mut containers,
+                                        &self.quote_style,
+                                        max_width,
+                                    );
                                 }
                                 #[cfg(not(feature = "syntax"))]
                                 {
@@ -660,19 +621,17 @@ impl Markdown {
                             } else {
                                 let current_style = combined_style(&style_stack);
                                 for line in code_block_text.lines() {
-                                    ensure_blockquote_prefix!(segments);
-                                    ensure_list_prefix!(segments);
-                                    segments.push(Segment::new(
-                                        format!("  {line}"),
-                                        current_style.clone(),
-                                    ));
-                                    segments.push(Segment::new("\n", None));
-                                    if in_blockquote {
-                                        blockquote_prefix_pending = true;
-                                    }
-                                    if !list_item_prefix_len.is_empty() {
-                                        list_item_prefix_pending = true;
-                                    }
+                                    append_container_block(
+                                        &mut segments,
+                                        render_plain_code_line(
+                                            line,
+                                            current_style.clone(),
+                                            content_width,
+                                        ),
+                                        &mut containers,
+                                        &self.quote_style,
+                                        max_width,
+                                    );
                                 }
                                 if code_block_style_pushed {
                                     style_stack.pop();
@@ -699,28 +658,38 @@ impl Markdown {
                             image_style_pushed = false;
                         }
                         TagEnd::BlockQuote(_) => {
-                            in_blockquote = false;
-                            blockquote_prefix_pending = false;
-                            blockquote_first_paragraph = false;
+                            containers.pop();
                             style_stack.pop();
                         }
                         TagEnd::List(_) => {
                             list_stack.pop();
                         }
                         TagEnd::Item => {
-                            segments.push(Segment::new("\n", None));
-                            list_item_prefix_len.pop();
-                            list_item_first_paragraph.pop();
-                            list_item_prefix_pending = false;
-                            if in_blockquote {
-                                blockquote_prefix_pending = true;
+                            if containers
+                                .last()
+                                .is_some_and(MarkdownContainer::marker_pending)
+                            {
+                                ensure_prefix!(segments);
                             }
+                            finish_line(&mut segments);
+                            containers.pop();
                         }
                         TagEnd::Table => {
                             if let Some(table) = table.take() {
                                 // render(0) requests natural, unpadded Markdown output.
-                                let width = if max_width == 0 { usize::MAX } else { max_width };
-                                segments.extend(table.render(width));
+                                let content_width = container_content_width(max_width, &containers);
+                                let width = if content_width == 0 {
+                                    usize::MAX
+                                } else {
+                                    content_width
+                                };
+                                append_container_block(
+                                    &mut segments,
+                                    table.render(width),
+                                    &mut containers,
+                                    &self.quote_style,
+                                    max_width,
+                                );
                             }
                         }
                         TagEnd::TableHead => {
@@ -752,14 +721,12 @@ impl Markdown {
                     if in_code_block {
                         code_block_text.push_str(&text);
                     } else {
-                        ensure_blockquote_prefix!(segments);
-                        ensure_list_prefix!(segments);
+                        ensure_prefix!(segments);
                         segments.push(Segment::new(text.to_string(), combined_style(&style_stack)));
                     }
                 }
                 Event::Code(code) => {
-                    ensure_blockquote_prefix!(segments);
-                    ensure_list_prefix!(segments);
+                    ensure_prefix!(segments);
                     let label = if table.is_some() {
                         code.to_string()
                     } else {
@@ -778,18 +745,17 @@ impl Markdown {
                         segments.push(Segment::new(" ", None));
                     } else {
                         segments.push(Segment::new("\n", None));
-                        if in_blockquote {
-                            blockquote_prefix_pending = true;
-                        }
-                        if !list_item_prefix_len.is_empty() {
-                            list_item_prefix_pending = true;
-                        }
                     }
                 }
                 Event::Rule => {
-                    let rule_width = if max_width > 0 { max_width } else { 40 };
+                    let rule_width = if max_width > 0 {
+                        container_content_width(max_width, &containers)
+                    } else {
+                        40
+                    };
                     let rule_width = rule_width.max(1);
                     segments.push(Segment::new("\n", None));
+                    ensure_prefix!(segments);
                     segments.push(Segment::new(
                         "─".repeat(rule_width),
                         Some(Style::new().color_str("bright_black").unwrap_or_default()),
@@ -805,6 +771,7 @@ impl Markdown {
                     } else {
                         Style::new().color_str("bright_black").unwrap_or_default()
                     };
+                    ensure_prefix!(segments);
                     segments.push(Segment::new(checkbox.to_string(), Some(style)));
                 }
                 _ => {}
@@ -825,6 +792,184 @@ impl Markdown {
     }
 }
 
+/// Prefixes follow the nesting order in the document. A quote inside a list
+/// therefore has a different gutter from a list inside a quote.
+enum MarkdownContainer {
+    Quote {
+        first_paragraph: bool,
+    },
+    Item {
+        marker: String,
+        marker_pending: bool,
+        first_paragraph: bool,
+    },
+}
+
+impl MarkdownContainer {
+    const fn first_paragraph(&self) -> bool {
+        match self {
+            Self::Quote { first_paragraph }
+            | Self::Item {
+                first_paragraph, ..
+            } => *first_paragraph,
+        }
+    }
+
+    const fn mark_paragraph(&mut self) {
+        match self {
+            Self::Quote { first_paragraph }
+            | Self::Item {
+                first_paragraph, ..
+            } => *first_paragraph = false,
+        }
+    }
+
+    const fn marker_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Item {
+                marker_pending: true,
+                ..
+            }
+        )
+    }
+
+    fn width(&self) -> usize {
+        match self {
+            Self::Quote { .. } => 2,
+            Self::Item { marker, .. } => cells::cell_len(marker),
+        }
+    }
+}
+
+fn container_content_width(width: usize, containers: &[MarkdownContainer]) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let gutter = containers.iter().fold(0usize, |sum, container| {
+        sum.saturating_add(container.width())
+    });
+    width.saturating_sub(gutter).max(1)
+}
+
+fn container_prefix(
+    containers: &[MarkdownContainer],
+    quote_style: &Style,
+    include_markers: bool,
+) -> Vec<Segment<'static>> {
+    containers
+        .iter()
+        .map(|container| match container {
+            MarkdownContainer::Quote { .. } => Segment::styled("│ ", quote_style.clone()),
+            MarkdownContainer::Item {
+                marker,
+                marker_pending,
+                ..
+            } => Segment::plain(if include_markers && *marker_pending {
+                marker.clone()
+            } else {
+                " ".repeat(cells::cell_len(marker))
+            }),
+        })
+        .collect()
+}
+
+fn at_line_start(segments: &[Segment<'_>]) -> bool {
+    segments
+        .iter()
+        .rev()
+        .find(|segment| !segment.text.is_empty())
+        .is_none_or(|segment| segment.text.ends_with('\n'))
+}
+
+fn finish_line(segments: &mut Vec<Segment<'_>>) {
+    if !at_line_start(segments) {
+        segments.push(Segment::line());
+    }
+}
+
+fn ensure_container_prefix(
+    segments: &mut Vec<Segment<'_>>,
+    containers: &mut [MarkdownContainer],
+    quote_style: &Style,
+    width: usize,
+) {
+    if !at_line_start(segments) {
+        return;
+    }
+    let mut prefix = container_prefix(containers, quote_style, true);
+    if width > 0 {
+        // Always leave a cell for content on terminals narrower than the gutter.
+        prefix = adjust_line_length(prefix, width.saturating_sub(1), None, false);
+    }
+    segments.extend(prefix);
+    for container in containers {
+        container.mark_paragraph();
+        if let MarkdownContainer::Item { marker_pending, .. } = container {
+            *marker_pending = false;
+        }
+    }
+}
+
+fn append_container_block<'a>(
+    segments: &mut Vec<Segment<'a>>,
+    block: Vec<Segment<'a>>,
+    containers: &mut [MarkdownContainer],
+    quote_style: &Style,
+    width: usize,
+) {
+    if containers.is_empty() {
+        segments.extend(block);
+        return;
+    }
+    let content_width = container_content_width(width, containers);
+    let lines = split_lines(block.into_iter());
+    let last = lines.len().saturating_sub(1);
+    for (index, mut line) in lines.into_iter().enumerate() {
+        // split_lines keeps an empty final line for a trailing newline. Its
+        // prefix belongs to the next block and must not be emitted twice.
+        if index == last && line.is_empty() {
+            break;
+        }
+        ensure_container_prefix(segments, containers, quote_style, width);
+        if width > 0 {
+            line = adjust_line_length(line, content_width, None, false);
+        }
+        segments.extend(line);
+        if index < last {
+            segments.push(Segment::line());
+        }
+    }
+}
+
+fn render_plain_code_line(line: &str, style: Option<Style>, width: usize) -> Vec<Segment<'static>> {
+    if width == 0 {
+        return vec![Segment::new(format!("  {line}"), style), Segment::line()];
+    }
+    let indent = " ".repeat(width.saturating_sub(1).min(2));
+    let content_width = width - indent.len();
+    let mut result = Vec::new();
+    let mut remaining = line;
+    loop {
+        let (part, rest) = cells::chop_cells(remaining, content_width);
+        result.push(Segment::new(indent.clone(), style.clone()));
+        if part.is_empty() && !rest.is_empty() {
+            // A wide character cannot fit in a one-cell content area. Consume
+            // it with the same blank-cell clipping semantics as other renderables.
+            result.push(Segment::new(" ", style.clone()));
+            remaining = &rest[rest.chars().next().map_or(0, char::len_utf8)..];
+        } else {
+            result.push(Segment::new(part.to_string(), style.clone()));
+            remaining = rest;
+        }
+        result.push(Segment::line());
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    result
+}
+
 /// Inline tokens form one word-wrapping unit, even when a word changes style midway.
 fn is_prose_event(event: &Event<'_>) -> bool {
     matches!(
@@ -836,10 +981,18 @@ fn is_prose_event(event: &Event<'_>) -> bool {
             | Event::FootnoteReference(_)
             | Event::TaskListMarker(_)
             | Event::Start(
-                Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }
+                Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Strikethrough
+                    | Tag::Link { .. }
+                    | Tag::Image { .. }
             )
             | Event::End(
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image
+                TagEnd::Emphasis
+                    | TagEnd::Strong
+                    | TagEnd::Strikethrough
+                    | TagEnd::Link
+                    | TagEnd::Image
             )
     )
 }
@@ -856,14 +1009,8 @@ fn take_styled_text(segments: &mut Vec<Segment<'_>>, start: usize) -> Text {
     text
 }
 
-fn wrap_prose(
-    segments: &mut Vec<Segment<'_>>,
-    start: usize,
-    width: usize,
-    quote_style: Option<&Style>,
-    indent: usize,
-) {
-    let gutter_width = indent.saturating_add(if quote_style.is_some() { 2 } else { 0 });
+fn wrap_prose(segments: &mut Vec<Segment<'_>>, start: usize, width: usize, prefix: &[Segment<'_>]) {
+    let gutter_width = line_length(prefix);
     let content_width = width.saturating_sub(gutter_width).max(1);
     if gutter_width < width && line_length(&segments[start..]) <= content_width {
         return;
@@ -871,34 +1018,21 @@ fn wrap_prose(
 
     let text = take_styled_text(segments, start);
     let gutter_limit = width - content_width;
-    if gutter_width > gutter_limit {
-        // On a very narrow terminal, leave one cell for content even when the
-        // original quote/list marker and indentation fill the whole line.
-        let prefix_start = segments
-            .iter()
-            .rposition(|segment| segment.text.ends_with('\n'))
-            .map_or(0, |index| index + 1);
-        let prefix = segments.split_off(prefix_start);
-        segments.extend(adjust_line_length(prefix, gutter_limit, None, false));
-    }
     for (index, line) in text.wrap(content_width).into_iter().enumerate() {
         if index > 0 {
             segments.push(Segment::line());
-            let mut remaining = gutter_limit;
-            if let Some(style) = quote_style {
-                let quote = match remaining {
-                    0 => "",
-                    1 => "│",
-                    _ => "│ ",
-                };
-                segments.push(Segment::new(quote, Some(style.clone())));
-                remaining = remaining.saturating_sub(2);
-            }
-            if remaining > 0 {
-                segments.push(Segment::new(" ".repeat(remaining), None));
-            }
+            segments.extend(adjust_line_length(
+                prefix.iter().cloned().map(Segment::into_owned).collect(),
+                gutter_limit,
+                None,
+                false,
+            ));
         }
-        let rendered = line.render("").into_iter().map(Segment::into_owned).collect();
+        let rendered = line
+            .render("")
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect();
         segments.extend(adjust_line_length(rendered, content_width, None, false));
     }
 }
@@ -1268,7 +1402,8 @@ mod tests {
 
     #[test]
     fn linked_inline_code_preserves_both_styles_across_lines() {
-        let md = Markdown::new("[`abcdefgh`](https://example.org)").code_style(Style::new().italic());
+        let md =
+            Markdown::new("[`abcdefgh`](https://example.org)").code_style(Style::new().italic());
         let segments = md.render(5);
         let mut label = String::new();
         for segment in &segments {
@@ -1287,8 +1422,15 @@ mod tests {
         let md = Markdown::new("- one two three\n\n> 四五六七八");
         let plain: String = md.render(10).iter().map(|s| s.text.as_ref()).collect();
         assert!(plain.lines().all(|line| cells::cell_len(line) == 10));
-        let lines: Vec<_> = plain.lines().map(str::trim_end).filter(|s| !s.is_empty()).collect();
-        assert_eq!(lines, ["  • one", "    two", "    three", "│ 四五六七", "│ 八"]);
+        let lines: Vec<_> = plain
+            .lines()
+            .map(str::trim_end)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            lines,
+            ["  • one", "    two", "    three", "│ 四五六七", "│ 八"]
+        );
     }
 
     #[test]
