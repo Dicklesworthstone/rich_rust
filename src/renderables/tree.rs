@@ -5,7 +5,7 @@
 
 use crate::console::{Console, ConsoleOptions};
 use crate::renderables::Renderable;
-use crate::segment::Segment;
+use crate::segment::{Segment, adjust_line_length};
 use crate::style::Style;
 use crate::text::Text;
 
@@ -293,42 +293,68 @@ impl Tree {
         self
     }
 
-    /// Render the tree to segments.
+    /// Render the tree without a width constraint, preserving multiline labels.
     #[must_use]
     pub fn render(&self) -> Vec<Segment<'_>> {
+        self.render_with_options(None)
+    }
+
+    /// Render the tree within a cell width, wrapping labels after their guides.
+    ///
+    /// Continuation lines keep the ancestor guides and label styles. A width of
+    /// zero produces no output; guides are cropped if they fill the whole width.
+    #[must_use]
+    pub fn render_with_width(&self, width: usize) -> Vec<Segment<'_>> {
+        self.render_with_options(Some(&ConsoleOptions {
+            max_width: width,
+            ..ConsoleOptions::default()
+        }))
+    }
+
+    fn render_with_options(&self, options: Option<&ConsoleOptions>) -> Vec<Segment<'static>> {
+        if options.is_some_and(|options| options.max_width == 0) {
+            return Vec::new();
+        }
         let mut segments = Vec::new();
         let prefix_stack: Vec<bool> = Vec::new();
 
         if self.show_root {
-            self.render_node(&self.root, &mut segments, &prefix_stack, true, 0);
-        } else {
+            self.render_node(&self.root, &mut segments, &prefix_stack, true, 0, options);
+        } else if self.root.is_expanded() {
             // Render children directly
             let children = &self.root.children;
             for (i, child) in children.iter().enumerate() {
                 let is_last = i == children.len() - 1;
-                self.render_node(child, &mut segments, &prefix_stack, is_last, 0);
+                self.render_node(child, &mut segments, &prefix_stack, is_last, 0, options);
             }
         }
 
         segments
     }
 
-    fn sanitize_label(label: &Text) -> Text {
-        if !label.plain().contains('\n') {
-            return label.clone();
+    fn node_label(&self, node: &TreeNode) -> Text {
+        let mut label = Text::new("");
+        label.justify = node.label.justify;
+        label.overflow = node.label.overflow;
+        label.no_wrap = node.label.no_wrap;
+        label.tab_size = node.label.tab_size;
+        if let Some(icon) = node.get_icon() {
+            label.append_styled(&format!("{icon} "), node.icon_style.clone());
         }
 
-        let mut sanitized = Text::new(label.plain().replace('\n', " "));
-        sanitized.set_style(label.style().clone());
-        sanitized.justify = label.justify;
-        sanitized.overflow = label.overflow;
-        sanitized.no_wrap = label.no_wrap;
-        sanitized.end.clone_from(&label.end);
-        sanitized.tab_size = label.tab_size;
-        for span in label.spans() {
-            sanitized.stylize(span.start, span.end, span.style.clone());
+        // Resolve the label's overlapping spans before prepending an icon so
+        // that its base style and hyperlinks remain confined to the label.
+        for segment in node.label.render("") {
+            let mut style = segment.style.unwrap_or_default();
+            if let Some(highlight) = &self.highlight_style {
+                style = style.combine(highlight);
+            }
+            label.append_styled(segment.text.as_ref(), style);
         }
-        sanitized
+        if node.has_children() && !node.is_expanded() {
+            label.append_styled(" [...]", self.guide_style.clone());
+        }
+        label
     }
 
     /// Render a single node and its children recursively.
@@ -336,75 +362,86 @@ impl Tree {
         clippy::cast_possible_wrap,
         reason = "tree depth will never exceed isize::MAX"
     )]
-    fn render_node<'a>(
-        &'a self,
-        node: &'a TreeNode,
-        segments: &mut Vec<Segment<'a>>,
+    fn render_node(
+        &self,
+        node: &TreeNode,
+        segments: &mut Vec<Segment<'static>>,
         prefix_stack: &[bool],
         is_last: bool,
         depth: usize,
+        options: Option<&ConsoleOptions>,
     ) {
         // Check depth limit
         if self.max_depth >= 0 && depth as isize > self.max_depth {
             return;
         }
 
-        // Build the prefix (guides from ancestors)
+        let mut ancestor_prefix = Vec::with_capacity(prefix_stack.len());
         for &has_more_siblings in prefix_stack {
             let guide = if has_more_siblings {
                 self.guides.vertical()
             } else {
                 self.guides.space()
             };
-            segments.push(Segment::new(guide, Some(self.guide_style.clone())));
-        }
-
-        // Add the branch guide for this node (if not root at depth 0)
-        if depth > 0 || !self.show_root {
-            let guide = if is_last {
-                self.guides.last()
-            } else {
-                self.guides.branch()
-            };
-            segments.push(Segment::new(guide, Some(self.guide_style.clone())));
-        }
-
-        // Add icon if present
-        if let Some(icon) = node.get_icon() {
-            segments.push(Segment::new(
-                format!("{icon} "),
-                Some(node.icon_style.clone()),
+            ancestor_prefix.push(Segment::new(
+                guide.to_owned(),
+                Some(self.guide_style.clone()),
             ));
         }
 
-        // Sanitize label newlines to avoid broken tree line structure.
-        let label_text = Self::sanitize_label(&node.label);
+        let has_branch = depth > 0 || !self.show_root;
+        let prefix_width = ancestor_prefix
+            .iter()
+            .map(Segment::cell_length)
+            .sum::<usize>()
+            + if has_branch {
+                crate::cells::cell_len(self.guides.branch())
+            } else {
+                0
+            };
+        let mut label = self.node_label(node);
+        let lines = if let Some(options) = options {
+            label.overflow = options.overflow.unwrap_or(label.overflow);
+            label.no_wrap = options.no_wrap.unwrap_or(label.no_wrap);
+            label.justify = options.justify.unwrap_or(label.justify);
+            label.wrap(options.max_width.saturating_sub(prefix_width))
+        } else {
+            label.expand_tabs(label.tab_size).split_lines()
+        };
 
-        let mut label_segments: Vec<Segment<'static>> = label_text
-            .render("")
-            .into_iter()
-            .map(Segment::into_owned)
-            .collect();
-        if let Some(ref highlight) = self.highlight_style {
-            for segment in &mut label_segments {
-                if !segment.is_control() {
-                    segment.style = Some(match segment.style.take() {
-                        Some(existing) => existing.combine(highlight),
-                        None => highlight.clone(),
-                    });
+        for (index, mut line) in lines.into_iter().enumerate() {
+            let mut rendered = ancestor_prefix.clone();
+            if has_branch {
+                let guide = match (index == 0, is_last) {
+                    (true, true) => self.guides.last(),
+                    (true, false) => self.guides.branch(),
+                    (false, true) => self.guides.space(),
+                    (false, false) => self.guides.vertical(),
+                };
+                rendered.push(Segment::new(
+                    guide.to_owned(),
+                    Some(self.guide_style.clone()),
+                ));
+            }
+            if let Some(options) = options {
+                let content_width = options.max_width.saturating_sub(prefix_width);
+                line.truncate(content_width, label.overflow, false);
+                if matches!(
+                    label.justify,
+                    crate::text::JustifyMethod::Center
+                        | crate::text::JustifyMethod::Right
+                        | crate::text::JustifyMethod::Full
+                ) {
+                    line.pad(content_width, label.justify);
                 }
             }
+            rendered.extend(line.render("").into_iter().map(Segment::into_owned));
+            if let Some(options) = options {
+                rendered = adjust_line_length(rendered, options.max_width, None, false);
+            }
+            segments.extend(rendered);
+            segments.push(Segment::line());
         }
-        for segment in label_segments {
-            segments.push(segment);
-        }
-
-        // Add collapse indicator if has children but collapsed
-        if node.has_children() && !node.is_expanded() {
-            segments.push(Segment::new(" [...]", Some(self.guide_style.clone())));
-        }
-
-        segments.push(Segment::line());
 
         // Render children if expanded
         if node.is_expanded() {
@@ -416,7 +453,14 @@ impl Tree {
 
             for (i, child) in children.iter().enumerate() {
                 let child_is_last = i == children.len() - 1;
-                self.render_node(child, segments, &new_prefix_stack, child_is_last, depth + 1);
+                self.render_node(
+                    child,
+                    segments,
+                    &new_prefix_stack,
+                    child_is_last,
+                    depth + 1,
+                    options,
+                );
             }
         }
     }
@@ -432,8 +476,8 @@ impl Tree {
 }
 
 impl Renderable for Tree {
-    fn render<'a>(&'a self, _console: &Console, _options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.render()
+    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        self.render_with_options(Some(options))
     }
 }
 
@@ -564,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tree_render_preserves_spans_after_newline_sanitization() {
+    fn test_tree_render_preserves_multiline_labels_and_spans() {
         use crate::style::Attributes;
 
         let mut label = Text::new("root\nnode");
@@ -573,8 +617,7 @@ mod tests {
         let tree = Tree::new(TreeNode::new(label));
 
         let rendered = tree.render_plain();
-        assert!(rendered.contains("root node"));
-        assert!(!rendered.contains("root\nnode"));
+        assert_eq!(rendered, "root\nnode\n");
 
         let segments = tree.render();
         let has_italic_node = segments.iter().any(|seg| {
@@ -585,6 +628,136 @@ mod tests {
                     .is_some_and(|style| style.attributes.contains(Attributes::ITALIC))
         });
         assert!(has_italic_node);
+    }
+
+    #[test]
+    fn test_tree_wrapping_preserves_ancestor_and_sibling_guides() {
+        let tree = Tree::with_label("root")
+            .child(TreeNode::new("alpha beta gamma").child(TreeNode::new("leaf one\nleaf two")))
+            .child(TreeNode::new("last\nlast line"));
+
+        // Independently rendered with Python Rich 13.9.4 at these widths.
+        for (width, expected) in [
+            (
+                14,
+                "root\n├── alpha beta\n│   gamma\n│   └── leaf \n│       one\n│       leaf \n│       two\n└── last\n    last line\n",
+            ),
+            (
+                20,
+                "root\n├── alpha beta gamma\n│   └── leaf one\n│       leaf two\n└── last\n    last line\n",
+            ),
+        ] {
+            let actual: String = tree
+                .render_with_width(width)
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(actual, expected, "width {width}");
+        }
+    }
+
+    #[test]
+    fn test_tree_wrap_retains_label_links_and_highlight() {
+        use crate::style::Attributes;
+
+        let label = Text::styled(
+            "alpha beta gamma",
+            Style::new().bold().link("https://example.com"),
+        );
+        let tree = Tree::with_label("root")
+            .child(TreeNode::new(label))
+            .highlight_style(Style::new().italic());
+        let console = Console::builder().width(10).build();
+        let segments = Renderable::render(&tree, &console, &console.options());
+        let words: Vec<_> = segments
+            .iter()
+            .filter(|segment| {
+                segment.text.contains("alpha")
+                    || segment.text.contains("beta")
+                    || segment.text.contains("gamma")
+            })
+            .collect();
+        assert_eq!(words.len(), 3);
+        for word in words {
+            let style = word.style.as_ref().unwrap();
+            assert!(
+                style
+                    .attributes
+                    .contains(Attributes::BOLD | Attributes::ITALIC)
+            );
+            assert_eq!(style.link.as_deref(), Some("https://example.com"));
+        }
+        for segment in &segments {
+            if segment.text.contains('└') {
+                assert!(segment.style.as_ref().unwrap().link.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_tree_respects_small_widths_for_all_guides_and_unicode() {
+        for guides in [
+            TreeGuides::Ascii,
+            TreeGuides::Unicode,
+            TreeGuides::Bold,
+            TreeGuides::Double,
+            TreeGuides::Rounded,
+        ] {
+            let tree = Tree::new(
+                TreeNode::with_icon("📁", "root 世界")
+                    .child(TreeNode::new("中日\ne\u{301}").child(TreeNode::new("leaf")))
+                    .child(TreeNode::new("next")),
+            )
+            .guides(guides);
+            for width in 0..=24 {
+                let rendered = tree.render_with_width(width);
+                if width == 0 {
+                    assert!(rendered.is_empty());
+                } else {
+                    for line in crate::segment::split_lines(rendered.into_iter()) {
+                        assert!(line.iter().map(Segment::cell_length).sum::<usize>() <= width);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_tree_continuation_lines_preserve_empty_lines_and_collapsed_state() {
+        let tree = Tree::with_label("root")
+            .child(TreeNode::new("first\n\nthird"))
+            .child(
+                TreeNode::new("closed")
+                    .child(TreeNode::new("secret"))
+                    .collapsed(),
+            );
+        assert_eq!(
+            tree.render_plain(),
+            "root\n├── first\n│   \n│   third\n└── closed [...]\n"
+        );
+        let hidden = Tree::new(
+            TreeNode::new("root")
+                .child(TreeNode::new("secret"))
+                .collapsed(),
+        )
+        .hide_root();
+        assert!(hidden.render().is_empty());
+    }
+
+    #[test]
+    fn test_tree_uses_enclosing_console_overflow_options() {
+        let tree = Tree::with_label("root").child(TreeNode::new("abcdefghijk"));
+        let console = Console::builder().width(12).build();
+        let options = ConsoleOptions {
+            no_wrap: Some(true),
+            overflow: Some(crate::text::OverflowMethod::Ellipsis),
+            ..console.options()
+        };
+        let rendered: String = Renderable::render(&tree, &console, &options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(rendered, "root\n└── abcde...\n");
     }
 
     #[test]
