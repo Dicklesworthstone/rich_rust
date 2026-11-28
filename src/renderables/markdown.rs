@@ -97,11 +97,12 @@
 //!   unless the `syntax` feature is enabled and a language is present (then it renders via `Syntax`).
 //! - **Hyperlinks**: Use `.hyperlinks(false)` to disable OSC8 and show a URL suffix (Python Rich-compatible).
 
-use std::fmt::Write;
-
+use crate::r#box::SQUARE;
 use crate::cells;
+use crate::renderables::{Column, Table};
 use crate::segment::Segment;
 use crate::style::Style;
+use crate::text::{JustifyMethod, Text};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -339,13 +340,10 @@ impl Markdown {
         let mut image_style_pushed = false;
 
         // Table state
-        let mut in_table = false;
-        let mut table_alignments: Vec<Alignment> = Vec::new();
-        let mut table_rows: Vec<Vec<String>> = Vec::new();
-        let mut current_row: Vec<String> = Vec::new();
-        let mut current_cell_content = String::new();
-        let mut in_table_head = false;
-        let mut header_row = None;
+        let mut table: Option<Table> = None;
+        let mut table_alignments = Vec::new();
+        let mut current_row = Vec::new();
+        let mut cell_start = 0;
 
         let options = Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TABLES
@@ -376,7 +374,7 @@ impl Markdown {
         // Helper macros to inline prefix logic (avoids borrow issues with closures)
         macro_rules! ensure_blockquote_prefix {
             ($segs:expr) => {
-                if in_blockquote && blockquote_prefix_pending {
+                if table.is_none() && in_blockquote && blockquote_prefix_pending {
                     $segs.push(Segment::new("│ ", Some(self.quote_style.clone())));
                     blockquote_prefix_pending = false;
                 }
@@ -385,7 +383,7 @@ impl Markdown {
 
         macro_rules! ensure_list_prefix {
             ($segs:expr) => {
-                if list_item_prefix_pending {
+                if table.is_none() && list_item_prefix_pending {
                     if let Some(prefix_len) = list_item_prefix_len.last() {
                         if *prefix_len > 0 {
                             $segs.push(Segment::new(" ".repeat(*prefix_len), None));
@@ -426,7 +424,7 @@ impl Markdown {
                                     }
                                     *first = false;
                                 }
-                            } else if !segments.is_empty() && !in_table {
+                            } else if !segments.is_empty() && table.is_none() {
                                 if let Some(first) = list_item_first_paragraph.last_mut() {
                                     if !*first {
                                         segments.push(Segment::new("\n", None));
@@ -533,23 +531,21 @@ impl Markdown {
                             list_item_first_paragraph.push(true);
                         }
                         Tag::Table(alignments) => {
-                            in_table = true;
-                            table_alignments.clone_from(&alignments);
-                            table_rows.clear();
-                            header_row = None;
+                            table = Some(
+                                Table::new()
+                                    .box_style(&SQUARE)
+                                    .border_style(self.table_border_style.clone())
+                                    .header_style(self.table_header_style.clone()),
+                            );
+                            table_alignments = alignments;
                             if !segments.is_empty() {
                                 segments.push(Segment::new("\n", None));
                             }
                         }
-                        Tag::TableHead => {
-                            in_table_head = true;
-                            current_row.clear();
-                        }
-                        Tag::TableRow => {
-                            current_row.clear();
-                        }
                         Tag::TableCell => {
-                            current_cell_content.clear();
+                            // Inline events use the same rendering path as prose. Capture
+                            // their segments up to the matching end tag, preserving styles.
+                            cell_start = segments.len();
                         }
                         _ => {}
                     }
@@ -669,7 +665,7 @@ impl Markdown {
                         }
                         TagEnd::Link => {
                             style_stack.pop();
-                            if !self.hyperlinks && !current_link_url.is_empty() && !in_table {
+                            if !self.hyperlinks && !current_link_url.is_empty() {
                                 segments.push(Segment::new(" (", None));
                                 segments.push(Segment::new(
                                     current_link_url.clone(),
@@ -704,51 +700,60 @@ impl Markdown {
                             }
                         }
                         TagEnd::Table => {
-                            // Render the collected table
-                            self.render_table(
-                                &mut segments,
-                                header_row.as_ref(),
-                                &table_rows,
-                                &table_alignments,
-                            );
-                            in_table = false;
-                            table_rows.clear();
-                            header_row = None;
+                            if let Some(table) = table.take() {
+                                // render(0) requests natural, unpadded Markdown output.
+                                let width = if max_width == 0 { usize::MAX } else { max_width };
+                                segments.extend(table.render(width));
+                            }
                         }
                         TagEnd::TableHead => {
-                            in_table_head = false;
-                            header_row = Some(std::mem::take(&mut current_row));
+                            if let Some(table) = &mut table {
+                                for (header, alignment) in
+                                    current_row.drain(..).zip(&table_alignments)
+                                {
+                                    let justify = match alignment {
+                                        Alignment::Center => JustifyMethod::Center,
+                                        Alignment::Right => JustifyMethod::Right,
+                                        Alignment::Left | Alignment::None => JustifyMethod::Left,
+                                    };
+                                    table.add_column(Column::new(header).justify(justify));
+                                }
+                            }
                         }
                         TagEnd::TableRow => {
-                            if !in_table_head {
-                                table_rows.push(std::mem::take(&mut current_row));
+                            if let Some(table) = &mut table {
+                                table.add_row_cells(current_row.drain(..));
                             }
                         }
                         TagEnd::TableCell => {
-                            current_row.push(std::mem::take(&mut current_cell_content));
+                            let mut cell = Text::new("");
+                            for segment in segments.drain(cell_start..) {
+                                if let Some(style) = segment.style {
+                                    cell.append_styled(&segment.text, style);
+                                } else {
+                                    cell.append(&segment.text);
+                                }
+                            }
+                            current_row.push(cell);
                         }
                         _ => {}
                     }
                 }
                 Event::Text(text) => {
-                    if in_table {
-                        current_cell_content.push_str(&text.replace('\n', " "));
+                    if in_code_block {
+                        code_block_text.push_str(&text);
                     } else {
-                        let current_style = combined_style(&style_stack);
-                        if in_code_block {
-                            // Preserve code block formatting (defer emission until TagEnd::CodeBlock so
-                            // we can render fenced blocks via Syntax when appropriate).
-                            code_block_text.push_str(&text);
-                        } else {
-                            ensure_blockquote_prefix!(segments);
-                            ensure_list_prefix!(segments);
-                            segments.push(Segment::new(text.to_string(), current_style));
-                        }
+                        ensure_blockquote_prefix!(segments);
+                        ensure_list_prefix!(segments);
+                        segments.push(Segment::new(text.to_string(), combined_style(&style_stack)));
                     }
                 }
                 Event::Code(code) => {
-                    if in_table {
-                        let _ = write!(current_cell_content, "`{}`", code.replace('\n', " "));
+                    if table.is_some() {
+                        let style = combined_style(&style_stack)
+                            .unwrap_or_default()
+                            .combine(&self.code_style);
+                        segments.push(Segment::new(code.to_string(), Some(style)));
                     } else {
                         ensure_blockquote_prefix!(segments);
                         ensure_list_prefix!(segments);
@@ -759,15 +764,11 @@ impl Markdown {
                     }
                 }
                 Event::SoftBreak => {
-                    if in_table {
-                        current_cell_content.push(' ');
-                    } else {
-                        segments.push(Segment::new(" ", None));
-                    }
+                    segments.push(Segment::new(" ", None));
                 }
                 Event::HardBreak => {
-                    if in_table {
-                        current_cell_content.push(' ');
+                    if table.is_some() {
+                        segments.push(Segment::new(" ", None));
                     } else {
                         segments.push(Segment::new("\n", None));
                         if in_blockquote {
@@ -807,124 +808,6 @@ impl Markdown {
             pad_segments_to_width(segments, max_width)
         } else {
             segments
-        }
-    }
-
-    /// Render a table to segments.
-    fn render_table(
-        &self,
-        segments: &mut Vec<Segment>,
-        header: Option<&Vec<String>>,
-        rows: &[Vec<String>],
-        alignments: &[Alignment],
-    ) {
-        // Calculate column widths
-        let num_cols = header.map_or_else(|| rows.first().map_or(0, Vec::len), Vec::len);
-
-        if num_cols == 0 {
-            return;
-        }
-
-        let mut col_widths = vec![0usize; num_cols];
-
-        // Measure header
-        if let Some(hdr) = header {
-            for (i, cell) in hdr.iter().enumerate() {
-                if i < col_widths.len() {
-                    col_widths[i] = col_widths[i].max(cells::cell_len(cell));
-                }
-            }
-        }
-
-        // Measure rows
-        for row in rows {
-            for (i, cell) in row.iter().enumerate() {
-                if i < col_widths.len() {
-                    col_widths[i] = col_widths[i].max(cells::cell_len(cell));
-                }
-            }
-        }
-
-        // Ensure minimum width
-        for w in &mut col_widths {
-            *w = (*w).max(3);
-        }
-
-        let border_style = Some(self.table_border_style.clone());
-
-        // Helper to render a horizontal border
-        let render_border =
-            |segs: &mut Vec<Segment>, left: &str, mid: &str, right: &str, style: Option<Style>| {
-                segs.push(Segment::new(left.to_string(), style.clone()));
-                for (i, &width) in col_widths.iter().enumerate() {
-                    segs.push(Segment::new("─".repeat(width + 2), style.clone()));
-                    if i < col_widths.len() - 1 {
-                        segs.push(Segment::new(mid.to_string(), style.clone()));
-                    }
-                }
-                segs.push(Segment::new(right.to_string(), style));
-                segs.push(Segment::new("\n", None));
-            };
-
-        // Helper to render a row
-        let render_row =
-            |segs: &mut Vec<Segment>, cells: &[String], style: Option<Style>, is_header: bool| {
-                segs.push(Segment::new("│", border_style.clone()));
-                for (i, width) in col_widths.iter().enumerate() {
-                    let content = cells.get(i).map_or("", String::as_str);
-                    let alignment = alignments.get(i).copied().unwrap_or(Alignment::None);
-                    let padded = Self::pad_cell(content, *width, alignment);
-                    segs.push(Segment::new(" ", None));
-                    if is_header {
-                        segs.push(Segment::new(padded, Some(self.table_header_style.clone())));
-                    } else {
-                        segs.push(Segment::new(padded, style.clone()));
-                    }
-                    segs.push(Segment::new(" ", None));
-                    segs.push(Segment::new("│", border_style.clone()));
-                }
-                segs.push(Segment::new("\n", None));
-            };
-
-        // Top border
-        render_border(segments, "┌", "┬", "┐", border_style.clone());
-
-        // Header row
-        if let Some(hdr) = header {
-            render_row(segments, hdr, None, true);
-            // Header separator
-            render_border(segments, "├", "┼", "┤", border_style.clone());
-        }
-
-        // Data rows
-        for row in rows {
-            render_row(segments, row, None, false);
-        }
-
-        // Bottom border
-        render_border(segments, "└", "┴", "┘", border_style);
-    }
-
-    /// Pad a cell's content according to alignment.
-    fn pad_cell(content: &str, width: usize, alignment: Alignment) -> String {
-        let content_len = cells::cell_len(content);
-        if content_len >= width {
-            return content.to_string();
-        }
-
-        let padding = width - content_len;
-        match alignment {
-            Alignment::Left | Alignment::None => {
-                format!("{content}{}", " ".repeat(padding))
-            }
-            Alignment::Right => {
-                format!("{}{content}", " ".repeat(padding))
-            }
-            Alignment::Center => {
-                let left_pad = padding / 2;
-                let right_pad = padding - left_pad;
-                format!("{}{content}{}", " ".repeat(left_pad), " ".repeat(right_pad))
-            }
         }
     }
 
@@ -1226,6 +1109,58 @@ mod tests {
                 "table lines should have consistent cell width"
             );
         }
+    }
+
+    #[test]
+    fn table_wraps_linked_unicode_without_losing_text_or_style() {
+        let md = Markdown::new("| H |\n|:---:|\n| [**界界界界界**](https://example.org) |");
+        let segments = md.render(10);
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert!(plain.lines().all(|line| cells::cell_len(line) == 10));
+        let linked: Vec<_> = segments
+            .iter()
+            .filter(|s| {
+                s.style.as_ref().and_then(|st| st.link.as_deref()) == Some("https://example.org")
+            })
+            .collect();
+        assert!(linked.len() > 1, "the hyperlink should span physical rows");
+        assert!(linked.iter().all(|s| {
+            s.style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD)
+        }));
+        let label: String = linked.iter().map(|s| s.text.trim()).collect();
+        assert_eq!(label, "界界界界界");
+    }
+
+    #[test]
+    fn table_inline_images_code_and_link_suffixes_stay_in_their_cells() {
+        let md = Markdown::new(
+            "| Asset | Documentation |\n|---|---|\n| ![Map](map.png) | [`cmd`](help) |",
+        )
+        .hyperlinks(false)
+        .code_style(Style::new().italic());
+        let segments = md.render(0);
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert!(plain.starts_with('┌'));
+        let row = plain.lines().find(|line| line.contains("Map")).unwrap();
+        let fields: Vec<_> = row.trim_matches('│').split('│').map(str::trim).collect();
+        assert_eq!(fields, ["🌆 Map", "cmd (help)"]);
+        let code = segments.iter().find(|s| s.text == "cmd").unwrap();
+        assert!(
+            code.style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::ITALIC)
+        );
+        assert!(
+            segments
+                .iter()
+                .all(|s| s.style.as_ref().is_none_or(|st| st.link.is_none()))
+        );
     }
 
     #[test]
