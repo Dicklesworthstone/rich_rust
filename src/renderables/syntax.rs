@@ -93,7 +93,7 @@ use crate::text::Text;
 use std::collections::BTreeSet;
 use std::fs;
 use std::ops::{Bound, Range, RangeBounds};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -144,6 +144,8 @@ pub struct Syntax {
     code: String,
     /// The language for syntax highlighting.
     language: String,
+    /// Retained to repeat detection if a custom grammar set is supplied.
+    source_path: Option<PathBuf>,
     /// Whether to show line numbers.
     line_numbers: bool,
     /// The starting line number (for excerpts).
@@ -177,6 +179,7 @@ impl Default for Syntax {
         Self {
             code: String::new(),
             language: String::from("text"),
+            source_path: None,
             line_numbers: false,
             start_line: 1,
             source_lines: None,
@@ -210,7 +213,9 @@ impl Syntax {
         }
     }
 
-    /// Load syntax from a file path, auto-detecting the language.
+    /// Read a UTF-8 file and detect its grammar by filename, extension, or first
+    /// line (such as a shebang). Unrecognized files render as plain text.
+    /// Use [`Self::language`] to override detection.
     ///
     /// # Errors
     ///
@@ -219,13 +224,37 @@ impl Syntax {
         let path = path.as_ref();
         let code = fs::read_to_string(path).map_err(|e| SyntaxError::IoError(e.to_string()))?;
 
-        // Auto-detect language from extension
-        let language = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map_or_else(|| String::from("text"), Self::extension_to_language);
+        let language = Self::detect_language(&SYNTAX_SET, path, &code);
+        Ok(Self {
+            source_path: Some(path.to_owned()),
+            ..Self::new(code, language)
+        })
+    }
 
-        Ok(Self::new(code, language))
+    fn detect_language<'a>(set: &'a SyntaxSet, path: &Path, code: &str) -> &'a str {
+        let filename = path.file_name().and_then(|name| name.to_str());
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        filename
+            .and_then(|name| set.find_syntax_by_extension(name))
+            .or_else(|| extension.and_then(|ext| set.find_syntax_by_extension(ext)))
+            .or_else(|| {
+                extension
+                    .and_then(|ext| set.find_syntax_by_token(&Self::extension_to_language(ext)))
+            })
+            .or_else(|| {
+                code.lines()
+                    .next()
+                    .and_then(|line| set.find_syntax_by_first_line(line))
+            })
+            .map_or("Plain Text", |syntax| syntax.name.as_str())
+    }
+
+    /// Select an explicit language, including for files with ambiguous names.
+    #[must_use]
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.language = language.into();
+        self.source_path = None;
+        self
     }
 
     /// Load a syntect syntax set from a folder of `.sublime-syntax` definitions.
@@ -259,6 +288,9 @@ impl Syntax {
     /// Provide a custom syntect syntax set (e.g. loaded via [`Self::load_syntaxes_from_folder`]).
     #[must_use]
     pub fn syntax_set(mut self, syntax_set: Arc<SyntaxSet>) -> Self {
+        if let Some(path) = &self.source_path {
+            self.language = Self::detect_language(&syntax_set, path, &self.code).to_owned();
+        }
         self.custom_syntax_set = Some(syntax_set);
         self
     }
@@ -441,6 +473,12 @@ impl Syntax {
 
     fn resolve_syntax(&self) -> Option<(&SyntaxSet, &SyntaxReference)> {
         let set = self.custom_syntax_set.as_deref().unwrap_or(&SYNTAX_SET);
+        if self.source_path.is_some() {
+            return Some(set.find_syntax_by_name(&self.language).map_or_else(
+                || self.plain_text_syntax(),
+                |syntax| (set, syntax),
+            ));
+        }
         if let Some(syntax) = set
             .find_syntax_by_token(&self.language)
             .or_else(|| set.find_syntax_by_extension(&self.language))
@@ -1818,6 +1856,18 @@ contexts:
         let syntax_set = Syntax::load_syntaxes_from_folder(&root).expect("load syntaxes");
 
         let code = "hello\n";
+        let input = root.join("sample.testlang");
+        std::fs::write(&input, code).unwrap();
+        let file = Syntax::from_path(&input).unwrap();
+        assert_eq!(file.language, "Plain Text");
+        let detected = file.clone().syntax_set(Arc::clone(&syntax_set));
+        assert_eq!(detected.language, "TestLang");
+        assert_eq!(
+            file.language("text")
+                .syntax_set(Arc::clone(&syntax_set))
+                .language,
+            "text"
+        );
         let syntax = Syntax::new(code, "testlang")
             .syntax_set(syntax_set)
             .theme_set(theme_set)

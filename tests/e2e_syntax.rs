@@ -446,6 +446,45 @@ fn plain_text_survives_a_custom_set_without_a_plain_text_definition() {
     assert!(render_syntax_to_text(&syntax).contains("custom set"));
 }
 
+#[test]
+fn from_path_selects_a_grammar_and_preserves_unrecognized_source() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("rich_rust_file_syntax_{nonce}"));
+    std::fs::create_dir(&root).unwrap();
+    for (filename, code, language) in [
+        ("Makefile", "target: dep\n\t@echo done", "makefile"),
+        ("tool", "#!/usr/bin/env python3\ndef main(): pass", "python"),
+        ("module.RS", "#!/usr/bin/python\nfn main() {}", "rust"),
+        ("notes.rrunknown", "unchanged: λ", "text"),
+    ] {
+        let path = root.join(filename);
+        std::fs::write(&path, code).unwrap();
+        let detected = Syntax::from_path(path).unwrap();
+        let explicit = Syntax::new(code, language);
+        assert_eq!(detected.plain_text(), code);
+        assert_eq!(
+            detected.render(None).unwrap(),
+            explicit.render(None).unwrap(),
+            "{filename}"
+        );
+        let override_language = detected.language("text");
+        let plain = Syntax::new(code, "text");
+        assert_eq!(
+            override_language.render(None).unwrap(),
+            plain.render(None).unwrap()
+        );
+    }
+    assert!(matches!(
+        Syntax::from_path(root.join("missing")),
+        Err(SyntaxError::IoError(_))
+    ));
+}
+
 /// Test: unknown language returns error.
 #[test]
 fn test_unknown_language_error() {
