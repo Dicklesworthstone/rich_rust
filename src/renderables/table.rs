@@ -828,16 +828,23 @@ impl Table {
         (left, index + 1 < count || self.pad_edge)
     }
 
-    fn width_overhead(&self, count: usize) -> usize {
+    /// Border cells and horizontal padding slots, excluding cell content.
+    fn decoration_counts(&self, count: usize) -> (usize, usize) {
         let gaps = count.saturating_sub(1);
         let borders = if self.box_style.is_some() {
-            gaps + 2 * usize::from(self.show_edge)
+            gaps.saturating_add(2 * usize::from(self.show_edge))
         } else {
             0
         };
-        let padding =
-            gaps * (1 + usize::from(!self.collapse_padding)) + 2 * usize::from(self.pad_edge);
-        borders + padding * self.padding.0
+        let padding = gaps
+            .saturating_mul(1 + usize::from(!self.collapse_padding))
+            .saturating_add(2 * usize::from(self.pad_edge));
+        (borders, padding)
+    }
+
+    fn width_overhead(&self, count: usize) -> usize {
+        let (borders, padding) = self.decoration_counts(count);
+        borders.saturating_add(padding.saturating_mul(self.padding.0))
     }
 
     /// Calculate column widths.
@@ -897,6 +904,13 @@ impl Table {
             })
             .collect();
 
+        // Multiple fixed or minimum widths may exceed even usize::MAX in
+        // aggregate. Fit them before computing a usize total or giving a child
+        // its dimensions; cropping the completed row is too late.
+        let requested: u128 = widths.iter().map(|&width| width as u128).sum();
+        if requested > available as u128 {
+            widths = self.collapse_widths(&widths, available);
+        }
         let mut total: usize = widths.iter().sum();
         if !self.expand && self.width.is_none() && total < available && !flexible_cells.is_empty() {
             // Fill capped columns first so their unused share goes to other children.
@@ -907,12 +921,6 @@ impl Table {
                 widths[index] += extra;
                 total += extra;
             }
-        }
-
-        if total > available {
-            // Need to shrink columns
-            widths = self.collapse_widths(&widths, available);
-            total = widths.iter().sum();
         }
 
         let mut target_available = available;
@@ -937,66 +945,85 @@ impl Table {
 
     /// Collapse column widths to fit available space.
     fn collapse_widths(&self, widths: &[usize], available: usize) -> Vec<usize> {
-        let total: usize = widths.iter().sum();
-        if total <= available {
+        let total: u128 = widths.iter().map(|&width| width as u128).sum();
+        if total <= available as u128 {
             return widths.to_vec();
         }
 
-        let mut result = widths.to_vec();
-        let excess = total - available;
-
-        // Get minimum widths, treating fixed width columns as having that minimum
+        // Fixed widths and configured minimums are preserved whenever they
+        // fit. A maximum can cap a minimum, and no minimum may exceed the
+        // column's actual requested width.
         let minimums: Vec<usize> = self
             .columns
             .iter()
-            .map(|col| {
+            .zip(widths)
+            .map(|(col, &width)| {
                 let explicit_min = col.min_width.unwrap_or(1);
-                if let Some(fixed) = col.width {
-                    fixed.max(explicit_min)
-                } else {
-                    explicit_min
-                }
+                col.width.unwrap_or(explicit_min).min(width)
             })
             .collect();
+        let minimum_total: u128 = minimums.iter().map(|&width| width as u128).sum();
 
-        // Calculate shrinkable amount per column
-        let shrinkable: Vec<usize> = result
-            .iter()
-            .zip(minimums.iter())
-            .map(|(w, m)| w.saturating_sub(*m))
-            .collect();
-
-        let total_shrinkable: usize = shrinkable.iter().sum();
-        if total_shrinkable == 0 {
+        if minimum_total > available as u128 {
+            // Infeasible constraints must yield to the viewport. Cap the
+            // widest columns first so short fixed-width status columns remain
+            // readable instead of being cropped off the right of the row.
+            let mut low = 0;
+            let mut high = minimums.iter().copied().max().unwrap_or(0);
+            while low < high {
+                let middle = low + (high - low).div_ceil(2);
+                let capped_total: u128 = minimums
+                    .iter()
+                    .map(|&width| width.min(middle) as u128)
+                    .sum();
+                if capped_total <= available as u128 {
+                    low = middle;
+                } else {
+                    high = middle - 1;
+                }
+            }
+            let mut result: Vec<usize> = minimums.iter().map(|&width| width.min(low)).collect();
+            let mut remaining = available - result.iter().sum::<usize>();
+            for (width, minimum) in result.iter_mut().zip(&minimums) {
+                if remaining == 0 {
+                    break;
+                }
+                if *width < *minimum {
+                    *width += 1;
+                    remaining -= 1;
+                }
+            }
             return result;
         }
 
-        // Shrink proportionally
-        // Use saturating_mul to prevent overflow on extremely large values
-        for (i, shrink) in shrinkable.iter().enumerate() {
-            if *shrink > 0 {
-                let reduction = shrink.saturating_mul(excess) / total_shrinkable;
-                result[i] = result[i].saturating_sub(reduction);
-            }
-        }
+        let minimum_total =
+            usize::try_from(minimum_total).expect("feasible minimums fit in the available width");
+        let extra = available - minimum_total;
+        let shrinkable = total - minimum_total as u128;
+        let mut result: Vec<usize> = widths
+            .iter()
+            .zip(&minimums)
+            .map(|(&width, &minimum)| {
+                // Retaining ceil(capacity * budget / total_capacity) is the
+                // existing proportional shrink with its rounding direction.
+                // Both factors fit usize, so their u128 product cannot overflow.
+                let retained = ((width - minimum) as u128 * extra as u128).div_ceil(shrinkable);
+                minimum + usize::try_from(retained).expect("retained width fits its budget")
+            })
+            .collect();
 
-        // Handle rounding errors (RICH_SPEC Section 9.3, lines 1680-1694)
-        let new_total: usize = result.iter().sum();
-        if new_total > available {
-            let mut diff = new_total - available;
-            // Remove from columns in reverse order (largest first assumption)
-            for i in (0..result.len()).rev() {
-                if diff == 0 {
-                    break;
-                }
-                if result[i] > minimums[i] {
-                    let can_remove = (result[i] - minimums[i]).min(diff);
-                    result[i] -= can_remove;
-                    diff -= can_remove;
-                }
+        // Match the established right-to-left rounding correction without
+        // overflowing while summing independently rounded allocations.
+        let rounded_total: u128 = result.iter().map(|&width| width as u128).sum();
+        let mut excess = rounded_total.saturating_sub(available as u128);
+        for (width, &minimum) in result.iter_mut().zip(&minimums).rev() {
+            if excess == 0 {
+                break;
             }
+            let reduction = ((*width - minimum) as u128).min(excess);
+            *width -= usize::try_from(reduction).expect("reduction cannot exceed column width");
+            excess -= reduction;
         }
-
         result
     }
 
@@ -1077,6 +1104,23 @@ impl Table {
         safe_box: bool,
         render_child: impl Fn(&dyn Renderable, usize) -> Text,
     ) -> Vec<Segment<'static>> {
+        let render_width = self.width.unwrap_or(max_width).min(max_width);
+        if render_width == 0 {
+            return Vec::new();
+        }
+        let (borders, padding_slots) = self.decoration_counts(self.columns.len());
+        if let Some(padding_limit) = render_width
+            .saturating_sub(borders)
+            .checked_div(padding_slots)
+            && self.padding.0 > padding_limit
+        {
+            // Resolve oversized decoration before measuring columns or
+            // constructing separators, rows, titles, or child output.
+            // Feasible layouts use the original configuration unchanged.
+            let mut bounded = self.clone();
+            bounded.padding.0 = padding_limit;
+            return bounded.render_with(max_width, safe_box, render_child);
+        }
         let box_chars = self.effective_box(safe_box);
         let widths = self.calculate_widths(max_width);
 
@@ -1090,7 +1134,7 @@ impl Table {
 
         // Title
         if let Some(title) = &self.title {
-            let total_width = self.total_row_width(&widths);
+            let total_width = self.total_row_width(&widths).min(render_width);
             segments.extend(self.render_title_or_caption(
                 title,
                 total_width,
@@ -1314,7 +1358,7 @@ impl Table {
 
         // Caption
         if let Some(caption) = &self.caption {
-            let total_width = self.total_row_width(&widths);
+            let total_width = self.total_row_width(&widths).min(render_width);
             segments.extend(self.render_title_or_caption(
                 caption,
                 total_width,
@@ -1324,7 +1368,25 @@ impl Table {
             segments.push(Segment::line());
         }
 
-        segments
+        if self.width_overhead(widths.len()) <= render_width {
+            return segments;
+        }
+
+        // With no room even for the borders and gutters, content widths are
+        // already zero. Clip the remaining decoration without asking any child
+        // to render outside its allocated region.
+        let mut lines = crate::segment::split_lines(segments.into_iter());
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        lines
+            .into_iter()
+            .flat_map(|line| {
+                let mut line = adjust_line_length(line, render_width, None, false);
+                line.push(Segment::line());
+                line
+            })
+            .collect()
     }
 
     /// Build a separator line.
@@ -1393,7 +1455,12 @@ impl Table {
         row_level: RowLevel,
     ) -> Vec<Segment<'static>> {
         let mut segments = Vec::new();
-        let pad_str = " ".repeat(self.padding.0);
+        let (_, padding_slots) = self.decoration_counts(widths.len());
+        let pad_str = if padding_slots == 0 {
+            String::new()
+        } else {
+            " ".repeat(self.padding.0)
+        };
         let cell_chars = box_chars.map(|chars| match row_level {
             RowLevel::HeadRow => &chars.head,
             _ => &chars.foot,
@@ -2014,6 +2081,180 @@ mod tests {
             ])
             .with_row_cells(["a", "b", "c", "d"]);
         assert_eq!(grid.calculate_widths(12), [1, 3, 1, 7]);
+    }
+
+    #[test]
+    fn infeasible_column_minimums_fit_before_rendering_children() {
+        use std::sync::Mutex;
+
+        struct WidthProbe(Arc<Mutex<Vec<usize>>>);
+
+        impl Renderable for WidthProbe {
+            fn render<'a>(
+                &'a self,
+                _console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                // Fail before allocating if a requested width leaks through.
+                assert!(options.max_width <= 40);
+                assert_eq!(options.min_width, options.max_width);
+                self.0.lock().unwrap().push(options.max_width);
+                vec![Segment::styled(
+                    "x".repeat(options.max_width),
+                    Style::new().bold(),
+                )]
+            }
+        }
+
+        for first_column in [
+            Column::default().width(usize::MAX),
+            Column::default().min_width(usize::MAX),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let table = Table::grid()
+                .padding(1, 0)
+                .with_column(first_column)
+                .with_column(Column::default().width(4).no_wrap())
+                .with_row_cells([
+                    TableEntry::renderable(WidthProbe(Arc::clone(&seen))),
+                    TableEntry::from("100%"),
+                ]);
+            let console = Console::builder().width(40).force_terminal(false).build();
+            for width in [12, 20, 40, 12] {
+                let segments =
+                    Renderable::render(&table, &console, &console.options().update_width(width));
+                let plain: String = segments
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect();
+                assert_eq!(plain, format!("{} 100%\n", "x".repeat(width - 5)));
+                assert!(segments.iter().any(|segment| {
+                    segment.text.starts_with('x')
+                        && segment
+                            .style
+                            .as_ref()
+                            .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+                }));
+            }
+            assert_eq!(*seen.lock().unwrap(), [7, 15, 35, 7]);
+        }
+    }
+
+    #[test]
+    fn infeasible_widths_and_extreme_requests_cannot_overflow_the_budget() {
+        let extreme = Table::grid().with_columns([
+            Column::default().width(usize::MAX),
+            Column::default().min_width(usize::MAX),
+            Column::default().width(usize::MAX),
+            Column::default().min_width(usize::MAX),
+        ]);
+        for available in [0, 1, 2, 3, 4, 7, 20, usize::MAX] {
+            let widths = extreme.calculate_widths(available);
+            assert_eq!(widths.iter().sum::<usize>(), available);
+            assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+        }
+
+        let flexible = Table::grid().with_columns(vec![Column::default(); 4]);
+        let widths = flexible.collapse_widths(&[usize::MAX; 4], usize::MAX);
+        assert_eq!(widths.iter().sum::<usize>(), usize::MAX);
+        assert!(widths.iter().all(|&width| width >= 1));
+    }
+
+    #[test]
+    fn feasible_widths_keep_fixed_columns_and_existing_proportional_shrink() {
+        let fixed = Table::grid()
+            .padding(1, 0)
+            .with_column(Column::default().width(6))
+            .with_column(Column::default().width(4))
+            .with_row_cells(["work", "100%"]);
+        assert_eq!(fixed.calculate_widths(20), [6, 4]);
+        assert_eq!(fixed.render_plain(20), "work   100%\n");
+
+        let flexible = Table::grid().with_row_cells(["abcdefghij", "abcdefghij", "abcdef"]);
+        assert_eq!(flexible.calculate_widths(17), [7, 7, 3]);
+    }
+
+    #[test]
+    fn borders_and_gutters_alone_cannot_exceed_the_viewport() {
+        let bordered = Table::new()
+            .with_column(Column::default())
+            .with_column(Column::default())
+            .with_row_cells(["left", "right"]);
+        let grid = Table::grid().padding(2, 0).with_row_cells(["a", "b", "c"]);
+        for width in 0..=12 {
+            for table in [&bordered, &grid] {
+                let plain = table.render_plain(width);
+                if width == 0 {
+                    assert_eq!(plain, "");
+                }
+                assert!(
+                    plain.lines().all(|line| cell_len(line) <= width),
+                    "width={width}: {plain:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_padding_is_bounded_before_building_decorations() {
+        let table = Table::new()
+            .padding(usize::MAX, 0)
+            .title("Title")
+            .caption("Caption")
+            .with_column(Column::new("Header"))
+            .with_row_cells(["payload"]);
+        let output = table.render_plain(12);
+        assert!(output.contains("Title"), "{output:?}");
+        assert!(output.contains("Caption"), "{output:?}");
+        assert!(output.lines().all(|line| cell_len(line) <= 12));
+        assert_ne!(output, "");
+    }
+
+    #[test]
+    fn unused_grid_padding_does_not_allocate_or_change_content() {
+        let table = Table::grid()
+            .title("Heading")
+            .caption("Caption")
+            .with_row_cells(["payload"]);
+        let expected = table.render_plain(12);
+        let output = table.padding(usize::MAX, 0).render_plain(12);
+        assert_eq!(output, expected);
+        assert!(output.contains("Heading"));
+        assert!(output.contains("payload"));
+        assert!(output.contains("Caption"));
+        assert!(output.lines().all(|line| cell_len(line) <= 12));
+    }
+
+    #[test]
+    fn oversized_progress_bar_does_not_hide_the_percentage_column() {
+        use crate::renderables::progress::{
+            BarColumn, BarStyle, Progress, ProgressColumn, TaskProgressColumn,
+        };
+
+        let console = Console::builder()
+            .width(12)
+            .force_terminal(false)
+            .build()
+            .shared();
+        let progress = Progress::new(Arc::clone(&console)).with_columns(vec![
+            Arc::new(
+                BarColumn::new()
+                    .bar_style(BarStyle::Ascii)
+                    .with_table_column(Column::default().width(usize::MAX).no_wrap()),
+            ),
+            Arc::new(TaskProgressColumn),
+        ]);
+        let task = progress.add_task("work", Some(100));
+        progress.update(task, 25).unwrap();
+        let segments = Renderable::render(&progress, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain.lines().count(), 1);
+        assert_eq!(cell_len(plain.trim_end_matches('\n')), 12);
+        assert!(plain.ends_with(" 25%\n"), "{plain:?}");
+        assert_eq!(progress.task(task).unwrap().completed, 25);
     }
 
     #[test]

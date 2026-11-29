@@ -2894,6 +2894,14 @@ complete Python Rich layout parity.
 
 ---
 
+Tables resolve infeasible fixed and minimum column widths before rendering their
+children. Feasible constraints retain their existing proportional allocation;
+infeasible constraints cap the widest columns first, preserving short fixed-width
+status columns when space permits. Horizontal padding is also bounded before generating
+separators, row padding, titles, or captions, including extreme integer inputs.
+Unavoidable border cells are cropped when the viewport is narrower than the
+decoration itself. Custom Progress rows use the renderable-entry table API.
+
 ## 16. Live Display System
 
 > Source: `rich/live.py` (401 lines), `rich/live_render.py` (107 lines)
