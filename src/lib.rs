@@ -213,11 +213,13 @@ pub mod prelude {
     pub use crate::measure::Measurement;
     pub use crate::protocol::{RichCast, RichCastOutput, rich_cast};
     pub use crate::renderables::{
-        Align, AlignLines, AlignMethod, BarStyle, Cell, Column, Columns, Constrain, Control,
-        DownloadColumn, Emoji, FileSizeColumn, Inspect, InspectOptions, Layout, LayoutSplitter,
-        Padding, PaddingDimensions, Panel, Pretty, PrettyOptions, Progress, ProgressBar,
-        ProgressError, Region, RenderableAlign, RenderablePadding, Row, Rule, Spinner, Table,
-        TableEntry, TaskId, TaskOptions, TaskSnapshot, TotalFileSizeColumn, Traceback,
+        Align, AlignLines, AlignMethod, BarColumn, BarStyle, Cell, Column, Columns, ConfiguredColumn,
+        Constrain, Control, DescriptionColumn, DownloadColumn, Emoji, FileSizeColumn, Inspect,
+        InspectOptions, Layout, LayoutSplitter, MofNCompleteColumn, Padding, PaddingDimensions,
+        Panel, Pretty, PrettyOptions, Progress, ProgressBar, ProgressColumn, ProgressError,
+        Region, RenderableAlign, RenderablePadding,
+        Row, Rule, Spinner, SpinnerColumn, Table, TableEntry, TaskFieldColumn, TaskId, TaskOptions,
+        TaskProgressColumn, TaskSnapshot, TimeElapsedColumn, TimeRemainingColumn, TotalFileSizeColumn, Traceback,
         TracebackFrame, TransferSpeedColumn, Tree, TreeGuides, TreeNode, VerticalAlign,
         VerticalAlignMethod, align_text, inspect, print_exception,
     };

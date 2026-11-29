@@ -19,6 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod column;
+pub use column::{
+    BarColumn, ConfiguredColumn, DescriptionColumn, MofNCompleteColumn, ProgressColumn,
+    SpinnerColumn, TaskFieldColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn,
+};
+
 /// Bar style variants for the progress bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BarStyle {
@@ -897,6 +903,8 @@ pub struct TaskSnapshot {
     pub started: bool,
     pub running: bool,
     pub finished: bool,
+    /// Application-supplied plain or styled values, copied with the task snapshot.
+    pub fields: BTreeMap<String, Text>,
     /// Active elapsed time; paused intervals are excluded and completion freezes it.
     pub elapsed: Option<Duration>,
     /// Estimated units per second over at most the last 30 active seconds.
@@ -961,6 +969,7 @@ struct ProgressTask {
     active_since: Option<Instant>,
     elapsed: Duration,
     samples: VecDeque<(Duration, u64)>,
+    fields: BTreeMap<String, Text>,
 }
 
 impl ProgressTask {
@@ -976,6 +985,7 @@ impl ProgressTask {
             active_since: None,
             elapsed: Duration::ZERO,
             samples: VecDeque::from([(Duration::ZERO, options.completed)]),
+            fields: BTreeMap::new(),
         };
         task.reconcile_clock(now);
         task
@@ -1064,6 +1074,7 @@ impl ProgressTask {
             started: self.started,
             running: self.active_since.is_some(),
             finished,
+            fields: self.fields.clone(),
             elapsed,
             speed,
             time_remaining,
@@ -1071,10 +1082,11 @@ impl ProgressTask {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ProgressState {
     next_id: u64,
     tasks: BTreeMap<TaskId, ProgressTask>,
+    columns: Option<Vec<Arc<dyn ProgressColumn>>>,
 }
 
 impl ProgressState {
@@ -1084,6 +1096,13 @@ impl ProgressState {
             .values()
             .map(|task| task.snapshot_at(now))
             .collect()
+    }
+
+    fn display(&self) -> ProgressDisplay {
+        ProgressDisplay {
+            tasks: self.snapshots(),
+            columns: self.columns.clone(),
+        }
     }
 }
 
@@ -1107,9 +1126,7 @@ impl ProgressInner {
             self.live.stop()
         } else {
             if !self.transient {
-                let display = ProgressDisplay {
-                    tasks: lock_recover(&self.state).snapshots(),
-                };
+                let display = lock_recover(&self.state).display();
                 self.console.print_renderable(&display);
             }
             Ok(())
@@ -1177,8 +1194,8 @@ impl Progress {
         let interactive = console.is_interactive();
         let transient = options.transient || options.screen;
         let live = Live::with_options(Arc::clone(&console), options).get_renderable(move || {
-            let tasks = lock_recover(&render_state).snapshots();
-            Box::new(ProgressDisplay { tasks })
+            let display = lock_recover(&render_state).display();
+            Box::new(display)
         });
         Self {
             inner: Arc::new(ProgressInner {
@@ -1191,6 +1208,31 @@ impl Progress {
                 transient,
             }),
         }
+    }
+
+    /// Select columns for this display and all its worker handles.
+    ///
+    /// Columns render immutable task snapshots after the task lock is released.
+    /// Their table configuration controls widths, alignment, and wrapping. An
+    /// empty list hides all task rows. See [`ProgressColumn`] for an example.
+    #[must_use]
+    pub fn with_columns(self, columns: Vec<Arc<dyn ProgressColumn>>) -> Self {
+        self.set_columns(columns);
+        self
+    }
+
+    /// Replace the columns, including while the live display is running.
+    pub fn set_columns(&self, columns: Vec<Arc<dyn ProgressColumn>>) {
+        // User-defined columns may have Drop implementations that call Progress.
+        // Release the state lock before dropping the previous configuration.
+        let previous = lock_recover(&self.inner.state).columns.replace(columns);
+        drop(previous);
+    }
+
+    /// Restore the compact built-in description/bar/count display.
+    pub fn reset_columns(&self) {
+        let previous = lock_recover(&self.inner.state).columns.take();
+        drop(previous);
     }
 
     /// Add a visible, immediately started task. `None` selects an animated spinner.
@@ -1292,6 +1334,42 @@ impl Progress {
         })
     }
 
+    /// Set a value exposed to custom columns through [`TaskSnapshot::fields`].
+    ///
+    /// Strings are literal text. Supply a styled [`Text`] to retain colors,
+    /// hyperlinks, and spans. Field changes do not alter task timing or counts.
+    pub fn set_field(
+        &self,
+        id: TaskId,
+        name: impl Into<String>,
+        value: impl Into<Text>,
+    ) -> Result<(), ProgressError> {
+        let name = name.into();
+        let value = value.into();
+        self.with_task_mut(id, |task, _| {
+            task.fields.insert(name, value);
+            Ok(())
+        })
+    }
+
+    /// Merge several fields atomically; existing values with matching keys change.
+    pub fn update_fields(
+        &self,
+        id: TaskId,
+        fields: impl IntoIterator<Item = (String, Text)>,
+    ) -> Result<(), ProgressError> {
+        let fields: BTreeMap<_, _> = fields.into_iter().collect();
+        self.with_task_mut(id, |task, _| {
+            task.fields.extend(fields);
+            Ok(())
+        })
+    }
+
+    /// Remove a field and return its previous value, if present.
+    pub fn remove_field(&self, id: TaskId, name: &str) -> Result<Option<Text>, ProgressError> {
+        self.with_task_mut(id, |task, _| Ok(task.fields.remove(name)))
+    }
+
     /// Hide or show a task without changing its work or timing.
     pub fn set_visible(&self, id: TaskId, visible: bool) -> Result<(), ProgressError> {
         self.with_task_mut(id, |task, _| {
@@ -1331,7 +1409,7 @@ impl Progress {
         })
     }
 
-    /// Reset count and timing, retaining the task's identity, total, and visibility.
+    /// Reset count and timing, retaining identity, total, visibility, and fields.
     /// The task starts immediately after resetting.
     pub fn reset(&self, id: TaskId) -> Result<(), ProgressError> {
         self.with_task_mut(id, |task, now| {
@@ -1340,19 +1418,23 @@ impl Progress {
                 visible: task.visible,
                 ..TaskOptions::default()
             };
+            let fields = std::mem::take(&mut task.fields);
             *task = ProgressTask::new(id, task.description.clone(), options, now);
+            task.fields = fields;
             Ok(())
         })
     }
 
-    /// Reset an existing task with explicit state, retaining its description and ID.
+    /// Reset task state, retaining its description, ID, and application fields.
     pub fn reset_with_options(
         &self,
         id: TaskId,
         options: TaskOptions,
     ) -> Result<(), ProgressError> {
         self.with_task_mut(id, |task, now| {
+            let fields = std::mem::take(&mut task.fields);
             *task = ProgressTask::new(id, task.description.clone(), options, now);
+            task.fields = fields;
             Ok(())
         })
     }
@@ -1437,6 +1519,7 @@ impl Progress {
 
 struct ProgressDisplay {
     tasks: Vec<TaskSnapshot>,
+    columns: Option<Vec<Arc<dyn ProgressColumn>>>,
 }
 
 impl ProgressDisplay {
@@ -1493,23 +1576,59 @@ impl ProgressDisplay {
 }
 
 impl Renderable for ProgressDisplay {
-    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        if options.max_width == 0 {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        if options.max_width == 0 || options.height == Some(0) {
             return Vec::new();
         }
-        self.tasks
-            .iter()
-            .filter(|task| task.visible)
-            .flat_map(|task| Self::render_row(task, options.max_width))
+        let segments = if let Some(columns) = &self.columns {
+            if columns.is_empty() {
+                return Vec::new();
+            }
+            let mut table = crate::renderables::Table::grid().padding(1, 0).expand(true);
+            for column in columns {
+                table.add_column(column.table_column());
+            }
+            for task in self.tasks.iter().filter(|task| task.visible) {
+                table.add_row(crate::renderables::Row::from_entries(
+                    columns.iter().map(|column| column.render(task)),
+                ));
+            }
+            Renderable::render(&table, console, options)
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect()
+        } else {
+            self.tasks
+                .iter()
+                .filter(|task| task.visible)
+                .flat_map(|task| Self::render_row(task, options.max_width))
+                .collect::<Vec<_>>()
+        };
+        // A custom column can return multiline content or enforce a minimum
+        // wider than the viewport. The enclosing progress display still obeys
+        // its allocated dimensions, including in a Panel or Layout.
+        if segments.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = crate::segment::split_lines(segments.into_iter());
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop(); // A final newline terminates the row; it does not add one.
+        }
+        lines.into_iter()
+            .take(options.height.map_or(usize::MAX, |height| height.min(options.max_height)))
+            .flat_map(|line| {
+                let mut line =
+                    crate::segment::adjust_line_length(line, options.max_width, None, false);
+                line.push(Segment::line());
+                line
+            })
             .collect()
     }
 }
 
 impl Renderable for Progress {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let display = ProgressDisplay {
-            tasks: self.tasks(),
-        };
+        let display = lock_recover(&self.inner.state).display();
         display
             .render(console, options)
             .into_iter()
@@ -1595,8 +1714,7 @@ impl FileSizeColumn {
 
     #[must_use]
     pub fn render_plain(&self) -> String {
-        #[allow(clippy::cast_possible_wrap)]
-        filesize::format_size(self.size as i64, self.unit, self.precision)
+        filesize::format_size_unsigned(self.size, self.unit, self.precision)
     }
 
     #[must_use]
@@ -1661,6 +1779,7 @@ impl Default for TotalFileSizeColumn {
 }
 
 /// A renderable that displays download progress as "current/total unit".
+/// Both values use the total's unit, even before the current count reaches it.
 #[derive(Debug, Clone)]
 pub struct DownloadColumn {
     current: u64,
@@ -1731,57 +1850,34 @@ impl DownloadColumn {
 
     #[must_use]
     pub fn render_plain(&self) -> String {
-        #[allow(clippy::cast_possible_wrap)]
-        let current_str = filesize::format_size(self.current as i64, self.unit, self.precision);
-        #[allow(clippy::cast_possible_wrap)]
-        let total_str = filesize::format_size(self.total as i64, self.unit, self.precision);
-        let parts: Vec<&str> = total_str.rsplitn(2, ' ').collect();
-        if parts.len() == 2 {
-            let unit_str = parts[0];
-            let total_value = parts[1];
-            let current_parts: Vec<&str> = current_str.rsplitn(2, ' ').collect();
-            let current_value = if current_parts.len() == 2 {
-                current_parts[1]
-            } else {
-                &current_str
-            };
-            format!("{current_value}/{total_value} {unit_str}")
-        } else {
-            format!("{current_str}/{total_str}")
-        }
+        let (current, total) = self.render_parts(Some(self.total));
+        format!("{current}/{total}")
     }
 
     #[must_use]
     pub fn render(&self) -> Vec<Segment<'static>> {
-        #[allow(clippy::cast_possible_wrap)]
-        let current_str = filesize::format_size(self.current as i64, self.unit, self.precision);
-        #[allow(clippy::cast_possible_wrap)]
-        let total_str = filesize::format_size(self.total as i64, self.unit, self.precision);
-        let parts: Vec<&str> = total_str.rsplitn(2, ' ').collect();
-        if parts.len() == 2 {
-            let unit_str = parts[0];
-            let total_value = parts[1];
-            let current_parts: Vec<&str> = current_str.rsplitn(2, ' ').collect();
-            let current_value = if current_parts.len() == 2 {
-                current_parts[1]
-            } else {
-                &current_str
-            };
-            vec![
-                Segment::new(current_value.to_string(), Some(self.current_style.clone())),
-                Segment::new("/", Some(self.separator_style.clone())),
-                Segment::new(
-                    format!("{total_value} {unit_str}"),
-                    Some(self.total_style.clone()),
-                ),
-            ]
-        } else {
-            vec![
-                Segment::new(current_str, Some(self.current_style.clone())),
-                Segment::new("/", Some(self.separator_style.clone())),
-                Segment::new(total_str, Some(self.total_style.clone())),
-            ]
-        }
+        self.render_with_total(Some(self.total))
+    }
+
+    fn render_parts(&self, total: Option<u64>) -> (String, String) {
+        let scale = filesize::SizeScale::pick(total.unwrap_or(self.current), self.unit);
+        let current = scale.format_value(self.current, self.precision);
+        let total = total.map_or_else(
+            || "?".to_string(),
+            |total| scale.format_value(total, self.precision),
+        );
+        (current, format!("{total} {}", scale.suffix()))
+    }
+
+    // The task-backed column can have an unknown total; the standalone API's
+    // total is always known. Both paths share numeric formatting and styling.
+    fn render_with_total(&self, total: Option<u64>) -> Vec<Segment<'static>> {
+        let (current, total) = self.render_parts(total);
+        vec![
+            Segment::new(current, Some(self.current_style.clone())),
+            Segment::new("/", Some(self.separator_style.clone())),
+            Segment::new(total, Some(self.total_style.clone())),
+        ]
     }
 }
 
@@ -2097,6 +2193,7 @@ mod tests {
         hidden.visible = false;
         let display = ProgressDisplay {
             tasks: vec![hidden],
+            columns: None,
         };
         assert_eq!(
             display.render(&console, &console.options()),
@@ -2463,6 +2560,17 @@ mod tests {
     }
 
     #[test]
+    fn test_size_columns_preserve_full_unsigned_counts() {
+        assert_eq!(FileSizeColumn::new(u64::MAX).render_plain(), "18.4 EB");
+        assert_eq!(
+            TotalFileSizeColumn::new(u64::MAX)
+                .unit(SizeUnit::Binary)
+                .render_plain(),
+            "16.0 EiB"
+        );
+    }
+
+    #[test]
     fn test_download_column() {
         let column = DownloadColumn::new(1_500_000, 10_000_000);
         assert_eq!(column.render_plain(), "1.5/10.0 MB");
@@ -2474,6 +2582,54 @@ mod tests {
     fn test_download_column_binary() {
         let column = DownloadColumn::new(1_048_576, 10_485_760).unit(SizeUnit::Binary);
         assert_eq!(column.render_plain(), "1.0/10.0 MiB");
+    }
+
+    #[test]
+    fn test_download_column_common_units_match_python_reference() {
+        // Independent values from rich.progress.DownloadColumn.render, Python
+        // Rich v13.9.4 (43d3b04725ab9731727fb1126e35980c62f32377).
+        let cases = [
+            (0, 0, SizeUnit::Decimal, "0/0 bytes"),
+            (500, 1000, SizeUnit::Decimal, "0.5/1.0 kB"),
+            (0, 10_000_000, SizeUnit::Decimal, "0.0/10.0 MB"),
+            (2000, 1000, SizeUnit::Decimal, "2.0/1.0 kB"),
+            (123, 0, SizeUnit::Decimal, "123/0 bytes"),
+            (512, 1024, SizeUnit::Binary, "0.5/1.0 KiB"),
+            (1024, 1_048_576, SizeUnit::Binary, "0.0/1.0 MiB"),
+            (u64::MAX, u64::MAX, SizeUnit::Decimal, "18.4/18.4 EB"),
+            (u64::MAX, u64::MAX, SizeUnit::Binary, "16.0/16.0 EiB"),
+        ];
+        for (current, total, unit, expected) in cases {
+            let column = DownloadColumn::new(current, total).unit(unit);
+            assert_eq!(column.render_plain(), expected);
+            let rendered: String = column.render().iter().map(|segment| segment.text.as_ref()).collect();
+            assert_eq!(rendered, expected);
+        }
+    }
+
+    #[test]
+    fn test_download_column_precision_styles_and_unknown_total() {
+        let current_style = Style::new().bold().link("https://example.com/file");
+        let total_style = Style::new().underline();
+        let column = DownloadColumn::new(512, 1024)
+            .unit(SizeUnit::Binary)
+            .precision(3)
+            .current_style(current_style.clone())
+            .total_style(total_style.clone());
+        assert_eq!(column.render_plain(), "0.500/1.000 KiB");
+        let segments = column.render();
+        assert_eq!(segments[0].text, "0.500");
+        assert_eq!(segments[0].style, Some(current_style));
+        assert_eq!(segments[1].text, "/");
+        assert_eq!(segments[2].text, "1.000 KiB");
+        assert_eq!(segments[2].style, Some(total_style));
+
+        // Python Rich v13.9.4 also selects the completed count's unit when
+        // total is unknown, with a single suffix after the question mark.
+        let column = DownloadColumn::new(1500, 0);
+        let segments = column.render_with_total(None);
+        let rendered: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+        assert_eq!(rendered, "1.5/? kB");
     }
 
     #[test]

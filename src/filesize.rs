@@ -40,6 +40,53 @@ pub enum SizeUnit {
     Decimal,
 }
 
+/// A shared scale for one or more byte counts, selected with integer arithmetic
+/// so values immediately below a unit boundary cannot round into the next unit.
+#[derive(Clone, Copy)]
+pub(crate) struct SizeScale {
+    divisor: u64,
+    suffix: &'static str,
+}
+
+impl SizeScale {
+    pub(crate) fn pick(size: u64, unit: SizeUnit) -> Self {
+        let (base, units): (u64, &[&str]) = match unit {
+            SizeUnit::Binary => (1024, BINARY_UNITS),
+            SizeUnit::Decimal => (1000, DECIMAL_UNITS),
+        };
+        let mut divisor = 1_u64;
+        let mut index = 0;
+        while index + 1 < units.len() {
+            let Some(next_divisor) = divisor.checked_mul(base) else {
+                break;
+            };
+            if size < next_divisor {
+                break;
+            }
+            divisor = next_divisor;
+            index += 1;
+        }
+        Self {
+            divisor,
+            suffix: units[index],
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn format_value(self, size: u64, precision: usize) -> String {
+        if self.divisor == 1 {
+            size.to_string()
+        } else {
+            let value = size as f64 / self.divisor as f64;
+            format!("{value:.precision$}")
+        }
+    }
+
+    pub(crate) const fn suffix(self) -> &'static str {
+        self.suffix
+    }
+}
+
 /// Format a size in bytes to a human-readable string.
 ///
 /// # Arguments
@@ -59,32 +106,33 @@ pub enum SizeUnit {
 /// ```
 #[must_use]
 pub fn format_size(size: i64, unit: SizeUnit, precision: usize) -> String {
-    let (base, units): (f64, &[&str]) = match unit {
-        SizeUnit::Binary => (1024.0, BINARY_UNITS),
-        SizeUnit::Decimal => (1000.0, DECIMAL_UNITS),
-    };
+    format_magnitude(size.unsigned_abs(), size < 0, unit, precision)
+}
 
-    let negative = size < 0;
-    let abs_size = size.unsigned_abs();
+/// Format an unsigned byte count, including values above [`i64::MAX`].
+///
+/// Use [`format_size`] for signed deltas. Both APIs use the same unit selection
+/// and precision rules; byte values below the first unit are displayed exactly.
+///
+/// ```
+/// use rich_rust::filesize::{format_size_unsigned, SizeUnit};
+///
+/// assert_eq!(format_size_unsigned(u64::MAX, SizeUnit::Decimal, 1), "18.4 EB");
+/// assert_eq!(format_size_unsigned(u64::MAX, SizeUnit::Binary, 1), "16.0 EiB");
+/// ```
+#[must_use]
+pub fn format_size_unsigned(size: u64, unit: SizeUnit, precision: usize) -> String {
+    format_magnitude(size, false, unit, precision)
+}
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    if abs_size < base as u64 {
-        // Special case: show as bytes without decimal
-        let prefix = if negative { "-" } else { "" };
-        return format!("{prefix}{abs_size} bytes");
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    let mut value = abs_size as f64;
-    let mut unit_idx = 0;
-
-    while value >= base && unit_idx < units.len() - 1 {
-        value /= base;
-        unit_idx += 1;
-    }
-
+fn format_magnitude(size: u64, negative: bool, unit: SizeUnit, precision: usize) -> String {
+    let scale = SizeScale::pick(size, unit);
     let prefix = if negative { "-" } else { "" };
-    format!("{prefix}{value:.precision$} {}", units[unit_idx])
+    format!(
+        "{prefix}{} {}",
+        scale.format_value(size, precision),
+        scale.suffix()
+    )
 }
 
 /// Format a size in bytes to a human-readable string using decimal (1000-based) units.
@@ -102,8 +150,7 @@ pub fn format_size(size: i64, unit: SizeUnit, precision: usize) -> String {
 /// ```
 #[must_use]
 pub fn decimal(size: u64) -> String {
-    #[allow(clippy::cast_possible_wrap)]
-    format_size(size as i64, SizeUnit::Decimal, 1)
+    format_size_unsigned(size, SizeUnit::Decimal, 1)
 }
 
 /// Format a size in bytes to a human-readable string using decimal (1000-based) units
@@ -119,8 +166,7 @@ pub fn decimal(size: u64) -> String {
 /// ```
 #[must_use]
 pub fn decimal_with_precision(size: u64, precision: usize) -> String {
-    #[allow(clippy::cast_possible_wrap)]
-    format_size(size as i64, SizeUnit::Decimal, precision)
+    format_size_unsigned(size, SizeUnit::Decimal, precision)
 }
 
 /// Format a size in bytes to a human-readable string using binary (1024-based) units.
@@ -138,8 +184,7 @@ pub fn decimal_with_precision(size: u64, precision: usize) -> String {
 /// ```
 #[must_use]
 pub fn binary(size: u64) -> String {
-    #[allow(clippy::cast_possible_wrap)]
-    format_size(size as i64, SizeUnit::Binary, 1)
+    format_size_unsigned(size, SizeUnit::Binary, 1)
 }
 
 /// Format a size in bytes to a human-readable string using binary (1024-based) units
@@ -155,8 +200,7 @@ pub fn binary(size: u64) -> String {
 /// ```
 #[must_use]
 pub fn binary_with_precision(size: u64, precision: usize) -> String {
-    #[allow(clippy::cast_possible_wrap)]
-    format_size(size as i64, SizeUnit::Binary, precision)
+    format_size_unsigned(size, SizeUnit::Binary, precision)
 }
 
 /// Format a transfer speed in bytes per second to a human-readable string.
@@ -329,6 +373,31 @@ mod tests {
     fn test_negative_size() {
         assert_eq!(format_size(-1_000, SizeUnit::Decimal, 1), "-1.0 kB");
         assert_eq!(format_size(-1_500_000, SizeUnit::Decimal, 1), "-1.5 MB");
+        assert_eq!(format_size(-999, SizeUnit::Decimal, 1), "-999 bytes");
+        assert_eq!(format_size(i64::MIN, SizeUnit::Binary, 1), "-8.0 EiB");
+        assert_eq!(format_size(i64::MIN, SizeUnit::Decimal, 1), "-9.2 EB");
+    }
+
+    #[test]
+    fn test_full_unsigned_range_stays_positive() {
+        // Decimal expectations also checked with Python Rich 13.9.4.
+        assert_eq!(decimal(1_u64 << 63), "9.2 EB");
+        assert_eq!(binary(1_u64 << 63), "8.0 EiB");
+        assert_eq!(decimal(u64::MAX), "18.4 EB");
+        assert_eq!(binary(u64::MAX), "16.0 EiB");
+        assert_eq!(decimal_with_precision(u64::MAX, 3), "18.447 EB");
+        assert_eq!(binary_with_precision(u64::MAX, 3), "16.000 EiB");
+        assert_eq!(format_size_unsigned(0, SizeUnit::Decimal, 4), "0 bytes");
+    }
+
+    #[test]
+    fn test_unit_selection_is_exact_before_float_formatting() {
+        // These magnitudes round upward when converted to f64, but must keep
+        // the unit selected by their actual integer byte count.
+        assert_eq!(decimal(1_000_000_000_000_000_000 - 1), "1000.0 PB");
+        assert_eq!(decimal(1_000_000_000_000_000_000), "1.0 EB");
+        assert_eq!(binary((1_u64 << 60) - 1), "1024.0 PiB");
+        assert_eq!(binary(1_u64 << 60), "1.0 EiB");
     }
 
     #[test]
