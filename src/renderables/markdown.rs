@@ -98,12 +98,12 @@
 //! - **Hyperlinks**: Use `.hyperlinks(false)` to disable OSC8 and show a URL suffix (Python Rich-compatible).
 
 use crate::r#box::SQUARE;
-use std::collections::BTreeMap;
 use crate::cells;
 use crate::renderables::{Column, Table};
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::{JustifyMethod, Text};
+use std::collections::BTreeMap;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -149,6 +149,8 @@ pub struct Markdown {
     list_indent: usize,
     /// Whether to emit OSC8 hyperlinks for links and images.
     hyperlinks: bool,
+    /// Justification for paragraphs and prose inside lists and blockquotes.
+    justify: JustifyMethod,
 }
 
 impl Default for Markdown {
@@ -196,6 +198,7 @@ impl Default for Markdown {
             bullet_char: '•',
             list_indent: 2,
             hyperlinks: true,
+            justify: JustifyMethod::Left,
         }
     }
 }
@@ -319,6 +322,26 @@ impl Markdown {
         self
     }
 
+    /// Set paragraph justification, including prose in lists and blockquotes.
+    ///
+    /// Full justification expands spaces only on nonfinal wrapped lines.
+    /// Headings, code blocks, and table cells keep their own layout rules.
+    /// A width of zero retains natural, unaligned output.
+    ///
+    /// ```
+    /// use rich_rust::renderables::Markdown;
+    /// use rich_rust::text::JustifyMethod;
+    ///
+    /// let markdown = Markdown::new("A paragraph with justified text.")
+    ///     .justify(JustifyMethod::Full);
+    /// # let _ = markdown.render(20);
+    /// ```
+    #[must_use]
+    pub fn justify(mut self, justify: JustifyMethod) -> Self {
+        self.justify = justify;
+        self
+    }
+
     /// Render the markdown to segments.
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -335,6 +358,7 @@ impl Markdown {
         let mut current_link_url = String::new();
         let mut image_style_pushed = false;
         let mut prose_start = None;
+        let mut in_heading = false;
 
         // Table state
         let mut table: Option<Table> = None;
@@ -409,6 +433,11 @@ impl Markdown {
                         start,
                         max_width,
                         &container_prefix(&containers, &self.quote_style, false),
+                        if in_heading {
+                            JustifyMethod::Left
+                        } else {
+                            self.justify
+                        },
                     );
                 }
             }
@@ -429,6 +458,7 @@ impl Markdown {
                             });
                         }
                         Tag::Heading { level, .. } => {
+                            in_heading = true;
                             // Add newline before heading if not at start
                             if !segments.is_empty() {
                                 segments.push(Segment::new("\n\n", None));
@@ -582,6 +612,7 @@ impl Markdown {
                         }
                         TagEnd::Heading(_) => {
                             style_stack.pop();
+                            in_heading = false;
                         }
                         TagEnd::Paragraph => {}
                         TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
@@ -1057,16 +1088,26 @@ fn take_styled_text(segments: &mut Vec<Segment<'_>>, start: usize) -> Text {
     text
 }
 
-fn wrap_prose(segments: &mut Vec<Segment<'_>>, start: usize, width: usize, prefix: &[Segment<'_>]) {
+fn wrap_prose(
+    segments: &mut Vec<Segment<'_>>,
+    start: usize,
+    width: usize,
+    prefix: &[Segment<'_>],
+    justify: JustifyMethod,
+) {
     let gutter_width = line_length(prefix);
     let content_width = width.saturating_sub(gutter_width).max(1);
-    if gutter_width < width && line_length(&segments[start..]) <= content_width {
+    if matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
+        && gutter_width < width
+        && line_length(&segments[start..]) <= content_width
+    {
         return;
     }
 
-    let text = take_styled_text(segments, start);
+    let mut text = take_styled_text(segments, start);
+    text.justify = justify;
     let gutter_limit = width - content_width;
-    for (index, line) in text.wrap(content_width).into_iter().enumerate() {
+    for (index, mut line) in text.wrap(content_width).into_iter().enumerate() {
         if index > 0 {
             segments.push(Segment::line());
             segments.extend(adjust_line_length(
@@ -1075,6 +1116,13 @@ fn wrap_prose(segments: &mut Vec<Segment<'_>>, start: usize, width: usize, prefi
                 None,
                 false,
             ));
+        }
+        if matches!(justify, JustifyMethod::Center | JustifyMethod::Right) {
+            // Break whitespace belongs to wrapping, not to the visible word
+            // being aligned. Retain leading content and its style spans.
+            let end = line.plain().trim_end().chars().count();
+            line = line.slice(0, end);
+            line.pad(content_width, justify);
         }
         let rendered = line
             .render("")
@@ -1529,13 +1577,34 @@ mod tests {
             "First[^later] then[^other] and again[^later].\n\n[^other]: Second note.\n[^later]: First **bold** note.",
         );
         let segments = md.render(0);
-        let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
-        assert!(plain.contains("First[1] then[2] and again[1]."), "{plain:?}");
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            plain.contains("First[1] then[2] and again[1]."),
+            "{plain:?}"
+        );
         assert!(plain.contains("[2] Second note."), "{plain:?}");
         assert!(plain.contains("[1] First bold note."), "{plain:?}");
-        let bold = segments.iter().find(|segment| segment.text == "bold").unwrap();
-        assert!(bold.style.as_ref().unwrap().attributes.contains(Attributes::BOLD));
-        assert!(segments.iter().filter(|segment| segment.text == "[1]").count() >= 2);
+        let bold = segments
+            .iter()
+            .find(|segment| segment.text == "bold")
+            .unwrap();
+        assert!(
+            bold.style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD)
+        );
+        assert!(
+            segments
+                .iter()
+                .filter(|segment| segment.text == "[1]")
+                .count()
+                >= 2
+        );
     }
 
     #[test]
@@ -1544,8 +1613,16 @@ mod tests {
         let rendered: String = md.render(12).iter().map(|s| s.text.as_ref()).collect();
         let lines: Vec<_> = rendered.lines().map(str::trim_end).collect();
         assert!(rendered.contains("Mention[1]"), "{rendered:?}");
-        assert!(lines.iter().any(|line| line.starts_with("[1] alpha")), "{rendered:?}");
-        assert!(lines.iter().any(|line| line.starts_with("    ") && line.contains("beta")), "{rendered:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("[1] alpha")),
+            "{rendered:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("    ") && line.contains("beta")),
+            "{rendered:?}"
+        );
         assert!(rendered.lines().all(|line| cells::cell_len(line) == 12));
     }
 

@@ -11,6 +11,7 @@ use common::init_test_logging;
 use rich_rust::prelude::*;
 use rich_rust::renderables::Markdown;
 use rich_rust::style::Attributes;
+use rich_rust::text::JustifyMethod;
 
 // =============================================================================
 // Helper: render Markdown to collected text
@@ -1191,6 +1192,198 @@ fn test_md_export_plain_text() {
     assert!(plain.contains("Heading"));
     assert!(plain.contains("Bold"));
     assert!(plain.contains("text"));
+}
+
+/// Paragraph justification uses the same cell-aware spacing as styled Text.
+#[test]
+fn test_md_paragraph_justification() {
+    for (source, width, justify, expected) in [
+        (
+            "one two three four five",
+            12,
+            JustifyMethod::Full,
+            "one      two\nthree   four\nfive        \n",
+        ),
+        (
+            "界 a e\u{301} z next",
+            8,
+            JustifyMethod::Full,
+            "界 a e\u{301} z\nnext    \n",
+        ),
+        ("one two", 12, JustifyMethod::Center, "  one two   \n"),
+        ("one two", 12, JustifyMethod::Right, "     one two\n"),
+    ] {
+        let md = Markdown::new(source).justify(justify);
+        let actual: String = md
+            .render(width)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(actual, expected, "{source:?}, {justify:?}");
+        assert!(
+            actual
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width)
+        );
+    }
+}
+
+#[test]
+fn test_md_full_justification_resets_at_hard_breaks_and_paragraphs() {
+    let md = Markdown::new("one two three  \nshort line\n\none two three four five")
+        .justify(JustifyMethod::Full);
+    let output: String = md
+        .render(12)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    let lines: Vec<_> = output
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "one      two",
+            "three",
+            "short line",
+            "one      two",
+            "three   four",
+            "five",
+        ]
+    );
+}
+
+#[test]
+fn test_md_full_justification_preserves_nested_hanging_indents() {
+    let md = Markdown::new("> - one two three four five").justify(JustifyMethod::Full);
+    let output: String = md
+        .render(18)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    let lines: Vec<_> = output.lines().map(str::trim_end).collect();
+    assert_eq!(
+        lines,
+        ["│   • one      two", "│     three   four", "│     five"]
+    );
+    assert!(
+        output
+            .lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 18)
+    );
+}
+
+#[test]
+fn test_md_full_justification_preserves_styles_and_hyperlinks() {
+    let md = Markdown::new("> - [**red blue green yellow**](https://example.com)")
+        .justify(JustifyMethod::Full);
+    let segments = md.render(21);
+    let output: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(
+        output.lines().map(str::trim_end).collect::<Vec<_>>(),
+        ["│   • red blue  green", "│     yellow"]
+    );
+    let linked: String = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.com"))
+        })
+        .map(|segment| {
+            assert!(
+                segment
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+            segment.text.as_ref()
+        })
+        .collect();
+    assert_eq!(
+        linked
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>(),
+        "redbluegreenyellow"
+    );
+    assert!(segments.iter().any(|segment| {
+        segment.text == "  "
+            && segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.com"))
+    }));
+    assert!(
+        segments
+            .iter()
+            .filter(|segment| segment.text.contains(['│', '•']))
+            .all(|segment| segment
+                .style
+                .as_ref()
+                .is_none_or(|style| style.link.is_none()))
+    );
+}
+
+#[test]
+fn test_md_paragraph_justification_keeps_block_layouts() {
+    for source in [
+        "# one two three four five",
+        "```\none two three\n  four five\n```",
+        "| left | right |\n| :--- | ---: |\n| one two | three four |",
+    ] {
+        let default_md = Markdown::new(source);
+        let expected = default_md.render(24);
+        for justify in [JustifyMethod::Full, JustifyMethod::Right] {
+            let md = Markdown::new(source).justify(justify);
+            assert_eq!(md.render(24), expected, "{source:?}, {justify:?}");
+        }
+    }
+}
+
+#[test]
+fn test_md_justification_handles_natural_and_tiny_widths() {
+    let source = "> - **abcdef**";
+    let default_md = Markdown::new(source);
+    let md = Markdown::new(source).justify(JustifyMethod::Full);
+    assert_eq!(md.render(0), default_md.render(0));
+
+    for width in [1, 2, 4, 6, 8] {
+        let segments = md.render(width);
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            output
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width),
+            "width {width}: {output:?}"
+        );
+        let letters: String = output.chars().filter(|ch| ch.is_alphabetic()).collect();
+        assert_eq!(letters, "abcdef", "width {width}: {output:?}");
+        for segment in segments
+            .iter()
+            .filter(|segment| segment.text.chars().any(char::is_alphabetic))
+        {
+            assert!(
+                segment
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+        }
+    }
 }
 
 // =============================================================================

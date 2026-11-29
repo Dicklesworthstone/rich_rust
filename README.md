@@ -393,6 +393,22 @@ console.print_renderable(&rule);
 | `[rgb(255,0,0)]text[/]` | RGB color |
 | `[color(196)]text[/]` | 256-color palette |
 
+### Text Wrapping and Justification
+
+Normal Console printing wraps text at the active width. Set a prepared Text's
+justification for full spacing between words:
+
+```rust
+let mut text = Text::new("A paragraph with enough words to wrap across several lines.");
+text.justify = JustifyMethod::Full;
+console.print_text(&text);
+```
+
+Only nonfinal wrapped lines are stretched. Explicit line breaks end the
+paragraph, and final lines retain natural spacing. Styles and hyperlinks survive
+inserted spaces. Tab stops use terminal cell widths for wide characters and
+combining marks. Table columns also accept `JustifyMethod::Full`.
+
 ### Themes (Named Styles)
 
 Python Rich defines many named styles (e.g. `rule.line`, `table.header`). `rich_rust`
@@ -746,6 +762,11 @@ use rich_rust::prelude::*;
 let md = Markdown::new("# Header\n\nParagraph with **bold**.");
 console.print_renderable(&md);
 ```
+
+Use `Markdown::justify(JustifyMethod::Full)` for justified paragraphs, or choose
+`Center` or `Right`. Prose inside lists and blockquotes honors the remaining width
+after its indentation. Headings, code blocks, and table cells retain their own
+layout rules.
 
 ### Pretty / Inspect
 

@@ -45,7 +45,7 @@ This document is the source of truth. If code or docs change, update this file, 
 | ANSI | ANSI decode (`rich.ansi` / `Text.from_ansi`) | Implemented | `src/ansi.rs`, `src/text.rs`, `src/live.rs` | Conformance fixtures: `text/from_ansi_basic`, `text/from_ansi_osc8_link`. Live proxy writer buffers by line and decodes ANSI (FileProxy parity). |
 | Emoji | Emoji code replacement (`:smile:`) | Implemented | `src/emoji.rs`, `src/console.rs` | Unit tests + Python fixture conformance |
 | Theme | Theme + named styles (`rule.line`, `[warning]`) | Implemented | `src/theme.rs`, `src/console.rs` | Unit tests + Python fixture conformance (`text/theme_named_style`) |
-| Text | Styled spans, wrapping | Implemented | `src/text.rs` | E2E + property tests. Renderable text and strings honor allocated width, overflow, and justification; explicit heights clip while normal output scrolls. Right/center padding preserves base styles and span overrides. |
+| Text | Styled spans, wrapping and full justification | Implemented | `src/text.rs` | Renderable text and strings honor allocated width, overflow, and justification; explicit heights clip while normal output scrolls. Full justification expands nonfinal wrapped lines and preserves explicit paragraph boundaries, styles, and hyperlinks. Unicode tab stops use terminal cell widths. Inline regressions include seven independently obtained Python Rich 13.9.4 wrapping cases; E2E and property tests cover the broader text pipeline. |
 | Measurement | Min/max width protocol | Implemented | `src/measure.rs` | Unit + property tests |
 | Unicode width | CJK/emoji width | Implemented | `src/cells.rs` | Unit + regression tests |
 | Terminal detection | Color + width detection | Implemented | `src/terminal.rs` | Regression tests |
@@ -99,6 +99,11 @@ observed bytes, while peeks and seeks add no progress. Bookkeeping failures are
 exposed through `tracking_error()` without discarding items or replacing
 successful I/O results. These semantics are exercised in
 `src/renderables/progress/tracking.rs`, separately from Python output conformance.
+
+Markdown exposes paragraph justification through `Markdown::justify`. Paragraphs,
+lists, and blockquotes share Text's full-justification behavior; headings, code,
+and table-cell alignments remain independent. Focused Markdown regressions cover
+hard breaks, final lines, nested gutters, styling, hyperlinks, and narrow widths.
 
 Markdown's nested quote/list regressions in `tests/e2e_markdown.rs` cover restored
 outer quote context, ordered marker widths, styled links, and available-width

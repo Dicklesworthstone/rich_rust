@@ -1486,6 +1486,7 @@ impl Table {
             let column = &self.columns[i];
             cell_text.overflow = column.overflow;
             cell_text.no_wrap |= column.no_wrap;
+            cell_text.justify = column.justify;
             let lines = cell_text.wrap(width);
             let justify = column.justify;
             let mut cell_lines_segments = Vec::with_capacity(lines.len());
@@ -1728,6 +1729,33 @@ mod tests {
     use crate::cells::cell_len;
     use crate::color::Color;
     use crate::style::Attributes;
+
+    #[test]
+    fn full_justified_column_expands_wrapped_lines_but_not_the_final_line() {
+        let text = Text::styled(
+            "one two three four five",
+            Style::new().bold().link("https://example.com/cell"),
+        );
+        let table = Table::grid()
+            .padding(0, 0)
+            .with_column(Column::new("").width(12).justify(JustifyMethod::Full))
+            .with_row_cells([text]);
+        let segments = table.render(12);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "one      two\nthree   four\nfive        \n");
+        for word in ["one", "two", "three", "four", "five"] {
+            let segment = segments
+                .iter()
+                .find(|segment| segment.text.contains(word))
+                .unwrap();
+            let style = segment.style.as_ref().unwrap();
+            assert!(style.attributes.contains(Attributes::BOLD));
+            assert_eq!(style.link.as_deref(), Some("https://example.com/cell"));
+        }
+    }
 
     #[test]
     fn test_column_new() {

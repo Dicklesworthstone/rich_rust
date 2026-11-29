@@ -566,7 +566,9 @@ fn wrap_diagnostic_line(
     }
 
     if line_length(&line) <= width
-        && line.iter().all(|segment| !segment.text.contains(['\n', '\t']))
+        && line
+            .iter()
+            .all(|segment| !segment.text.contains(['\n', '\t']))
     {
         // Keep the established wide-terminal segment stream unchanged.
         line.push(Segment::line());
@@ -586,7 +588,11 @@ fn wrap_diagnostic_line(
     text.wrap(width)
         .into_iter()
         .flat_map(|line| {
-            let segments = line.render("").into_iter().map(Segment::into_owned).collect();
+            let segments = line
+                .render("")
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect();
             let mut segments = adjust_line_length(segments, width, None, false);
             segments.push(Segment::line());
             segments
@@ -763,7 +769,10 @@ mod tests {
             let message = String::from("[literal] cannot connect");
             Traceback::from_error(&BorrowedError(&message))
         };
-        assert_eq!(render_to_text(&report, 80), "Error: [literal] cannot connect\n");
+        assert_eq!(
+            render_to_text(&report, 80),
+            "Error: [literal] cannot connect\n"
+        );
     }
 
     #[test]
@@ -883,7 +892,10 @@ mod tests {
         );
         let console = Console::builder().width(24).safe_box(true).build();
         let segments = report.render(&console, &console.options());
-        let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
         assert!(plain.lines().all(|line| cell_len(line) <= 24));
         assert!(
             plain.starts_with('+'),
@@ -917,13 +929,15 @@ mod tests {
         let panel = Panel::default().with_renderable(&report);
         let console = Console::builder().width(16).build();
         let segments = Renderable::render(&panel, &console, &console.options());
-        let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
         assert!(plain.lines().all(|line| cell_len(line) <= 16), "{plain:?}");
         let japanese: String = plain
             .chars()
             .filter(|character| {
-                !character.is_ascii()
-                    && !matches!(character, '╭' | '╮' | '╰' | '╯' | '│' | '─')
+                !character.is_ascii() && !matches!(character, '╭' | '╮' | '╰' | '╯' | '│' | '─')
             })
             .collect();
         assert_eq!(japanese, "配置失敗しました根本原因です");
@@ -938,7 +952,7 @@ mod tests {
             let output = render_to_text(&report, width);
             assert!(output.lines().all(|line| cell_len(line) <= width));
             if width == 0 {
-                assert!(output.is_empty());
+                assert_eq!(output, "");
             }
         }
     }
@@ -978,7 +992,7 @@ mod tests {
             .collect();
         assert_eq!(clipped, "Error: outer context\n");
         options.height = Some(0);
-        assert!(report.render(&console, &options).is_empty());
+        assert_eq!(report.render(&console, &options), [] as [Segment<'_>; 0]);
     }
 
     #[test]

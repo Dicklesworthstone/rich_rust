@@ -965,6 +965,16 @@ fn wrap(
 
 ---
 
+Rust Text full justification expands interword spaces only on nonfinal
+soft-wrapped lines. Explicit newlines reset the paragraph; final lines retain
+natural spacing. Remainder cells are assigned from the rightmost gap. Word spans
+survive the rewrite; a gap inherits a shared adjacent style, including links,
+when both neighboring words agree, otherwise it uses the base style. Tab
+expansion uses terminal cell positions and remaps character-indexed spans.
+Table columns forward their justification before wrapping. Markdown's
+`justify` setting applies to paragraphs and prose inside lists and blockquotes,
+while headings, code blocks, and table cells retain their separate layout rules.
+
 ## 7. Console
 
 > Source: `rich/console.py` (2680 lines)

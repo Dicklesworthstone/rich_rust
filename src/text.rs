@@ -707,10 +707,14 @@ impl Text {
         let mut new_plain = String::new();
         let mut char_map: Vec<usize> = Vec::new(); // Maps new char index to old char index
         let mut new_len = 0;
-        let mut col = 0;
+        let mut col = 0usize;
+        let mut cell_run_start = 0;
 
-        for (old_idx, c) in self.plain.chars().enumerate() {
+        for (old_idx, (byte_idx, c)) in self.plain.char_indices().enumerate() {
             if c == '\t' {
+                // Use terminal cells for tab stops: wide characters and
+                // combining marks do not occupy one cell per Unicode scalar.
+                col = col.saturating_add(cell_len(&self.plain[cell_run_start..byte_idx]));
                 let spaces = tab_size - (col % tab_size);
                 for _ in 0..spaces {
                     new_plain.push(' ');
@@ -718,14 +722,14 @@ impl Text {
                     new_len += 1;
                     col += 1;
                 }
+                cell_run_start = byte_idx + c.len_utf8();
             } else {
                 new_plain.push(c);
                 char_map.push(old_idx);
                 new_len += 1;
                 if c == '\n' {
                     col = 0;
-                } else {
-                    col += 1;
+                    cell_run_start = byte_idx + c.len_utf8();
                 }
             }
         }
@@ -838,7 +842,8 @@ impl Text {
         let (left, right) = match align {
             JustifyMethod::Right => (padding, 0),
             JustifyMethod::Center => (padding / 2, padding - padding / 2),
-            // Full justification of a single line currently pads on the right.
+            // Full justification is applied by wrap(), which knows paragraph
+            // boundaries. Padding an isolated line remains left aligned.
             JustifyMethod::Left | JustifyMethod::Default | JustifyMethod::Full => (0, padding),
         };
         if left > 0 {
@@ -1061,14 +1066,96 @@ impl Text {
         let mut lines = Vec::new();
 
         for line in expanded.split_lines() {
-            if line.no_wrap || line.cell_len() <= width {
-                lines.push(line);
+            let mut wrapped = if line.no_wrap || line.cell_len() <= width {
+                vec![line]
             } else {
-                lines.extend(self.wrap_line(&line, width));
+                self.wrap_line(&line, width)
+            };
+            if self.justify == JustifyMethod::Full {
+                // Each explicit newline ends a paragraph. Only soft-wrapped
+                // continuation lines are stretched, never the final line.
+                let justified_lines = wrapped.len().saturating_sub(1);
+                for line in wrapped.iter_mut().take(justified_lines) {
+                    line.justify_full(width);
+                }
             }
+            lines.extend(wrapped);
         }
 
         lines
+    }
+
+    /// Expand inter-word spaces on a nonfinal wrapped line.
+    fn justify_full(&mut self, width: usize) {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for (index, character) in self.plain.chars().enumerate() {
+            if character == ' ' {
+                ranges.push(start..index);
+                start = index + 1;
+            }
+        }
+        // A trailing separator terminates the preceding word, rather than
+        // creating an extra word. Keep earlier empty words so intentional
+        // repeated spaces and indentation retain their spacing opportunities.
+        if start < self.length || ranges.is_empty() {
+            ranges.push(start..self.length);
+        }
+
+        let words: Vec<_> = ranges
+            .iter()
+            .map(|range| self.slice(range.start, range.end))
+            .collect();
+        let word_width = words.iter().map(Self::cell_len).sum::<usize>();
+        let gaps = words.len().saturating_sub(1);
+        let extra = width.saturating_sub(word_width.saturating_add(gaps));
+        let style_at = |offset: usize| {
+            self.spans
+                .iter()
+                .filter(|span| span.start <= offset && offset < span.end)
+                .fold(self.style.clone(), |style, span| style.combine(&span.style))
+        };
+
+        let mut justified = Self {
+            plain: String::new(),
+            spans: Vec::new(),
+            length: 0,
+            style: self.style.clone(),
+            justify: self.justify,
+            overflow: self.overflow,
+            no_wrap: self.no_wrap,
+            end: self.end.clone(),
+            tab_size: self.tab_size,
+        };
+        for (index, word) in words.iter().enumerate() {
+            justified.append_text(word);
+            if index >= gaps {
+                continue;
+            }
+            let left = &ranges[index];
+            let right = &ranges[index + 1];
+            let left_style = if left.is_empty() {
+                self.style.clone()
+            } else {
+                style_at(left.end - 1)
+            };
+            let right_style = if right.is_empty() {
+                self.style.clone()
+            } else {
+                style_at(right.start)
+            };
+            // Extend a shared style (including hyperlinks) across a gap only
+            // when both adjacent words agree. Mixed styles use the base style.
+            let gap_style = if left_style == right_style {
+                left_style
+            } else {
+                self.style.clone()
+            };
+            // Rich distributes remainder cells from the rightmost gap.
+            let spaces = 1 + extra / gaps + usize::from(index >= gaps - extra % gaps);
+            justified.append_styled(&" ".repeat(spaces), gap_style);
+        }
+        *self = justified;
     }
 
     /// Wrap a single line of text.
@@ -1210,10 +1297,7 @@ impl Renderable for Text {
             // no_wrap still crops/ellipsizes when requested. A wide character
             // that cannot fit a single-cell line is also handled here.
             line.truncate(width, text.overflow, false);
-            if matches!(
-                justify,
-                JustifyMethod::Center | JustifyMethod::Right | JustifyMethod::Full
-            ) {
+            if matches!(justify, JustifyMethod::Center | JustifyMethod::Right) {
                 line.pad(width, justify);
             }
             if index > 0 {
@@ -1269,6 +1353,182 @@ impl From<String> for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_justification_matches_python_rich_wrapped_lines() {
+        // Independently rendered with Python Rich 13.9.4 Text.wrap.
+        for (source, width, expected) in [
+            (
+                "one two three four five",
+                12,
+                vec!["one      two", "three   four", "five"],
+            ),
+            ("a b c d efg", 8, vec!["a b c  d", "efg"]),
+            ("ab cd efghijk", 8, vec!["ab    cd", "efghijk"]),
+            (
+                "one  two   three four",
+                12,
+                vec!["one  two    ", "three four"],
+            ),
+            ("  a b c d efg", 8, vec!["  a b  c", "d efg"]),
+            ("界 a e\u{301} z next", 8, vec!["界 a e\u{301} z", "next"]),
+            ("abcdefghijk", 4, vec!["abcd", "efgh", "ijk"]),
+        ] {
+            let mut text = Text::new(source);
+            text.justify = JustifyMethod::Full;
+            let lines = text.wrap(width);
+            let actual: Vec<_> = lines.iter().map(Text::plain).collect();
+            assert_eq!(actual, expected, "{source:?} at width {width}");
+            assert!(lines.iter().all(|line| line.cell_len() <= width));
+            assert_eq!(text.plain(), source);
+        }
+    }
+
+    #[test]
+    fn full_justification_preserves_word_styles_and_shared_gap_links() {
+        use crate::style::Attributes;
+
+        let mut text = Text::new("red blue green yellow");
+        text.set_style(Style::new().underline());
+        text.justify = JustifyMethod::Full;
+        text.stylize(0, 8, Style::new().bold().link("https://example.com/shared"));
+        text.stylize(9, 14, Style::new().italic());
+        let lines = text.wrap(15);
+        assert_eq!(lines[0].plain(), "red blue  green");
+        assert_eq!(lines[1].plain(), "yellow");
+        assert_eq!(lines[0].style(), text.style());
+        assert!(
+            lines[0]
+                .spans()
+                .iter()
+                .all(|span| span.end <= lines[0].plain().chars().count())
+        );
+
+        let segments = lines[0].render("");
+        let same = segments.iter().find(|segment| segment.text == " ").unwrap();
+        let shared = same.style.as_ref().unwrap();
+        assert!(
+            shared
+                .attributes
+                .contains(Attributes::BOLD | Attributes::UNDERLINE)
+        );
+        assert_eq!(shared.link.as_deref(), Some("https://example.com/shared"));
+
+        let mixed = segments
+            .iter()
+            .find(|segment| segment.text == "  ")
+            .unwrap();
+        assert_eq!(mixed.style.as_ref(), Some(text.style()));
+        let green = segments
+            .iter()
+            .find(|segment| segment.text == "green")
+            .unwrap();
+        assert!(
+            green
+                .style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::ITALIC | Attributes::UNDERLINE)
+        );
+        assert!(green.style.as_ref().unwrap().link.is_none());
+        assert!(
+            lines[1].render("").iter().all(|segment| segment
+                .style
+                .as_ref()
+                .unwrap()
+                .link
+                .is_none())
+        );
+    }
+
+    #[test]
+    fn full_justification_keeps_explicit_breaks_and_final_lines_natural() {
+        let console = Console::builder().width(10).build();
+        let text = Text::new("one two three\nshort line\na b c d e f\n");
+        let options = ConsoleOptions {
+            justify: Some(JustifyMethod::Full),
+            ..console.options()
+        };
+        let plain: String = Renderable::render(&text, &console, &options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "one    two\nthree\nshort line\na b c d  e\nf\n");
+    }
+
+    #[test]
+    fn full_justification_respects_no_wrap_overflow_and_height() {
+        let console = Console::builder().width(12).build();
+        let text = Text::new("one two three four five");
+        let mut options = ConsoleOptions {
+            justify: Some(JustifyMethod::Full),
+            height: Some(1),
+            ..console.options()
+        };
+        let render = |options: &ConsoleOptions| -> String {
+            Renderable::render(&text, &console, options)
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect()
+        };
+        assert_eq!(render(&options), "one      two");
+        options.height = None;
+        options.no_wrap = Some(true);
+        options.overflow = Some(OverflowMethod::Ellipsis);
+        assert_eq!(render(&options), "one two t...");
+        options.overflow = Some(OverflowMethod::Ignore);
+        assert_eq!(render(&options), text.plain());
+        options.max_width = 0;
+        assert_eq!(render(&options), "");
+    }
+
+    #[test]
+    fn tab_stops_use_cell_widths_and_preserve_span_offsets() {
+        use crate::style::Attributes;
+
+        for (source, expected) in [
+            ("界\tz", "界  z"),
+            ("e\u{301}\tz", "e\u{301}   z"),
+            ("😀\tz", "😀  z"),
+            ("界\tz\nabcd\tq", "界  z\nabcd    q"),
+            ("a\tb\tc", "a   b   c"),
+        ] {
+            assert_eq!(Text::new(source).expand_tabs(4).plain(), expected);
+        }
+
+        let mut text = Text::new("界\tx");
+        text.stylize(1, 2, Style::new().bold());
+        text.stylize(2, 3, Style::new().italic().link("https://example.com/x"));
+        let expanded = text.expand_tabs(4);
+        assert_eq!(expanded.spans()[0], Span::new(1, 3, Style::new().bold()));
+        let segments = expanded.render("");
+        let spaces = segments
+            .iter()
+            .find(|segment| segment.text == "  ")
+            .unwrap();
+        assert!(
+            spaces
+                .style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD)
+        );
+        let x = segments.iter().find(|segment| segment.text == "x").unwrap();
+        assert!(
+            x.style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::ITALIC)
+        );
+        assert_eq!(
+            x.style.as_ref().unwrap().link.as_deref(),
+            Some("https://example.com/x")
+        );
+        assert_eq!(text.plain(), "界\tx");
+    }
 
     #[test]
     fn test_renderable_text_wraps_with_styles_and_preserves_blank_lines() {

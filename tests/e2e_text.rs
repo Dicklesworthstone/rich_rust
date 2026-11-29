@@ -31,7 +31,10 @@ fn e2e_console_default_print_wraps_at_console_width() {
     console.begin_capture();
     console.print("abcdefghij");
     let segments = console.end_capture();
-    let output: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+    let output: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
 
     // The terminal's height is a scrolling viewport, not a limit on print output.
     assert_eq!(output, "abcd\nefgh\nij\n");
@@ -41,12 +44,19 @@ fn e2e_console_default_print_wraps_at_console_width() {
 #[test]
 fn e2e_console_default_print_wraps_words_and_wide_characters() {
     let console = Console::builder().width(10).highlight(false).build();
-    assert_eq!(console.export_text("Alpha beta gamma"), "Alpha beta\ngamma\n");
+    assert_eq!(
+        console.export_text("Alpha beta gamma"),
+        "Alpha beta\ngamma\n"
+    );
 
     let console = Console::builder().width(4).highlight(false).build();
     let output = console.export_text("中文ab中");
     assert_eq!(output, "中文\nab中\n");
-    assert!(output.lines().all(|line| rich_rust::cells::cell_len(line) <= 4));
+    assert!(
+        output
+            .lines()
+            .all(|line| rich_rust::cells::cell_len(line) <= 4)
+    );
 }
 
 #[test]
@@ -70,8 +80,10 @@ fn e2e_console_zero_width_emits_no_text_or_terminator() {
     let console = Console::builder().width(0).build();
     assert_eq!(console.export_text("hidden"), "");
     let mut output = Vec::new();
-    console.print_text_to(&mut output, &Text::new("hidden")).unwrap();
-    assert!(output.is_empty());
+    console
+        .print_text_to(&mut output, &Text::new("hidden"))
+        .unwrap();
+    assert_eq!(output, [] as [u8; 0]);
 
     let console = Console::builder().width(8).build();
     assert_eq!(
@@ -86,20 +98,14 @@ fn e2e_console_wrapping_preserves_explicit_line_breaks_and_end() {
     assert_eq!(console.export_text("abcd\n\nef\n"), "abc\nd\n\nef\n\n");
     assert_eq!(console.export_text(""), "\n");
     assert_eq!(
-        console.export_text_with_options(
-            "abcdefg",
-            &PrintOptions::new().with_no_newline(true),
-        ),
+        console.export_text_with_options("abcdefg", &PrintOptions::new().with_no_newline(true),),
         "abc\ndef\ng"
     );
 }
 
 #[test]
 fn e2e_console_prepared_text_wraps_with_styles_and_its_own_end() {
-    let console = Console::builder()
-        .width(4)
-        .force_terminal(false)
-        .build();
+    let console = Console::builder().width(4).force_terminal(false).build();
     let style = Style::new().bold().link("https://example.com");
     let mut text = Text::new("abcdefghij");
     text.stylize(2, 8, style.clone());
@@ -123,10 +129,7 @@ fn e2e_console_prepared_text_wraps_with_styles_and_its_own_end() {
 
 #[test]
 fn e2e_console_prepared_text_keeps_no_wrap_and_justification() {
-    let console = Console::builder()
-        .width(4)
-        .force_terminal(false)
-        .build();
+    let console = Console::builder().width(4).force_terminal(false).build();
     let mut text = Text::new("abcdef");
     text.no_wrap = true;
     text.overflow = OverflowMethod::Crop;
@@ -203,7 +206,10 @@ fn e2e_console_soft_wrap_respects_explicit_formatting_overrides() {
     let options = PrintOptions::new()
         .with_soft_wrap(true)
         .with_overflow(OverflowMethod::Crop);
-    assert_eq!(console.export_text_with_options("abcdef", &options), "abcd\n");
+    assert_eq!(
+        console.export_text_with_options("abcdef", &options),
+        "abcd\n"
+    );
 
     let options = PrintOptions::new()
         .with_soft_wrap(true)
