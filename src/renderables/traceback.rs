@@ -7,6 +7,9 @@
 //! optional embedded source context). When the optional `backtrace` feature is
 //! enabled, you can also capture real runtime frames via [`Traceback::capture`].
 //!
+//! [`Traceback::from_error`] renders a Rust error and its source chain without
+//! requiring a backtrace or inventing stack frames.
+//!
 //! # Automatic Capture (requires `backtrace` feature)
 //!
 //! When the `backtrace` feature is enabled, you can capture the current
@@ -23,9 +26,10 @@
 use crate::console::{Console, ConsoleOptions};
 use crate::markup;
 use crate::renderables::Renderable;
-use crate::segment::Segment;
+use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::Text;
+use std::error::Error;
 
 use super::panel::Panel;
 
@@ -118,6 +122,17 @@ pub struct Traceback {
     title: Text,
     extra_lines: usize,
     show_locals: bool,
+    sources: Vec<String>,
+    source_chain_end: Option<SourceChainEnd>,
+    show_empty_stack: bool,
+}
+
+const MAX_ERROR_SOURCES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceChainEnd {
+    Cycle,
+    Limit,
 }
 
 impl Traceback {
@@ -137,7 +152,59 @@ impl Traceback {
             ),
             extra_lines: 0,
             show_locals: false,
+            sources: Vec::new(),
+            source_chain_end: None,
+            show_empty_stack: true,
         }
+    }
+
+    /// Create a report from a Rust error and its [`Error::source`] chain.
+    ///
+    /// Messages are copied in outer-to-inner order, so the report can outlive
+    /// the error. A repeated source ends traversal with a visible cycle notice;
+    /// chains longer than 64 sources end with a truncation notice.
+    ///
+    /// The label is `Error`: a trait object does not expose its concrete dynamic
+    /// type name. Use [`Self::exception_type`] when the application knows it.
+    /// This constructor does not capture the current stack, which need not be
+    /// the error's origin. Explicit frames may be added with [`Self::push_frame`].
+    ///
+    /// ```
+    /// use rich_rust::{Console, renderables::Traceback};
+    ///
+    /// let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "settings.toml");
+    /// let report = Traceback::from_error(&error).exception_type("ConfigError");
+    /// Console::new().print_exception(&report);
+    /// ```
+    #[must_use]
+    pub fn from_error(error: &dyn Error) -> Self {
+        let mut report = Self::new(Vec::new(), "Error", error.to_string());
+        report.show_empty_stack = false;
+
+        let mut seen = vec![error];
+        let mut next = error.source();
+        while let Some(source) = next {
+            if seen.iter().any(|previous| std::ptr::eq(*previous, source)) {
+                report.source_chain_end = Some(SourceChainEnd::Cycle);
+                break;
+            }
+            if report.sources.len() == MAX_ERROR_SOURCES {
+                report.source_chain_end = Some(SourceChainEnd::Limit);
+                break;
+            }
+            report.sources.push(source.to_string());
+            seen.push(source);
+            next = source.source();
+        }
+
+        report
+    }
+
+    /// Set a label supplied by the application, such as a concrete error type.
+    #[must_use]
+    pub fn exception_type(mut self, exception_type: impl Into<String>) -> Self {
+        self.exception_type = exception_type.into();
+        self
     }
 
     /// Override the title shown in the traceback panel.
@@ -336,10 +403,8 @@ impl Traceback {
     }
 }
 
-impl Renderable for Traceback {
-    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let width = options.max_width.max(1);
-
+impl Traceback {
+    fn frame_lines(&self) -> Vec<Vec<Segment<'static>>> {
         // Define styles for traceback components
         let file_style = Style::parse("cyan").ok();
         let lineno_style = Style::parse("bright_blue").ok();
@@ -348,7 +413,6 @@ impl Renderable for Traceback {
         let dim_style = Style::parse("dim").ok();
         let error_line_style = Style::parse("bold").ok();
         let exception_type_style = Style::parse("bold bright_red").ok();
-        let exception_msg_style = None;
 
         let mut content_lines: Vec<Vec<Segment<'static>>> = Vec::new();
         for frame in &self.frames {
@@ -377,11 +441,11 @@ impl Renderable for Traceback {
 
                 // Render source context with line numbers
                 let source_lines: Vec<&str> = source.lines().collect();
-                let last_line = first_line + source_lines.len().saturating_sub(1);
+                let last_line = first_line.saturating_add(source_lines.len().saturating_sub(1));
 
                 // Calculate which lines to show based on extra_lines
                 let start = frame.line.saturating_sub(self.extra_lines).max(first_line);
-                let end = (frame.line + self.extra_lines).min(last_line);
+                let end = frame.line.saturating_add(self.extra_lines).min(last_line);
 
                 if start <= end && frame.line >= first_line && frame.line <= last_line {
                     let line_number_width = end.to_string().len() + 5;
@@ -438,13 +502,23 @@ impl Renderable for Traceback {
                 continue;
             }
 
-            // Fallback: no source available, just show frame info
-            content_lines.push(vec![
-                Segment::new("in ", separator_style.clone()),
-                Segment::new(frame.name.clone(), func_style.clone()),
-                Segment::new(":", separator_style.clone()),
-                Segment::new(frame.line.to_string(), lineno_style.clone()),
-            ]);
+            // A deployed binary may have filenames even when source is unavailable.
+            if let Some(filename) = frame.filename.as_deref() {
+                content_lines.push(vec![
+                    Segment::new(filename.to_string(), file_style.clone()),
+                    Segment::new(":", separator_style.clone()),
+                    Segment::new(frame.line.to_string(), lineno_style.clone()),
+                    Segment::new(" in ", separator_style.clone()),
+                    Segment::new(frame.name.clone(), func_style.clone()),
+                ]);
+            } else {
+                content_lines.push(vec![
+                    Segment::new("in ", separator_style.clone()),
+                    Segment::new(frame.name.clone(), func_style.clone()),
+                    Segment::new(":", separator_style.clone()),
+                    Segment::new(frame.line.to_string(), lineno_style.clone()),
+                ]);
+            }
 
             if self.show_locals
                 && let Some(locals) = frame.locals.as_ref()
@@ -464,24 +538,137 @@ impl Renderable for Traceback {
             }
         }
 
-        let panel = Panel::new(content_lines)
-            .title(self.title.clone())
-            .border_style(Style::parse("red").unwrap_or_default())
-            .width(width);
-        let mut segments: Vec<Segment<'static>> = panel.render(width);
+        content_lines
+    }
+}
 
-        // Exception info with styling
-        segments.push(Segment::new(
-            format!("{}: ", self.exception_type),
-            exception_type_style.clone(),
-        ));
-        segments.push(Segment::new(
-            self.exception_message.clone(),
-            exception_msg_style.clone(),
-        ));
-        segments.push(Segment::line());
+/// Render frame text only after the enclosing panel allocates its inner width.
+struct FrameContent<'a>(&'a Traceback);
 
-        segments.into_iter().collect()
+impl Renderable for FrameContent<'_> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        self.0
+            .frame_lines()
+            .into_iter()
+            .flat_map(|line| wrap_diagnostic_line(line, console, options.max_width))
+            .collect()
+    }
+}
+
+/// Wrap diagnostic text without treating error messages as markup.
+fn wrap_diagnostic_line(
+    mut line: Vec<Segment<'static>>,
+    console: &Console,
+    width: usize,
+) -> Vec<Segment<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+
+    if line_length(&line) <= width
+        && line.iter().all(|segment| !segment.text.contains(['\n', '\t']))
+    {
+        // Keep the established wide-terminal segment stream unchanged.
+        line.push(Segment::line());
+        return line;
+    }
+
+    let mut text = Text::new("");
+    text.tab_size = console.tab_size();
+    for segment in line {
+        if let Some(style) = segment.style {
+            text.append_styled(&segment.text, style);
+        } else {
+            text.append(&segment.text);
+        }
+    }
+
+    text.wrap(width)
+        .into_iter()
+        .flat_map(|line| {
+            let segments = line.render("").into_iter().map(Segment::into_owned).collect();
+            let mut segments = adjust_line_length(segments, width, None, false);
+            segments.push(Segment::line());
+            segments
+        })
+        .collect()
+}
+
+impl Renderable for Traceback {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        let width = options.max_width;
+        let height = options.height.map(|height| height.min(options.max_height));
+        if width == 0 || height == Some(0) {
+            return Vec::new();
+        }
+
+        let mut segments: Vec<Segment<'static>> = Vec::new();
+        if self.show_empty_stack || !self.frames.is_empty() {
+            let panel = Panel::default()
+                .title(self.title.clone())
+                .border_style(Style::parse("red").unwrap_or_default())
+                .width(width)
+                .with_renderable(FrameContent(self));
+            let mut panel_options = options.clone();
+            // Height belongs to the complete report, including the error chain.
+            panel_options.height = None;
+            segments.extend(
+                Renderable::render(&panel, console, &panel_options)
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
+        }
+
+        segments.extend(wrap_diagnostic_line(
+            vec![
+                Segment::new(
+                    format!("{}: ", self.exception_type),
+                    Style::parse("bold bright_red").ok(),
+                ),
+                Segment::new(self.exception_message.clone(), None),
+            ],
+            console,
+            width,
+        ));
+        for source in &self.sources {
+            segments.extend(wrap_diagnostic_line(
+                vec![
+                    Segment::new("Caused by: ", Style::parse("bold").ok()),
+                    Segment::new(source.clone(), None),
+                ],
+                console,
+                width,
+            ));
+        }
+        if let Some(end) = self.source_chain_end {
+            let message = match end {
+                SourceChainEnd::Cycle => "[error source cycle detected]".to_string(),
+                SourceChainEnd::Limit => {
+                    format!("[error source chain truncated after {MAX_ERROR_SOURCES} sources]")
+                }
+            };
+            segments.extend(wrap_diagnostic_line(
+                vec![Segment::new(message, Style::parse("dim").ok())],
+                console,
+                width,
+            ));
+        }
+
+        if let Some(height) = height {
+            let mut lines = split_lines(segments.into_iter());
+            if lines.last().is_some_and(Vec::is_empty) {
+                lines.pop();
+            }
+            return lines
+                .into_iter()
+                .take(height)
+                .flat_map(|mut line| {
+                    line.push(Segment::line());
+                    line
+                })
+                .collect();
+        }
+        segments
     }
 }
 
@@ -497,6 +684,27 @@ pub fn print_exception(console: &Console, traceback: &Traceback) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cells::cell_len;
+    use crate::style::Attributes;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct ContextError {
+        message: &'static str,
+        source: Box<dyn Error>,
+    }
+
+    impl fmt::Display for ContextError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(self.message)
+        }
+    }
+
+    impl Error for ContextError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(self.source.as_ref())
+        }
+    }
 
     fn render_to_text(traceback: &Traceback, width: usize) -> String {
         let console = Console::new();
@@ -506,6 +714,288 @@ mod tests {
         };
         let segments = traceback.render(&console, &options);
         segments.iter().map(|s| s.text.as_ref()).collect()
+    }
+
+    #[test]
+    fn from_error_preserves_real_sources_without_inventing_a_stack() {
+        let report = {
+            let error = ContextError {
+                message: "loading configuration",
+                source: Box::new(ContextError {
+                    message: "reading settings.toml",
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "permission denied",
+                    )),
+                }),
+            };
+            Traceback::from_error(&error)
+        };
+        let expected = concat!(
+            "Error: loading configuration\n",
+            "Caused by: reading settings.toml\n",
+            "Caused by: permission denied\n",
+        );
+        assert_eq!(render_to_text(&report, 80), expected);
+        assert_eq!(
+            render_to_text(&report, 80),
+            expected,
+            "rendering is repeatable"
+        );
+        assert_eq!(
+            render_to_text(&report.exception_type("ConfigError"), 80),
+            expected.replacen("Error:", "ConfigError:", 1)
+        );
+    }
+
+    #[test]
+    fn from_error_accepts_borrowed_error_messages_and_copies_them() {
+        #[derive(Debug)]
+        struct BorrowedError<'a>(&'a str);
+        impl fmt::Display for BorrowedError<'_> {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(self.0)
+            }
+        }
+        impl Error for BorrowedError<'_> {}
+
+        let report = {
+            let message = String::from("[literal] cannot connect");
+            Traceback::from_error(&BorrowedError(&message))
+        };
+        assert_eq!(render_to_text(&report, 80), "Error: [literal] cannot connect\n");
+    }
+
+    #[test]
+    fn cyclic_sources_stop_with_a_visible_notice() {
+        #[derive(Debug)]
+        struct CyclicError(u8);
+        impl fmt::Display for CyclicError {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "cycle {}", self.0)
+            }
+        }
+        impl Error for CyclicError {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(self)
+            }
+        }
+
+        let report = Traceback::from_error(&CyclicError(1));
+        let output = render_to_text(&report, 80);
+        assert!(output.starts_with("Error: cycle 1\n"));
+        assert!(output.ends_with("[error source cycle detected]\n"));
+        // A compiler may emit separate vtables for the initial coercion and source().
+        assert!(output.lines().count() <= 3);
+    }
+
+    #[test]
+    fn identical_messages_from_distinct_sources_are_retained() {
+        let error = ContextError {
+            message: "same message",
+            source: Box::new(ContextError {
+                message: "same message",
+                source: Box::new(std::io::Error::other("same message")),
+            }),
+        };
+        assert_eq!(
+            render_to_text(&Traceback::from_error(&error), 80),
+            "Error: same message\nCaused by: same message\nCaused by: same message\n"
+        );
+    }
+
+    #[test]
+    fn inline_sources_with_shared_addresses_are_not_mistaken_for_cycles() {
+        #[derive(Debug)]
+        struct RootError(u8);
+        impl fmt::Display for RootError {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "root failure {}", self.0)
+            }
+        }
+        impl Error for RootError {}
+
+        #[derive(Debug)]
+        #[repr(transparent)]
+        struct Wrapper(RootError);
+        impl fmt::Display for Wrapper {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("outer context")
+            }
+        }
+        impl Error for Wrapper {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let error = Wrapper(RootError(7));
+        assert_eq!(
+            render_to_text(&Traceback::from_error(&error), 80),
+            "Error: outer context\nCaused by: root failure 7\n"
+        );
+    }
+
+    #[test]
+    fn deep_error_chains_are_bounded_and_report_the_omission() {
+        #[derive(Debug)]
+        struct Chain {
+            number: usize,
+            next: Option<Box<Self>>,
+        }
+        impl fmt::Display for Chain {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "stage {}", self.number)
+            }
+        }
+        impl Error for Chain {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                self.next.as_deref().map(|next| next as &dyn Error)
+            }
+        }
+
+        let mut error = Chain {
+            number: 80,
+            next: None,
+        };
+        for number in (0..80).rev() {
+            error = Chain {
+                number,
+                next: Some(Box::new(error)),
+            };
+        }
+        let output = render_to_text(&Traceback::from_error(&error), 80);
+        assert!(output.starts_with("Error: stage 0\nCaused by: stage 1\n"));
+        assert!(output.contains("Caused by: stage 64\n"));
+        assert!(!output.contains("stage 65\n"));
+        assert!(output.ends_with("[error source chain truncated after 64 sources]\n"));
+        assert_eq!(output.lines().count(), 66);
+    }
+
+    #[test]
+    fn missing_source_locations_and_wrapped_function_names_are_preserved() {
+        let path = "/missing/build/source/configuration.rs";
+        let function = "load_configuration_with_a_meaningful_tail";
+        let report = Traceback::new(
+            vec![TracebackFrame::new(function, 42).filename(path)],
+            "ConfigError",
+            "failed",
+        );
+        let console = Console::builder().width(24).safe_box(true).build();
+        let segments = report.render(&console, &console.options());
+        let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+        assert!(plain.lines().all(|line| cell_len(line) <= 24));
+        assert!(
+            plain.starts_with('+'),
+            "active console must select ASCII borders"
+        );
+        let colored_text = |color: &str| {
+            let color = Style::parse(color).unwrap().color;
+            segments
+                .iter()
+                .filter(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.color == color)
+                })
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(colored_text("cyan"), path);
+        assert_eq!(colored_text("bright_green"), function);
+        assert_eq!(colored_text("bright_blue"), "42");
+    }
+
+    #[test]
+    fn error_chains_wrap_inside_panels_without_losing_unicode_or_styles() {
+        let error = ContextError {
+            message: "配置失敗しました",
+            source: Box::new(std::io::Error::other("根本原因です")),
+        };
+        let report = Traceback::from_error(&error);
+        let panel = Panel::default().with_renderable(&report);
+        let console = Console::builder().width(16).build();
+        let segments = Renderable::render(&panel, &console, &console.options());
+        let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+        assert!(plain.lines().all(|line| cell_len(line) <= 16), "{plain:?}");
+        let japanese: String = plain
+            .chars()
+            .filter(|character| {
+                !character.is_ascii()
+                    && !matches!(character, '╭' | '╮' | '╰' | '╯' | '│' | '─')
+            })
+            .collect();
+        assert_eq!(japanese, "配置失敗しました根本原因です");
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains("Error:")
+                && segment.style.as_ref().is_some_and(|style| {
+                    style.attributes.contains(Attributes::BOLD)
+                        && style.color == Style::parse("bright_red").unwrap().color
+                })
+        }));
+        for width in 0..=12 {
+            let output = render_to_text(&report, width);
+            assert!(output.lines().all(|line| cell_len(line) <= width));
+            if width == 0 {
+                assert!(output.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_frames_can_be_attached_to_error_reports() {
+        let error = std::io::Error::other("connection failed");
+        let mut report = Traceback::from_error(&error);
+        report.push_frame(TracebackFrame::new("connect", 7).filename("missing/client.rs"));
+        let output = render_to_text(&report, 80);
+        assert!(output.contains("Traceback"));
+        assert!(output.contains("missing/client.rs:7 in connect"));
+        assert!(output.ends_with("Error: connection failed\n"));
+    }
+
+    #[test]
+    fn diagnostic_height_limits_clip_only_when_explicitly_requested() {
+        let error = ContextError {
+            message: "outer context",
+            source: Box::new(std::io::Error::other("root cause")),
+        };
+        let report = Traceback::from_error(&error);
+        let console = Console::new();
+        let mut options = console.options().update_width(80);
+        options.max_height = 1;
+        let full: String = report
+            .render(&console, &options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(full.lines().count(), 2, "ordinary output must scroll");
+        options.height = Some(10);
+        let clipped: String = report
+            .render(&console, &options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(clipped, "Error: outer context\n");
+        options.height = Some(0);
+        assert!(report.render(&console, &options).is_empty());
+    }
+
+    #[test]
+    fn source_context_bounds_do_not_overflow_during_error_reporting() {
+        let report = Traceback::new(
+            vec![
+                TracebackFrame::new("last", usize::MAX)
+                    .source_context("last line\nbeyond", usize::MAX),
+            ],
+            "Error",
+            "failure",
+        )
+        .extra_lines(usize::MAX);
+        let output = render_to_text(&report, 80);
+        assert!(output.contains("last line"));
+        assert!(!output.contains("beyond"));
+        assert!(output.ends_with("Error: failure\n"));
     }
 
     #[test]

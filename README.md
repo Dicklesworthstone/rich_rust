@@ -796,6 +796,23 @@ let traceback = Traceback::new(
 console.print_exception(&traceback);
 ```
 
+For a normal Rust error, `Console::print_error` renders the message and its
+`Error::source()` chain without requiring the backtrace feature:
+
+```rust
+use rich_rust::Console;
+
+let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "settings.toml");
+Console::new().print_error(&error);
+```
+
+`Traceback::from_error(&error)` creates an owned report that can outlive the error.
+Use `.exception_type("ConfigError")` to supply a known application type name, or
+`push_frame` to attach known stack frames. Cause traversal detects cycles and
+caps chains at 64 sources, with a visible notice when it stops. Messages retain
+literal text and wrap at the allocated width; frame filenames remain visible
+when source files are unavailable.
+
 Automatic capture (requires `backtrace` feature):
 
 ```rust

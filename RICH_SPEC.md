@@ -4214,6 +4214,16 @@ from explicit frames for conformance/tests, and optional automatic capture via
 supported when locals are provided explicitly (`TracebackFrame::locals` +
 `Traceback::show_locals(true)`); automatic locals capture is not available in Rust.
 
+For ordinary Rust errors, `Traceback::from_error(&dyn Error)` owns the outer
+message and successive `source()` messages. It prints them in outer-to-inner
+order, detects repeated sources, and stops after 64 sources with a visible
+notice. The default label is `Error`; applications may supply a known type using
+`exception_type`. This path does not invent frames or capture an unrelated
+current stack. `Console::print_error` is the direct-print convenience method.
+Reports wrap styled messages and frame locations after their parent allocates
+width, retain filenames without available source, and honor explicit height
+limits. Ordinary output remains scrollable.
+
 When `rich_tracebacks` is enabled and an exception is attached to the record:
 
 ```rust

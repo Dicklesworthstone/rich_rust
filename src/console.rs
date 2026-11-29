@@ -863,6 +863,14 @@ impl Console {
         self.print_renderable(traceback);
     }
 
+    /// Print a Rust error and its source chain without capturing an unrelated stack.
+    ///
+    /// Use `Traceback::from_error` when an owned report or an explicit type label
+    /// is needed. Errors and causes are rendered as literal text.
+    pub fn print_error(&self, error: &dyn std::error::Error) {
+        self.print_exception(&crate::renderables::Traceback::from_error(error));
+    }
+
     /// Print with custom options.
     pub fn print_with_options(&self, content: &str, options: &PrintOptions) {
         let mut file = lock_recover(&self.file);
@@ -3607,6 +3615,23 @@ mod tests {
     }
 
     // ========== Width Constraint Tests ==========
+
+    #[test]
+    fn test_print_error_captures_literal_error_messages() {
+        let console = Console::builder()
+            .width(80)
+            .force_terminal(false)
+            .file(Box::new(io::sink()))
+            .build();
+        let error = io::Error::other("[bold]literal[/]");
+        console.begin_capture();
+        console.print_error(&error);
+        let captured = console.end_capture();
+        assert_eq!(
+            Console::segments_to_plain(&captured),
+            "Error: [bold]literal[/]\n"
+        );
+    }
 
     #[test]
     fn test_text_print_paths_apply_hooks_once_after_wrapping() {
