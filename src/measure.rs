@@ -7,6 +7,7 @@
 use std::cmp::{max, min};
 
 use crate::console::{Console, ConsoleOptions};
+use crate::text::Text;
 
 /// Measurement of a renderable's width requirements.
 ///
@@ -195,6 +196,63 @@ impl<T: RichMeasure + ?Sized> RichMeasure for &T {
     }
 }
 
+impl RichMeasure for Text {
+    fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+        // Styles and hyperlink targets do not occupy terminal cells. Measure
+        // logical lines before wrapping, accounting for the same tab stops as
+        // Text::wrap without allocating an expanded copy of the content.
+        let maximum = self
+            .plain()
+            .lines()
+            .map(|line| {
+                let mut width = 0usize;
+                for (index, part) in line.split('\t').enumerate() {
+                    if index > 0 && self.tab_size > 0 {
+                        width = width.saturating_add(self.tab_size - width % self.tab_size);
+                    }
+                    width = width.saturating_add(crate::cells::cell_len(part));
+                }
+                width
+            })
+            .max()
+            .unwrap_or(0);
+        let minimum = self
+            .plain()
+            .split_whitespace()
+            .map(crate::cells::cell_len)
+            .max()
+            .unwrap_or(maximum);
+        Measurement::new(minimum, maximum)
+    }
+}
+
+impl RichMeasure for str {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        let content = if console.emoji() {
+            crate::emoji::replace(self, None)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        };
+        let mut text = if options.markup.unwrap_or(true) {
+            crate::markup::render_or_plain_with_style_resolver(content.as_ref(), |definition| {
+                console.get_style(definition)
+            })
+        } else {
+            Text::new(content.as_ref())
+        };
+        text.tab_size = console.tab_size();
+        // Highlighting cannot change width and may run application callbacks.
+        // Measurement must not render the value or invoke those callbacks.
+        text.rich_measure(console, options)
+    }
+}
+
+impl RichMeasure for String {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        self.as_str().rich_measure(console, options)
+    }
+}
+
 impl std::ops::Add for Measurement {
     type Output = Self;
 
@@ -311,6 +369,79 @@ mod tests {
         let borrowed: &dyn RichMeasure = &child;
         let measured = Measurement::get(&console, &options, Some(&borrowed));
         assert_eq!(measured, Measurement::new(3, 7));
+    }
+
+    #[test]
+    fn text_measurement_preserves_natural_word_and_line_widths() {
+        let console = Console::builder().width(80).build();
+        let options = console.options();
+        let mut text = Text::new("hi 界界\nalpha beta");
+        text.stylize(0, 2, crate::style::Style::new().bold());
+        assert_eq!(console.measure(&text, None), Measurement::new(5, 10));
+        assert_eq!(
+            Measurement::get(&console, &options.update_width(3), Some(&text)),
+            Measurement::exact(3)
+        );
+        assert_eq!(console.measure(&Text::new(""), None), Measurement::zero());
+        assert_eq!(
+            console.measure(&Text::new("   \n "), None),
+            Measurement::exact(3)
+        );
+    }
+
+    #[test]
+    fn string_measurement_uses_markup_emoji_and_console_tab_settings() {
+        let console = Console::builder()
+            .width(80)
+            .markup(true)
+            .emoji(true)
+            .tab_size(4)
+            .build();
+        let options = console.options();
+        let content = "[bold]hello[/] world".to_owned();
+        assert_eq!(console.measure(&content, None), Measurement::new(5, 11));
+        assert_eq!(
+            console.measure(&Text::new(&content), None),
+            Measurement::new(14, 20)
+        );
+        let mut literal_options = options.clone();
+        literal_options.markup = Some(false);
+        assert_eq!(
+            Measurement::get(&console, &literal_options, Some(&content)),
+            Measurement::new(14, 20)
+        );
+        assert_eq!(console.measure(&":smile: go", None), Measurement::new(2, 5));
+        assert_eq!(
+            console.measure(&"ab\tc\n界\tz", None),
+            Measurement::new(2, 5)
+        );
+
+        let mut text = Text::new("ab\tc");
+        text.tab_size = 8;
+        assert_eq!(console.measure(&text, None), Measurement::new(2, 9));
+        text.tab_size = usize::MAX;
+        assert_eq!(console.measure(&text, None), Measurement::new(2, 80));
+    }
+
+    #[test]
+    fn built_in_texts_compose_through_measured_wrappers_and_columns() {
+        use crate::renderables::{Columns, Constrain, Padding, Renderable};
+
+        let console = Console::builder().width(12).markup(false).build();
+        let left = Padding::from_renderable(Text::new("one"), (0, 1));
+        let right = Text::new("two");
+        let constrained = Constrain::new_measurable(Text::new("two words"), Some(4));
+        assert_eq!(console.measure(&constrained, None), Measurement::exact(4));
+        let columns = Columns::default()
+            .push_measurable(&left)
+            .push_measurable(&right)
+            .expand(false)
+            .gutter(1);
+        let output: String = Renderable::render(&columns, &console, &console.options())
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(output, " one  two");
     }
 
     #[test]

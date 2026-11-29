@@ -186,6 +186,29 @@ impl RichMeasure for MyRenderable {
 Renderables expose `render(...) -> Vec<Segment>`. Implement `RichMeasure` to
 participate in layout width calculations.
 
+Built-in `Text`, strings, and panels provide natural width measurements, so they
+work with `Columns::push_measurable` and measured Align, Padding, and Constrain
+wrappers. Measurement accounts for visible text, markup/emoji settings, tab
+stops, panel padding, and captions without drawing children.
+
+For a fitting panel containing a child that normally expands, use
+`Panel::with_measurable` to allocate the child's natural width before rendering:
+
+```rust
+let panel = Panel::default()
+    .expand(false)
+    .with_measurable(Panel::from_text("Ready"));
+let columns = Columns::default()
+    .push_measurable(panel)
+    .push_measurable(Text::new("Queue: 3"))
+    .gutter(1)
+    .expand(false);
+console.print_renderable(&columns);
+```
+
+The existing `with_renderable` constructor continues to accept children without a
+measurement; use the measured variant when fitting an expanding child.
+
 ### 4. Automatic Terminal Detection
 
 rich_rust detects terminal capabilities at runtime:

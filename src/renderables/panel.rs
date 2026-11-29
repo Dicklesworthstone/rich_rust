@@ -6,6 +6,7 @@
 use crate::r#box::{ASCII, BoxChars, ROUNDED, SQUARE};
 use crate::console::{Console, ConsoleOptions};
 use crate::markup;
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
@@ -44,11 +45,14 @@ pub struct Panel<'a> {
     subtitle_align: JustifyMethod,
 }
 
+type ChildMeasure<R> = fn(&R, &Console, &ConsoleOptions) -> Measurement;
+
 /// A panel that renders its child at the available interior width on every draw.
 #[derive(Debug, Clone)]
 pub struct RenderablePanel<'a, R> {
     frame: Panel<'a>,
     child: R,
+    measure: Option<ChildMeasure<R>>,
 }
 
 impl Default for Panel<'_> {
@@ -85,7 +89,29 @@ impl<'a> Panel<'a> {
     #[must_use]
     pub fn with_renderable<R: Renderable>(mut self, child: R) -> RenderablePanel<'a, R> {
         self.content_lines = Vec::new();
-        RenderablePanel { frame: self, child }
+        RenderablePanel {
+            frame: self,
+            child,
+            measure: None,
+        }
+    }
+
+    /// Set a child whose natural width is measured before rendering a fitting panel.
+    ///
+    /// Use this with expand(false) when a nested child normally expands to its
+    /// available width. Measurement uses the active console without rendering
+    /// the child speculatively.
+    #[must_use]
+    pub fn with_measurable<R: Renderable + RichMeasure>(
+        mut self,
+        child: R,
+    ) -> RenderablePanel<'a, R> {
+        self.content_lines = Vec::new();
+        RenderablePanel {
+            frame: self,
+            child,
+            measure: Some(R::rich_measure),
+        }
     }
 
     /// Create a new panel with content lines.
@@ -296,6 +322,22 @@ impl<'a> Panel<'a> {
         }
     }
 
+    fn natural_width(&self, content_width: usize) -> usize {
+        let content_width = content_width
+            .saturating_add(self.padding.left)
+            .saturating_add(self.padding.right)
+            .saturating_add(2);
+        // Border captions need their surrounding spaces and rule cells as
+        // well as the two corners. Fitting a short body must not truncate a
+        // longer title or subtitle when the parent has room for it.
+        self.title
+            .iter()
+            .chain(&self.subtitle)
+            .filter(|caption| !caption.is_empty())
+            .map(|caption| caption.cell_len().saturating_add(6))
+            .fold(content_width, usize::max)
+    }
+
     /// Render the panel to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'a>> {
@@ -320,10 +362,7 @@ impl<'a> Panel<'a> {
         let panel_width = if self.expand {
             self.width.unwrap_or(max_width).min(max_width)
         } else {
-            let min_width = max_content_width
-                .saturating_add(2)
-                .saturating_add(self.padding.left)
-                .saturating_add(self.padding.right);
+            let min_width = self.natural_width(max_content_width);
             self.width.unwrap_or(min_width).min(max_width)
         };
 
@@ -733,13 +772,75 @@ impl Renderable for Panel<'_> {
     }
 }
 
+impl RichMeasure for Panel<'_> {
+    fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
+        let width = self.width.unwrap_or_else(|| {
+            let content_width = self
+                .content_lines
+                .iter()
+                .map(|line| line_length(line))
+                .max()
+                .unwrap_or(0);
+            self.natural_width(content_width)
+        });
+        Measurement::exact(width.min(options.max_width))
+    }
+}
+
+impl<R: RichMeasure> RichMeasure for RenderablePanel<'_, R> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if let Some(width) = self.frame.width {
+            return Measurement::exact(width.min(options.max_width));
+        }
+        if options.max_width == 0 {
+            return Measurement::zero();
+        }
+        let overhead = self
+            .frame
+            .padding
+            .left
+            .saturating_add(self.frame.padding.right)
+            .saturating_add(2);
+        let mut child_options = options.update_width(options.max_width.saturating_sub(overhead));
+        child_options.min_width = 0;
+        let child = Measurement::get(console, &child_options, Some(&self.child));
+        Measurement::exact(
+            self.frame
+                .natural_width(child.maximum)
+                .min(options.max_width),
+        )
+    }
+}
+
 impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
     fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
         let frame = &self.frame;
-        let width = frame
+        let mut width = frame
             .width
             .unwrap_or(options.max_width)
             .min(options.max_width);
+        if width > 0
+            && !frame.expand
+            && frame.width.is_none()
+            && let Some(measure) = self.measure
+        {
+            let overhead = frame
+                .padding
+                .left
+                .saturating_add(frame.padding.right)
+                .saturating_add(2);
+            let mut measure_options = options.update_width(width.saturating_sub(overhead));
+            measure_options.min_width = 0;
+            let child_width = if measure_options.max_width == 0 {
+                0
+            } else {
+                measure(&self.child, console, &measure_options)
+                    .normalize()
+                    .with_maximum(measure_options.max_width)
+                    .maximum
+            };
+            width = frame.natural_width(child_width).min(width);
+        }
         let inner_width = width.saturating_sub(2);
         let child_width = inner_width
             .saturating_sub(frame.padding.left)
@@ -793,6 +894,139 @@ mod tests {
     fn test_panel_from_text() {
         let panel = Panel::from_text("Hello\nWorld");
         assert_eq!(panel.content_lines.len(), 2);
+    }
+
+    #[test]
+    fn panel_measurement_includes_content_captions_and_explicit_bounds() {
+        let console = Console::builder().width(80).build();
+        let options = console.options();
+        let panel = Panel::from_text("界界\nhi").expand(false);
+        assert_eq!(console.measure(&panel, None), Measurement::exact(8));
+
+        let titled = panel.title("Long title").subtitle("Status");
+        assert_eq!(console.measure(&titled, None), Measurement::exact(16));
+        let output = titled.render_plain(80);
+        assert!(output.contains("Long title"));
+        assert!(output.contains("Status"));
+        assert!(
+            output
+                .lines()
+                .all(|line| crate::cells::cell_len(line) == 16)
+        );
+
+        for width in 0..8 {
+            assert_eq!(
+                Measurement::get(&console, &options.update_width(width), Some(&titled)),
+                Measurement::exact(width)
+            );
+        }
+        assert_eq!(
+            console.measure(&titled.clone().width(7), None),
+            Measurement::exact(7)
+        );
+        let excessive_padding = Panel::from_text("x").padding((0, usize::MAX));
+        assert_eq!(
+            console.measure(&excessive_padding, None),
+            Measurement::exact(80)
+        );
+    }
+
+    #[test]
+    fn nested_panel_measurement_never_renders_children() {
+        use std::sync::Mutex;
+
+        struct Probe(Mutex<Vec<usize>>);
+        impl Renderable for Probe {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("measurement must not render a child");
+            }
+        }
+        impl RichMeasure for Probe {
+            fn rich_measure(&self, _: &Console, options: &ConsoleOptions) -> Measurement {
+                assert_eq!(options.markup, Some(false));
+                self.0.lock().unwrap().push(options.max_width);
+                Measurement::new(2, 6)
+            }
+        }
+
+        let probe = Probe(Mutex::new(Vec::new()));
+        let panel = Panel::default().padding((0, 2)).with_renderable(&probe);
+        let console = Console::builder().width(20).markup(false).build();
+        assert_eq!(console.measure(&panel, None), Measurement::exact(12));
+        assert_eq!(*probe.0.lock().unwrap(), vec![14]);
+        assert_eq!(
+            console.measure(&panel, Some(console.options().update_width(8))),
+            Measurement::exact(8)
+        );
+        assert_eq!(*probe.0.lock().unwrap(), vec![14, 2]);
+
+        let fixed = Panel::default().width(9).with_renderable(&probe);
+        assert_eq!(console.measure(&fixed, None), Measurement::exact(9));
+        assert_eq!(*probe.0.lock().unwrap(), vec![14, 2]);
+    }
+
+    #[test]
+    fn measurable_panels_pack_and_reflow_with_styled_nested_text() {
+        use crate::renderables::Columns;
+
+        let console = Console::builder().width(80).markup(false).build();
+        let left = Panel::default()
+            .ascii()
+            .with_renderable(Text::styled("red", Style::new().bold()));
+        let right = Panel::default().ascii().with_renderable("blue");
+        let columns = Columns::default()
+            .push_measurable(&left)
+            .push_measurable(&right)
+            .gutter(1)
+            .expand(false);
+
+        for (width, expected_rows) in [(16, 3), (9, 6), (16, 3)] {
+            let segments =
+                Renderable::render(&columns, &console, &console.options().update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.lines().count(), expected_rows);
+            assert!(
+                plain
+                    .lines()
+                    .all(|line| crate::cells::cell_len(line) <= width)
+            );
+            assert!(plain.contains("red"));
+            assert!(plain.contains("blue"));
+            assert!(segments.iter().any(|segment| {
+                segment.text.contains("red")
+                    && segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+            }));
+        }
+    }
+
+    #[test]
+    fn fitting_measured_panel_limits_an_expanding_child_before_rendering() {
+        let console = Console::builder().width(80).build();
+        let panel = Panel::default()
+            .expand(false)
+            .with_measurable(Panel::from_text("x"));
+        assert_eq!(console.measure(&panel, None), Measurement::exact(9));
+
+        for width in [80, 7, 80] {
+            let options = console.options().update_width(width);
+            let segments = Renderable::render(&panel, &console, &options);
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(
+                plain
+                    .lines()
+                    .all(|line| crate::cells::cell_len(line) == width.min(9))
+            );
+            assert!(plain.contains('x'));
+        }
     }
 
     #[test]

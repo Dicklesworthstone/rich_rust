@@ -661,6 +661,16 @@ fn measure_renderables(console: &Console, options: &ConsoleOptions, renderables:
 
 ---
 
+Rust provides built-in RichMeasure implementations for Text, str/String, Panel,
+and responsive panels with measurable children. Text reports longest-word and
+natural-line widths using terminal cell positions, including tabs. String
+measurement follows the active markup and emoji settings without invoking
+highlighters. Panel measurements account for padding, border captions, explicit
+widths, and the parent allocation. `Panel::with_measurable` also uses the child
+measurement before drawing a nonexpanding panel, allowing nested expanding
+widgets to fit naturally without speculative rendering. Existing measured
+Padding, Align, Constrain, Tree, and Columns paths can consume these built-ins.
+
 ## 6. Text Object
 
 > Source: `rich/text.py` (1361 lines)
