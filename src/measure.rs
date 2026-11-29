@@ -189,6 +189,12 @@ pub trait RichMeasure {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement;
 }
 
+impl<T: RichMeasure + ?Sized> RichMeasure for &T {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        T::rich_measure(*self, console, options)
+    }
+}
+
 impl std::ops::Add for Measurement {
     type Output = Self;
 
@@ -293,6 +299,18 @@ mod tests {
         let reversed = Measurement::new(10, 5);
         assert_eq!(reversed.minimum, 5);
         assert_eq!(reversed.maximum, 10);
+    }
+
+    #[test]
+    fn borrowed_measurements_forward_through_unsized_trait_objects() {
+        let console = Console::new();
+        let options = console.options();
+        let child = DummyMeasure {
+            measurement: Measurement::new(3, 7),
+        };
+        let borrowed: &dyn RichMeasure = &child;
+        let measured = Measurement::get(&console, &options, Some(&borrowed));
+        assert_eq!(measured, Measurement::new(3, 7));
     }
 
     #[test]

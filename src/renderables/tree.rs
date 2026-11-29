@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, split_lines};
 use crate::style::Style;
@@ -71,10 +72,14 @@ impl TreeGuides {
     }
 }
 
+trait MeasurableTreeLabel: Renderable + RichMeasure {}
+impl<T: Renderable + RichMeasure> MeasurableTreeLabel for T {}
+
 #[derive(Clone)]
 enum TreeLabel<'a> {
     Text(Box<Text>),
     Renderable(Arc<dyn Renderable + Send + Sync + 'a>),
+    Measurable(Arc<dyn MeasurableTreeLabel + Send + Sync + 'a>),
 }
 
 impl fmt::Debug for TreeLabel<'_> {
@@ -82,6 +87,17 @@ impl fmt::Debug for TreeLabel<'_> {
         match self {
             Self::Text(text) => fmt::Debug::fmt(text, f),
             Self::Renderable(_) => f.write_str("Renderable(..)"),
+            Self::Measurable(_) => f.write_str("Measurable(..)"),
+        }
+    }
+}
+
+impl TreeLabel<'_> {
+    fn as_renderable(&self) -> &dyn Renderable {
+        match self {
+            Self::Text(text) => &**text,
+            Self::Renderable(child) => &**child,
+            Self::Measurable(child) => &**child,
         }
     }
 }
@@ -126,7 +142,9 @@ impl<'a> TreeNode<'a> {
     /// The child uses the enclosing console's theme and rendering options.
     /// Pass a reference to borrow a renderable or pass it by value to own it.
     /// Strings passed here use the console's markup pipeline; [`Self::new`]
-    /// creates a literal text label instead.
+    /// creates a literal text label instead. Width measurement conservatively
+    /// reserves the available label width; use [`Self::from_measurable`] when
+    /// the child supplies its own measurement.
     ///
     /// ```
     /// use rich_rust::renderables::{Panel, Tree, TreeNode};
@@ -140,6 +158,22 @@ impl<'a> TreeNode<'a> {
     pub fn from_renderable(label: impl Renderable + Send + Sync + 'a) -> Self {
         Self {
             label: TreeLabel::Renderable(Arc::new(label)),
+            children: Vec::new(),
+            expanded: true,
+            icon: None,
+            icon_style: Style::new(),
+        }
+    }
+
+    /// Create a node that preserves a child's width measurement.
+    ///
+    /// Both measurement and rendering use the active console and the width
+    /// remaining after guides and the optional icon. Measurement never renders
+    /// the child. Owned values and borrowed references are accepted.
+    #[must_use]
+    pub fn from_measurable(label: impl Renderable + RichMeasure + Send + Sync + 'a) -> Self {
+        Self {
+            label: TreeLabel::Measurable(Arc::new(label)),
             children: Vec::new(),
             expanded: true,
             icon: None,
@@ -209,7 +243,7 @@ impl<'a> TreeNode<'a> {
     pub fn label(&self) -> Option<&Text> {
         match &self.label {
             TreeLabel::Text(text) => Some(text),
-            TreeLabel::Renderable(_) => None,
+            TreeLabel::Renderable(_) | TreeLabel::Measurable(_) => None,
         }
     }
 
@@ -235,6 +269,66 @@ impl<'a> TreeNode<'a> {
     #[must_use]
     pub fn get_icon(&self) -> Option<&str> {
         self.icon.as_deref()
+    }
+
+    fn measure_label(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if options.max_width == 0 {
+            return Measurement::zero();
+        }
+
+        match &self.label {
+            TreeLabel::Text(text) => {
+                // Include decorations in the same logical text as rendering,
+                // without resolving styles or invoking a child render method.
+                let mut plain = String::new();
+                if let Some(icon) = self.get_icon() {
+                    plain.push_str(icon);
+                    plain.push(' ');
+                }
+                plain.push_str(text.plain());
+                if self.has_children() && !self.is_expanded() {
+                    plain.push_str(" [...]");
+                }
+                let expanded = Text::new(plain).expand_tabs(text.tab_size);
+                let maximum = expanded
+                    .plain()
+                    .split('\n')
+                    .map(crate::cells::cell_len)
+                    .max()
+                    .unwrap_or(0);
+                let minimum = expanded
+                    .plain()
+                    .split_whitespace()
+                    .map(crate::cells::cell_len)
+                    .max()
+                    .unwrap_or(maximum);
+                Measurement::new(minimum, maximum).with_maximum(options.max_width)
+            }
+            TreeLabel::Renderable(_) | TreeLabel::Measurable(_) => {
+                let icon_width = self
+                    .get_icon()
+                    .map_or(0, |icon| crate::cells::cell_len(icon).saturating_add(1))
+                    .min(options.max_width);
+                let child_width = options.max_width - icon_width;
+                let mut child_options = options.update_width(child_width);
+                child_options.min_width = options
+                    .min_width
+                    .saturating_sub(icon_width)
+                    .min(child_width);
+                child_options.height = None;
+                let child = match &self.label {
+                    TreeLabel::Measurable(child) => Some(&**child as &dyn RichMeasure),
+                    _ => None,
+                };
+                let mut measurement = Measurement::get(console, &child_options, child);
+                if self.has_children() && !self.is_expanded() {
+                    // Structured labels put the collapse marker on its own row.
+                    measurement =
+                        measurement.union(&Measurement::exact(5).with_maximum(child_width));
+                }
+                measurement.add(icon_width).with_maximum(options.max_width)
+            }
+        }
     }
 }
 
@@ -299,6 +393,15 @@ impl<'a> Tree<'a> {
     #[must_use]
     pub fn from_renderable(label: impl Renderable + Send + Sync + 'a) -> Self {
         Self::new(TreeNode::from_renderable(label))
+    }
+
+    /// Create a tree whose root preserves a child's width measurement.
+    ///
+    /// Use this with [`TreeNode::from_measurable`] for renderable labels that
+    /// provide natural widths to automatic layouts such as Columns.
+    #[must_use]
+    pub fn from_measurable(label: impl Renderable + RichMeasure + Send + Sync + 'a) -> Self {
+        Self::new(TreeNode::from_measurable(label))
     }
 
     /// Set the guide style.
@@ -481,7 +584,7 @@ impl<'a> Tree<'a> {
                     })
                     .collect()
             }
-            TreeLabel::Renderable(child) => {
+            TreeLabel::Renderable(_) | TreeLabel::Measurable(_) => {
                 let options = state
                     .options
                     .cloned()
@@ -506,7 +609,10 @@ impl<'a> Tree<'a> {
                 let mut lines = if child_width == 0 {
                     vec![Vec::new()]
                 } else {
-                    let child_segments = child.render(state.console, &child_options);
+                    let child_segments = node
+                        .label
+                        .as_renderable()
+                        .render(state.console, &child_options);
                     let has_segments = !child_segments.is_empty();
                     let mut lines = split_lines(
                         child_segments.into_iter().map(Segment::into_owned),
@@ -655,6 +761,63 @@ impl<'a> Tree<'a> {
 impl Renderable for Tree<'_> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         self.render_with_options(console, Some(options))
+    }
+}
+
+/// Measure expanded nodes within the depth limit without rendering any labels.
+///
+/// Text and explicitly measurable labels contribute their natural widths;
+/// unmeasured renderables conservatively reserve the available label width.
+/// Height clipping remains a render-time decision because it depends on wrapping.
+impl RichMeasure for Tree<'_> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if options.max_width == 0 {
+            return Measurement::zero();
+        }
+
+        let mut pending = Vec::new();
+        if self.show_root {
+            pending.push((&self.root, 0usize));
+        } else if self.root.is_expanded() {
+            pending.extend(self.root.children.iter().rev().map(|child| (child, 0)));
+        }
+        let guide_width = crate::cells::cell_len(self.guides.branch());
+        let mut measurement = Measurement::zero();
+
+        while let Some((node, depth)) = pending.pop() {
+            if usize::try_from(self.max_depth).is_ok_and(|maximum| depth > maximum) {
+                continue;
+            }
+            let levels = if self.show_root {
+                depth
+            } else {
+                depth.saturating_add(1)
+            };
+            let prefix_width = levels.saturating_mul(guide_width).min(options.max_width);
+            let label_width = options.max_width - prefix_width;
+            let mut label_options = options.update_width(label_width);
+            label_options.min_width = options
+                .min_width
+                .saturating_sub(prefix_width)
+                .min(label_width);
+            label_options.height = None;
+            measurement = measurement.union(
+                &node
+                    .measure_label(console, &label_options)
+                    .add(prefix_width),
+            );
+
+            if node.is_expanded() {
+                pending.extend(
+                    node.children
+                        .iter()
+                        .rev()
+                        .map(|child| (child, depth.saturating_add(1))),
+                );
+            }
+        }
+
+        measurement.with_maximum(options.max_width).normalize()
     }
 }
 
@@ -1309,6 +1472,248 @@ mod tests {
                     "width {width}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_tree_measurement_accounts_for_guides_words_and_viewport() {
+        let tree = Tree::with_label("root")
+            .child(TreeNode::new("alpha beta").child(TreeNode::new("leaf one")))
+            .child(TreeNode::new("last"));
+        let console = Console::builder().width(20).build();
+
+        // Rich 13.9.4's measurement uses the widest word/line plus four
+        // cells per level: "leaf" + 8 and "leaf one" + 8 are the bounds.
+        for width in [0, 4, 8, 12, 14, 20] {
+            let options = console.options().update_width(width);
+            let expected = Measurement::new(12, 16).with_maximum(width);
+            assert_eq!(tree.rich_measure(&console, &options), expected);
+            assert_eq!(console.measure(&tree, Some(options)), expected);
+        }
+    }
+
+    #[test]
+    fn test_tree_measurement_includes_unicode_tabs_and_collapse_markers() {
+        let console = Console::builder().width(40).build();
+        let tree = Tree::with_label("this hidden root must not widen the tree")
+            .hide_root()
+            .child(
+                TreeNode::with_icon("📁", "x")
+                    .child(TreeNode::new("this collapsed child is also invisible"))
+                    .collapsed(),
+            );
+        // The visible row is "└── 📁 x [...]": the longest word is "[...]".
+        assert_eq!(console.measure(&tree, None), Measurement::new(9, 14));
+
+        let mut label = Text::new("x\tz\n中");
+        label.tab_size = 4;
+        let tree = Tree::new(TreeNode::new(label));
+        assert_eq!(console.measure(&tree, None), Measurement::new(2, 5));
+        assert_eq!(
+            console.measure(&Tree::with_label("   "), None),
+            Measurement::exact(3)
+        );
+    }
+
+    #[test]
+    fn test_tree_measured_labels_forward_console_and_never_render_to_measure() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Measured<'a> {
+            console: &'a Console,
+            measurements: Mutex<Vec<(usize, usize, Option<usize>)>>,
+            renders: AtomicUsize,
+        }
+
+        impl RichMeasure for Measured<'_> {
+            fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+                assert!(std::ptr::eq(console, self.console));
+                self.measurements.lock().unwrap().push((
+                    options.min_width,
+                    options.max_width,
+                    options.height,
+                ));
+                Measurement::new(2, 6)
+            }
+        }
+
+        impl Renderable for Measured<'_> {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert!(std::ptr::eq(console, self.console));
+                assert_eq!((options.min_width, options.max_width), (9, 9));
+                assert_eq!(options.height, None);
+                self.renders.fetch_add(1, Ordering::Relaxed);
+                vec![Segment::new(
+                    "abcdef",
+                    Some(Style::new().bold().link("https://example.com")),
+                )]
+            }
+        }
+
+        let console = Console::builder().width(16).build();
+        let label = Measured {
+            console: &console,
+            measurements: Mutex::new(Vec::new()),
+            renders: AtomicUsize::new(0),
+        };
+        let node = TreeNode::from_measurable(&label).icon("📁");
+        assert!(node.label().is_none());
+        let tree = Tree::with_label("root").child(node);
+        let options = ConsoleOptions {
+            min_width: 16,
+            height: Some(4),
+            ..console.options()
+        };
+
+        let cloned = tree.clone();
+        for candidate in [&tree, &cloned] {
+            assert_eq!(
+                console.measure(candidate, Some(options.clone())),
+                Measurement::new(9, 13)
+            );
+        }
+        assert_eq!(label.renders.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            *label.measurements.lock().unwrap(),
+            vec![(9, 9, None), (9, 9, None)]
+        );
+
+        let segments = Renderable::render(&tree, &console, &options);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "root\n└── 📁 abcdef\n");
+        assert_eq!(label.renders.load(Ordering::Relaxed), 1);
+        let content = segments
+            .iter()
+            .find(|segment| segment.text == "abcdef")
+            .unwrap();
+        assert_eq!(
+            content.style.as_ref().unwrap().link.as_deref(),
+            Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn test_tree_measurement_skips_hidden_labels_and_zero_width() {
+        struct Invisible;
+        impl Renderable for Invisible {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("measurement must not render labels");
+            }
+        }
+        impl RichMeasure for Invisible {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                panic!("a hidden label must not be measured");
+            }
+        }
+
+        let console = Console::builder().width(40).build();
+        let collapsed = Tree::new(
+            TreeNode::new("closed")
+                .child(TreeNode::from_measurable(Invisible))
+                .collapsed(),
+        );
+        assert_eq!(console.measure(&collapsed, None), Measurement::new(6, 12));
+        let depth_limited = Tree::with_label("r")
+            .child(TreeNode::new("kid").child(TreeNode::from_measurable(Invisible)))
+            .max_depth(1);
+        assert_eq!(console.measure(&depth_limited, None), Measurement::exact(7));
+
+        let hidden_root = Tree::from_measurable(Invisible)
+            .child(TreeNode::new("visible"))
+            .hide_root();
+        assert_eq!(console.measure(&hidden_root, None), Measurement::exact(11));
+        let hidden_tree = Tree::new(
+            TreeNode::from_measurable(Invisible)
+                .child(TreeNode::from_measurable(Invisible))
+                .collapsed(),
+        )
+        .hide_root();
+        assert_eq!(console.measure(&hidden_tree, None), Measurement::zero());
+
+        let no_width = Tree::from_measurable(Invisible);
+        assert_eq!(
+            console.measure(&no_width, Some(console.options().update_width(0))),
+            Measurement::zero()
+        );
+        let guides_only = Tree::with_label("r").child(TreeNode::from_measurable(Invisible));
+        assert_eq!(
+            console.measure(&guides_only, Some(console.options().update_width(4))),
+            Measurement::exact(4)
+        );
+    }
+
+    #[test]
+    fn test_tree_unmeasured_labels_use_conservative_width_without_rendering() {
+        struct Unknown;
+        impl Renderable for Unknown {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("an unknown measurement must not trigger a speculative render");
+            }
+        }
+
+        let console = Console::builder().width(20).build();
+        let tree = Tree::with_label("r").child(TreeNode::from_renderable(Unknown));
+        assert_eq!(console.measure(&tree, None), Measurement::new(4, 20));
+    }
+
+    #[test]
+    fn test_measured_trees_pack_automatically_in_columns_and_reflow() {
+        use crate::renderables::Columns;
+
+        let left = Tree::with_label("L").child(TreeNode::new("one"));
+        let right = Tree::with_label("R").child(TreeNode::new("two"));
+        let columns = Columns::default()
+            .push_measurable(&left)
+            .push_measurable(&right)
+            .gutter(1)
+            .expand(false);
+
+        let lines = |width| -> Vec<String> {
+            columns
+                .render(width)
+                .iter()
+                .map(|line| line.iter().map(|segment| segment.text.as_ref()).collect())
+                .collect()
+        };
+        assert_eq!(lines(15), vec!["L       R      ", "└── one └── two"]);
+        assert_eq!(lines(14), vec!["L      ", "└── one", "R      ", "└── two"]);
+    }
+
+    #[test]
+    fn test_tree_measured_collapse_markers_and_narrow_icons_are_bounded() {
+        struct Short;
+        impl Renderable for Short {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("measurement must not render a label");
+            }
+        }
+        impl RichMeasure for Short {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                Measurement::new(1, 2)
+            }
+        }
+
+        let console = Console::builder().width(20).build();
+        let tree = Tree::new(
+            TreeNode::from_measurable(Short)
+                .icon("📁")
+                .child(TreeNode::new("hidden"))
+                .collapsed(),
+        );
+        // The marker is a separate five-cell row, with a three-cell icon column.
+        for width in 0..=12 {
+            assert_eq!(
+                console.measure(&tree, Some(console.options().update_width(width))),
+                Measurement::exact(width.min(8))
+            );
         }
     }
 
