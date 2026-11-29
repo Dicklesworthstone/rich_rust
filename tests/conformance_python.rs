@@ -390,7 +390,7 @@ fn build_table(input: &Value) -> Table {
     table
 }
 
-fn build_tree_node(node: &Value) -> TreeNode {
+fn build_tree_node(node: &Value) -> TreeNode<'static> {
     let label = node.get("label").and_then(|v| v.as_str()).unwrap_or("");
     let mut tree = TreeNode::new(label);
     if let Some(children) = node.get("children").and_then(|v| v.as_array()) {

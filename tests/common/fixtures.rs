@@ -359,7 +359,7 @@ pub fn styled_table() -> Table {
 /// └── Cargo.toml
 /// ```
 #[must_use]
-pub fn sample_tree() -> Tree {
+pub fn sample_tree() -> Tree<'static> {
     Tree::new(
         TreeNode::new("Project")
             .child(
@@ -374,13 +374,13 @@ pub fn sample_tree() -> Tree {
 
 /// Create an empty tree (root only).
 #[must_use]
-pub fn empty_tree() -> Tree {
+pub fn empty_tree() -> Tree<'static> {
     Tree::new(TreeNode::new("Root"))
 }
 
 /// Create a deep tree for testing nested rendering.
 #[must_use]
-pub fn deep_tree() -> Tree {
+pub fn deep_tree() -> Tree<'static> {
     Tree::new(
         TreeNode::new("Level 0").child(
             TreeNode::new("Level 1").child(
@@ -395,7 +395,7 @@ pub fn deep_tree() -> Tree {
 
 /// Create a wide tree for testing many siblings.
 #[must_use]
-pub fn wide_tree() -> Tree {
+pub fn wide_tree() -> Tree<'static> {
     Tree::new(
         TreeNode::new("Parent")
             .child(TreeNode::new("Child 1"))
@@ -411,7 +411,7 @@ pub fn wide_tree() -> Tree {
 
 /// Create a tree with styled nodes.
 #[must_use]
-pub fn styled_tree() -> Tree {
+pub fn styled_tree() -> Tree<'static> {
     // Create styled Text labels for the tree nodes
     let mut root_label = Text::new("Root");
     root_label.stylize_all(Style::new().bold());
