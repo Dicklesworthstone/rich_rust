@@ -91,13 +91,14 @@
 //!
 //! - **Images**: Rendered as an emoji + alt text. With `hyperlinks=true`, the alt text is an OSC8 hyperlink.
 //! - **HTML**: Inline HTML is ignored
-//! - **Footnotes**: Supported by the parser; rendering is minimal and may differ from Python Rich
+//! - **Footnotes**: References and definitions are numbered in first-reference order, with hanging indents
 //! - **Task lists**: GitHub-style task lists (`- [ ]` / `- [x]`) render as checkboxes
 //! - **Fenced code blocks**: Language hints are parsed, but `rich_rust` renders fenced blocks as styled text
 //!   unless the `syntax` feature is enabled and a language is present (then it renders via `Syntax`).
 //! - **Hyperlinks**: Use `.hyperlinks(false)` to disable OSC8 and show a URL suffix (Python Rich-compatible).
 
 use crate::r#box::SQUARE;
+use std::collections::BTreeMap;
 use crate::cells;
 use crate::renderables::{Column, Table};
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
@@ -346,6 +347,22 @@ impl Markdown {
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_TASKLISTS;
 
+        // Footnote definitions may appear before or after references. Assign
+        // numbers by first reference, then number unreferenced definitions in
+        // document order, so forward references and repeated references agree.
+        let mut footnotes: BTreeMap<String, usize> = BTreeMap::new();
+        for event in Parser::new_ext(&self.source, options) {
+            if let Event::FootnoteReference(label) = event {
+                let next = footnotes.len() + 1;
+                footnotes.entry(label.to_string()).or_insert(next);
+            }
+        }
+        for event in Parser::new_ext(&self.source, options) {
+            if let Event::Start(Tag::FootnoteDefinition(label)) = event {
+                let next = footnotes.len() + 1;
+                footnotes.entry(label.to_string()).or_insert(next);
+            }
+        }
         let parser = Parser::new_ext(&self.source, options);
 
         let combined_style = |stack: &[Style]| -> Option<Style> {
@@ -398,6 +415,19 @@ impl Markdown {
             match event {
                 Event::Start(tag) => {
                     match tag {
+                        Tag::FootnoteDefinition(label) => {
+                            // Use an item container to retain a hanging indent for
+                            // long definitions and preserve inline formatting.
+                            if !segments.is_empty() {
+                                finish_line(&mut segments);
+                            }
+                            let number = footnotes.get(label.as_ref()).copied().unwrap_or(0);
+                            containers.push(MarkdownContainer::Item {
+                                marker: format!("[{number}] "),
+                                marker_pending: true,
+                                first_paragraph: true,
+                            });
+                        }
                         Tag::Heading { level, .. } => {
                             // Add newline before heading if not at start
                             if !segments.is_empty() {
@@ -540,6 +570,16 @@ impl Markdown {
                 }
                 Event::End(tag_end) => {
                     match tag_end {
+                        TagEnd::FootnoteDefinition => {
+                            if containers
+                                .last()
+                                .is_some_and(MarkdownContainer::marker_pending)
+                            {
+                                ensure_prefix!(segments);
+                            }
+                            finish_line(&mut segments);
+                            containers.pop();
+                        }
                         TagEnd::Heading(_) => {
                             style_stack.pop();
                         }
@@ -716,6 +756,14 @@ impl Markdown {
                         }
                         _ => {}
                     }
+                }
+                Event::FootnoteReference(label) => {
+                    ensure_prefix!(segments);
+                    let number = footnotes.get(label.as_ref()).copied().unwrap_or(0);
+                    let style = combined_style(&style_stack)
+                        .unwrap_or_default()
+                        .combine(&self.link_style);
+                    segments.push(Segment::new(format!("[{number}]"), Some(style)));
                 }
                 Event::Text(text) => {
                     if in_code_block {
@@ -1473,6 +1521,42 @@ mod tests {
             .expect("checkbox should have a style");
         // Checked boxes should be green
         assert!(style.color.is_some(), "checkbox should have a color");
+    }
+
+    #[test]
+    fn footnotes_render_forward_references_repeats_and_definitions() {
+        let md = Markdown::new(
+            "First[^later] then[^other] and again[^later].\n\n[^other]: Second note.\n[^later]: First **bold** note.",
+        );
+        let segments = md.render(0);
+        let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+        assert!(plain.contains("First[1] then[2] and again[1]."), "{plain:?}");
+        assert!(plain.contains("[2] Second note."), "{plain:?}");
+        assert!(plain.contains("[1] First bold note."), "{plain:?}");
+        let bold = segments.iter().find(|segment| segment.text == "bold").unwrap();
+        assert!(bold.style.as_ref().unwrap().attributes.contains(Attributes::BOLD));
+        assert!(segments.iter().filter(|segment| segment.text == "[1]").count() >= 2);
+    }
+
+    #[test]
+    fn footnote_definitions_wrap_with_a_hanging_indent() {
+        let md = Markdown::new("Mention[^note].\n\n[^note]: alpha beta gamma delta");
+        let rendered: String = md.render(12).iter().map(|s| s.text.as_ref()).collect();
+        let lines: Vec<_> = rendered.lines().map(str::trim_end).collect();
+        assert!(rendered.contains("Mention[1]"), "{rendered:?}");
+        assert!(lines.iter().any(|line| line.starts_with("[1] alpha")), "{rendered:?}");
+        assert!(lines.iter().any(|line| line.starts_with("    ") && line.contains("beta")), "{rendered:?}");
+        assert!(rendered.lines().all(|line| cells::cell_len(line) == 12));
+    }
+
+    #[test]
+    fn unreferenced_footnotes_are_numbered_and_empty_definitions_remain_visible() {
+        let md = Markdown::new("[^unused]: orphan\n\n[^empty]:\n\nA[^named].\n\n[^named]: known");
+        let rendered: String = md.render(0).iter().map(|s| s.text.as_ref()).collect();
+        assert!(rendered.contains("A[1]"), "{rendered:?}");
+        assert!(rendered.contains("[1] known"), "{rendered:?}");
+        assert!(rendered.contains("[2] orphan"), "{rendered:?}");
+        assert!(rendered.contains("[3] "), "{rendered:?}");
     }
 
     #[test]
