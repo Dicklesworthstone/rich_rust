@@ -443,9 +443,16 @@ impl<'a> Columns<'a> {
                         }
                     }
                     if needed > total_width as u128 {
-                        // An early overflow can eliminate many candidates at
-                        // once, avoiding quadratic scans for large item lists.
-                        count = visited.saturating_sub(1).max(1);
+                        // Row-major layouts keep the first items in distinct
+                        // columns, so an early overflow rules out all larger
+                        // candidates. Column-first layouts regroup those items
+                        // when the count changes; wide neighbors may then share
+                        // one column, so no intermediate candidate can be skipped.
+                        count = if self.column_first {
+                            count - 1
+                        } else {
+                            visited.saturating_sub(1).max(1)
+                        };
                         continue 'candidate;
                     }
                 }
@@ -870,6 +877,21 @@ mod tests {
     }
 
     #[test]
+    fn column_first_packing_reconsiders_wide_items_grouped_into_one_column() {
+        // Four columns cannot fit, but two columns put both wide entries in
+        // the first column. An early overflow must not skip that candidate.
+        let columns = Columns::from_strings(&["aaaa", "bbbb", "x", "y"])
+            .gutter(1)
+            .expand(false)
+            .column_first(true);
+        assert_eq!(plain_lines(&columns, 6), ["aaaa x", "bbbb y"]);
+        assert_eq!(
+            plain_lines(&columns.right_to_left(true), 6),
+            ["x aaaa", "y bbbb"]
+        );
+    }
+
+    #[test]
     fn styled_cells_wrap_instead_of_losing_content_when_narrowed() {
         let style = Style::new().italic().link("https://example.com/wrapped");
         let columns = Columns::new(vec![
@@ -1033,7 +1055,7 @@ mod tests {
 
         // Content should be centered
         assert!(text.starts_with(' ')); // Has leading spaces
-        assert!(text.ends_with(' ')); // Has trailing spaces
+        assert!(text.ends_with(' ')); // Trailing spaces
     }
 
     #[test]
