@@ -127,8 +127,8 @@ pub use panel::Panel;
 pub use pretty::{Inspect, InspectOptions, Pretty, PrettyOptions, inspect};
 pub use progress::{
     BarColumn, BarStyle, ConfiguredColumn, DescriptionColumn, DownloadColumn, FileSizeColumn,
-    MofNCompleteColumn, Progress, ProgressBar, ProgressColumn, ProgressError, Spinner,
-    SpinnerColumn, TaskFieldColumn, TaskId, TaskOptions,
+    MofNCompleteColumn, Progress, ProgressBar, ProgressColumn, ProgressError, ProgressIterator,
+    ProgressReader, ProgressWriter, Spinner, SpinnerColumn, TaskFieldColumn, TaskId, TaskOptions,
     TaskProgressColumn, TaskSnapshot, TimeElapsedColumn, TimeRemainingColumn, TotalFileSizeColumn,
     TransferSpeedColumn,
 };

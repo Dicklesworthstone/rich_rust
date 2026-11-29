@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod column;
+mod tracking;
+pub use tracking::{ProgressIterator, ProgressReader, ProgressWriter};
+
 pub use column::{
     BarColumn, ConfiguredColumn, DescriptionColumn, MofNCompleteColumn, ProgressColumn,
     SpinnerColumn, TaskFieldColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn,

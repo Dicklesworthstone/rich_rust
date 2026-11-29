@@ -8,9 +8,13 @@ Behavioral regressions also live alongside the implementation and in the E2E
 tests. The layout allocator, wrapped tree guides, and responsive padding/alignment
 include expectations checked against Python Rich 13.9.4. Nested Markdown tests
 exercise container order, hanging indents, width bounds, and styled content using
-the Rust renderer's existing visual conventions. Progress tests verify the Rust
-task API, concurrent updates, clock behavior, and Live lifecycle. These tests do
-not establish complete Python Rich parity for those feature families.
+the Rust renderer's existing visual conventions. Tree measurement and Columns
+packing regressions exercise owned/borrowed labels, visible width accounting,
+multiline cells, and narrow reflow. Progress tests verify the Rust task API,
+custom snapshot-based columns, fields, concurrent updates, clock behavior, and
+Live lifecycle. Adapter regressions exercise consumed-item counts, partial and
+failed I/O, interruptions, task removal, and counter overflow. These tests do not
+establish complete Python Rich parity for those feature families.
 
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.

@@ -2784,9 +2784,10 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Traceback rendering | Implemented (`renderables::Traceback`, `Console::print_exception`; explicit frames for deterministic fixtures; optional `Traceback::capture()` via `backtrace` feature; code context via `extra_lines` + `source_context` or filesystem source) |
 | Live display (`Live`) | Implemented (process-wide stdout/stderr redirection in interactive terminals; no Jupyter integration) |
 | Layout engine (`Layout`) | Implemented (ratio splits + named lookup; no render-map caching) |
-| Multi-task progress (`Progress`) | Partial (shared task handles, atomic counts, timing snapshots, visibility, reset/removal, and Live display lifecycle; custom columns/fields and iterator/file adapters remain planned) |
+| Multi-task progress (`Progress`) | Implemented (shared task handles, atomic counts, timing snapshots, configurable snapshot-based columns, styled fields, iterator and Read/Write adapters, and Live lifecycle) |
 | Responsive padding/alignment | Implemented (`Padding::from_renderable`, `Align::from_renderable`; owned/borrowed child rendering using the active console and allocated dimensions) |
-| Tree label layout | Implemented for text labels (wrapping, multiline guides, styles, hyperlinks, and icons); arbitrary renderable node labels remain planned |
+| Tree label layout | Implemented (text and owned/borrowed renderable labels, multiline guides, styles, icons, width bounds, and natural measurement through `from_measurable`) |
+| Columns composition | Implemented (responsive renderables, multiline cells, measured children, automatic packing, column-first ordering, and right-to-left layouts) |
 | Logging handler integration | Implemented (`RichLogger` for `log` crate; optional Rich-style tracebacks for error logs) |
 | Console export (HTML/SVG) | Implemented (Rich-style templates + optional window chrome; `export_html_with_options` / `export_svg_with_options` for advanced knobs) |
 
@@ -2808,15 +2809,30 @@ interval from its active elapsed time; completion freezes that time. Changing a
 total can reopen a completed task and clears stale rate samples. Counts use
 checked `u64` arithmetic, and task identifiers are never reused. Noninteractive
 output receives one final snapshot when the display stops, unless transient
-output was requested. This is a Rust API for these capabilities; Python's full
-`ProgressColumn` and tracking-adapter interfaces remain outstanding.
+output was requested. Custom `ProgressColumn` callbacks receive consistent task
+snapshots and the active console without retaining task-state locks. Fields are
+plain or styled `Text` values. Column widths are shared across visible tasks.
+
+`Progress::track` creates a task and infers a total only from an exact iterator
+size hint. It counts consumed items, including skipped items, before caller
+processing; unknown totals become known on exhaustion. The adapter is fused.
+`track_task` attaches to a shared task without resetting or finalizing its state.
+Early drop and panic never fabricate completed work. `wrap_read` and `wrap_write`
+count successful returned byte counts; default convenience methods preserve
+partial progress on later errors. EOF does not finalize unknown streams, and
+flushes never add bytes. Task-update failures are recorded separately so accepted
+I/O is never reported as an error that could cause a damaging retry.
+These are Rust APIs for the capabilities, not a claim of complete Python API parity.
 
 Renderable text and strings wrap at the parent's available width. Explicit
 height allocations constrain their output; the terminal's current viewport
 height alone does not truncate ordinary scrolling text. Responsive padding and
 alignment pass width and explicit height constraints to their children on each
-render. Tree text wraps after accounting for guide widths, with continuation
-guides on every physical line.
+render. Tree labels wrap after accounting for guide widths, with continuation
+guides on every physical line. Arbitrary labels render through the enclosing
+console; explicitly measurable labels preserve natural width metadata. Tree
+measurement visits only visible nodes and does not render children. Columns
+preserves each child's physical lines and uses measured widths when available.
 
 ---
 

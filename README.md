@@ -467,8 +467,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Task snapshots expose counts, active elapsed time, speed, and estimated remaining
 time. Tasks can be paused, resumed, hidden, reset, or removed. Dropping a worker
 handle leaves the shared display running; dropping the last handle stops it.
-By default, files and pipes receive one final snapshot on stop. Custom progress
-columns and iterator/file tracking adapters remain planned.
+By default, files and pipes receive one final snapshot on stop. Use `set_columns`
+with `ProgressColumn` implementations to choose a layout; built-in columns cover
+bars, descriptions, counts, percentages, spinners, elapsed/remaining time, and
+transfer statistics. `set_field` attaches plain or styled values for a
+`TaskFieldColumn`. Column callbacks receive snapshots without holding task locks.
+
+### Iterator and I/O Tracking
+
+```rust
+use rich_rust::prelude::*;
+use std::io::{self, Cursor};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let progress = Progress::new(Console::new().shared());
+    progress.start()?;
+
+    let mut items = progress.track(1..=3, "Processing");
+    let sum: u32 = items.by_ref().sum();
+    assert_eq!(sum, 6);
+    assert!(items.tracking_error().is_none());
+
+    let read_task = progress.add_task("Reading", Some(7));
+    let write_task = progress.add_task("Writing", Some(7));
+    let mut reader = progress.wrap_read(Cursor::new(b"payload"), read_task)?;
+    let mut writer = progress.wrap_write(Vec::new(), write_task)?;
+    io::copy(&mut reader, &mut writer)?;
+    assert_eq!(writer.into_inner(), b"payload");
+
+    progress.stop()?;
+    Ok(())
+}
+```
+
+`track` infers a total only from an exact size hint. It counts items as they are
+consumed, before the loop body processes them; dropping it early preserves
+partial progress. `track_task` attaches to an existing task and leaves its total
+and timing unchanged, allowing several producers to share one task.
+
+`wrap_read` and `wrap_write` count successful bytes, including partial transfers
+before an error. Empty operations, errors, and flushes add no bytes. Task removal
+or counter overflow is exposed by `tracking_error()` without changing the
+underlying I/O result. Unknown-total I/O and shared iterator tasks are completed
+explicitly with `finish_task` when the application knows the operation succeeded.
 
 ### Trees
 
@@ -483,7 +524,15 @@ console.print_renderable(&tree);
 
 Tree labels wrap within their allotted width, retaining styles, hyperlinks, and
 ancestor guides on continuation lines. `tree.render_with_width(width)` provides
-the same bounded rendering when working directly with segments.
+the same bounded rendering when working directly with segments. Use
+`TreeNode::from_renderable` or `Tree::from_renderable` for nested panels, tables,
+or other renderables. `from_measurable` preserves a child's natural width without
+rendering it during measurement; both owned and borrowed children are supported.
+
+`Columns::push` composes arbitrary renderables and preserves their multiline
+content. `push_measurable(&tree)` uses the tree's visible guides, icons, and labels
+to choose a natural width and reflow as the terminal narrows. Column-first and
+right-to-left layouts are supported.
 
 ### Responsive Padding and Alignment
 

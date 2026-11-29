@@ -178,6 +178,36 @@ fn main() {
     console.print_renderable(&progress);
 
     // ========================================================================
+    // Custom Columns, Iterator Tracking, and Byte-counting I/O
+    // ========================================================================
+    println!("=== Automatic Progress Tracking ===\n");
+
+    let tracked = Progress::new(Console::new().shared()).with_columns(vec![
+        std::sync::Arc::new(DescriptionColumn),
+        std::sync::Arc::new(BarColumn::new()),
+        std::sync::Arc::new(MofNCompleteColumn),
+        std::sync::Arc::new(TaskFieldColumn::new("stage")),
+    ]);
+    let mut jobs = tracked.track(1..=4, "Processing jobs");
+    tracked
+        .set_field(jobs.task_id(), "stage", "complete")
+        .expect("task exists");
+    assert_eq!(jobs.by_ref().sum::<u32>(), 10);
+    assert!(jobs.tracking_error().is_none());
+
+    let input_task = tracked.add_task("Reading bytes", Some(7));
+    let output_task = tracked.add_task("Writing bytes", Some(7));
+    let mut reader = tracked
+        .wrap_read(std::io::Cursor::new(b"payload"), input_task)
+        .expect("task exists");
+    let mut writer = tracked
+        .wrap_write(Vec::new(), output_task)
+        .expect("task exists");
+    std::io::copy(&mut reader, &mut writer).expect("in-memory copy succeeds");
+    assert_eq!(writer.into_inner(), b"payload");
+    console.print_renderable(&tracked);
+
+    // ========================================================================
     // Spinners
     // ========================================================================
     println!("=== Spinner Types ===\n");
