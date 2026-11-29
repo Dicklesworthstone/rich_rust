@@ -2784,10 +2784,10 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Traceback rendering | Implemented (`renderables::Traceback`, `Console::print_exception`; explicit frames for deterministic fixtures; optional `Traceback::capture()` via `backtrace` feature; code context via `extra_lines` + `source_context` or filesystem source) |
 | Live display (`Live`) | Implemented (process-wide stdout/stderr redirection in interactive terminals; no Jupyter integration) |
 | Layout engine (`Layout`) | Implemented (ratio splits + named lookup; no render-map caching) |
-| Multi-task progress (`Progress`) | Implemented (shared task handles, atomic counts, timing snapshots, configurable snapshot-based columns, styled fields, iterator and Read/Write adapters, and Live lifecycle) |
+| Multi-task progress (`Progress`) | Implemented (shared task state, atomic counts, timing snapshots, configurable `ProgressColumn` cells, styled fields, iterator and Read/Write adapters, and Live lifecycle); complete Python API/output parity is not established |
 | Responsive padding/alignment | Implemented (`Padding::from_renderable`, `Align::from_renderable`; owned/borrowed child rendering using the active console and allocated dimensions) |
-| Tree label layout | Implemented (text and owned/borrowed renderable labels, multiline guides, styles, icons, width bounds, and natural measurement through `from_measurable`) |
-| Columns composition | Implemented (responsive renderables, multiline cells, measured children, automatic packing, column-first ordering, and right-to-left layouts) |
+| Tree label layout | Implemented (text and owned/borrowed renderable labels, active-console rendering, multiline guides, styles, links, icons, collapse/depth limits, width/height bounds, and natural measurement through `from_measurable`) |
+| Columns composition | Implemented (responsive renderables, multiline cells, measured children, automatic packing, column-first ordering, and right-to-left layouts); unmeasured entries need an explicit column count for side-by-side placement, and equal-width expanded spacing retains Rust conventions |
 | Logging handler integration | Implemented (`RichLogger` for `log` crate; optional Rich-style tracebacks for error logs) |
 | Console export (HTML/SVG) | Implemented (Rich-style templates + optional window chrome; `export_html_with_options` / `export_svg_with_options` for advanced knobs) |
 
@@ -2809,30 +2809,88 @@ interval from its active elapsed time; completion freezes that time. Changing a
 total can reopen a completed task and clears stale rate samples. Counts use
 checked `u64` arithmetic, and task identifiers are never reused. Noninteractive
 output receives one final snapshot when the display stops, unless transient
-output was requested. Custom `ProgressColumn` callbacks receive consistent task
-snapshots and the active console without retaining task-state locks. Fields are
-plain or styled `Text` values. Column widths are shared across visible tasks.
+output was requested.
 
-`Progress::track` creates a task and infers a total only from an exact iterator
-size hint. It counts consumed items, including skipped items, before caller
-processing; unknown totals become known on exhaustion. The adapter is fused.
-`track_task` attaches to a shared task without resetting or finalizing its state.
-Early drop and panic never fabricate completed work. `wrap_read` and `wrap_write`
-count successful returned byte counts; default convenience methods preserve
-partial progress on later errors. EOF does not finalize unknown streams, and
-flushes never add bytes. Task-update failures are recorded separately so accepted
-I/O is never reported as an error that could cause a damaging retry.
-These are Rust APIs for the capabilities, not a claim of complete Python API parity.
+`Progress::with_columns` and `set_columns` select shared column configurations;
+`reset_columns` restores the compact default display. `ProgressColumn` receives
+an immutable `TaskSnapshot` outside the task mutex and returns a text or renderable
+table entry. Visible tasks share the table's column allocations; renderable cells
+receive the active console. `with_table_column` controls width, ratio, alignment,
+and wrapping. Closures `Fn(&TaskSnapshot) -> Text` are also columns. Callbacks must
+not call display lifecycle methods while rendering.
+
+Snapshots include `fields: BTreeMap<String, Text>`. `set_field`, `update_fields`,
+and `remove_field` change metadata without altering counts or timing; multi-field
+updates are atomic. Strings remain literal text, styled fields retain spans and
+hyperlinks, and task resets retain fields. Built-in columns provide descriptions,
+bars, spinners, percentages, counts, elapsed/remaining time, file sizes, and
+transfer rates. These are Rust interfaces, not a claim of full Python API parity.
+
+`Progress::track` creates an iterator task, deriving its total only from an exact
+size hint. Counts advance for consumed items, including yielded errors and items
+skipped by iterator methods, before application processing. `ProgressIterator`
+(also named `ProgressIter`) is fused: after either end first returns `None`,
+neither end is polled again. For a task created by `track`, first exhaustion sets
+a still-unknown total to the consumed count and completes the task. `track_task`
+attaches to an existing task without resetting its count, total, or timing
+configuration; exhaustion never finalizes an attached task. The application
+calls `finish_task` when all producers of an unknown-total shared task are done.
+Early drop and panic retain partial progress without inventing completed work.
+
+`track_read`/`track_write` create byte tasks, while `wrap_read`/`wrap_write` attach
+to existing tasks without resetting them. Readers count successful reads or
+consumed buffered bytes; writers count accepted bytes, including short writes.
+Convenience methods such as `read_exact`, `read_to_end`, and `write_all` preserve
+successful partial transfers before a later error. The counts describe transfer,
+not durable storage. Unknown-total I/O stays open after EOF, flush, and drop;
+the application calls `finish_task` after the complete operation succeeds.
+
+Readers forward `BufRead` when supported by the source. `fill_buf` only peeks;
+`consume` counts bytes observed through the adapter and clamps to that available
+buffer. Readers and writers forward `Seek` without adding progress; rereading
+bytes counts another transfer. `get_ref`, `get_mut`, and `into_inner` expose the
+underlying source. Direct operations through `get_mut` bypass accounting, and
+buffered readers need a new `fill_buf` after mutable access, a seek, or a read
+error before consuming buffered bytes again. Failed operations and flushes add
+no bytes. Extracting the source does not flush it or finish its task.
+
+The first bookkeeping failure is retained by `tracking_error()` and stops further
+accounting without discarding items or changing the underlying I/O result. In
+particular, a task-update failure never turns accepted I/O into an error that
+could cause a damaging retry. Adapters do not manage the display lifetime.
+These semantics live in `src/renderables/progress/tracking.rs` and do not imply
+complete Python API or output parity.
 
 Renderable text and strings wrap at the parent's available width. Explicit
 height allocations constrain their output; the terminal's current viewport
 height alone does not truncate ordinary scrolling text. Responsive padding and
 alignment pass width and explicit height constraints to their children on each
-render. Tree labels wrap after accounting for guide widths, with continuation
-guides on every physical line. Arbitrary labels render through the enclosing
-console; explicitly measurable labels preserve natural width metadata. Tree
-measurement visits only visible nodes and does not render children. Columns
-preserves each child's physical lines and uses measured widths when available.
+render. Tree text wraps after accounting for guide widths, with continuation
+guides on every physical line. `TreeNode::from_renderable` and
+`Tree::from_renderable` retain an owned or borrowed child and subtract guides and
+icons from its available width. Explicit height limits constrain the complete
+tree flow; labels keep natural heights. An empty renderable contributes no label
+row, while explicit blank rows retain their guides. Collapsed renderable labels
+put `[...]` on a separate row. `TreeNode::label()` returns `Option<&Text>` because
+a renderable label is not flattened into text.
+
+`TreeNode::from_measurable` and `Tree::from_measurable` retain a child's
+`RichMeasure` implementation. Tree measurement visits only visible nodes,
+accounts for guide/icon/collapse widths, and forwards the active console and
+reduced width without rendering children. Unmeasured labels use a conservative
+available-width bound. A tree passed to `Columns::push_measurable` can therefore
+pack at its natural width and reflow when the available width changes.
+
+`Columns::from_renderables` and `push` retain owned or borrowed entries and render
+them only after width allocation. Multiline cells retain their blank rows and
+styles; shorter neighbors are padded to the row height. `push_measurable` uses
+`RichMeasure` to pack entries automatically without speculative rendering.
+Unmeasured renderables use the available width, so applications should set
+`column_count` to place several side by side. `column_first` and `right_to_left`
+control item order. Packing reevaluates candidate groupings so unequal-width
+entries can fit into fewer columns when a wider grouping fails. The existing
+`equal_width(true).expand(true)` spacing is preserved; the implementation is not
+complete Python Rich layout parity.
 
 ---
 

@@ -407,13 +407,11 @@ impl<'a> Columns<'a> {
             return 1;
         }
 
-        let mut count = if self.gutter == 0 {
-            self.items.len()
-        } else {
-            self.items
-                .len()
-                .min((total_width / self.gutter).saturating_add(1))
-        };
+        let mut count = total_width
+            .checked_div(self.gutter)
+            .map_or(self.items.len(), |gaps| {
+                self.items.len().min(gaps.saturating_add(1))
+            });
         let equal_width = self.equal_width.then(|| {
             measurements
                 .iter()
@@ -746,6 +744,19 @@ mod tests {
     }
 
     #[test]
+    fn mirroring_keeps_column_first_groups_with_unequal_item_widths() {
+        let columns = Columns::from_strings(&["a", "b", "cccc", "dddd"])
+            .gutter(1)
+            .expand(false)
+            .column_first(true);
+        assert_eq!(plain_lines(&columns, 7), ["a cccc", "b dddd"]);
+        assert_eq!(
+            plain_lines(&columns.right_to_left(true), 7),
+            ["cccc a", "dddd b"]
+        );
+    }
+
+    #[test]
     fn panels_match_python_rich_when_resized_and_can_be_borrowed() {
         let first = Panel::from_text("one");
         let second = Panel::from_text("two\nlast");
@@ -799,7 +810,11 @@ mod tests {
             widths: Arc<Mutex<Vec<usize>>>,
         }
         impl Renderable for Probe {
-            fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+            fn render<'b>(
+                &'b self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'b>> {
                 assert_eq!(console.tab_size(), 4);
                 assert_eq!(options.markup, Some(false));
                 assert!(!options.is_terminal);
@@ -810,17 +825,29 @@ mod tests {
             }
         }
         let widths = Arc::new(Mutex::new(Vec::new()));
-        let probe = Probe { widths: Arc::clone(&widths) };
+        let probe = Probe {
+            widths: Arc::clone(&widths),
+        };
         let columns = Columns::default()
             .push(&probe)
             .push(Panel::from_text("owned"))
             .column_count(2)
             .equal_width(true)
             .padding(1);
-        let console = Console::builder().width(22).tab_size(4).markup(false).force_terminal(false).build();
+        let console = Console::builder()
+            .width(22)
+            .tab_size(4)
+            .markup(false)
+            .force_terminal(false)
+            .build();
         for width in [14, 22] {
-            let output = Renderable::render(&columns, &console, &console.options().update_width(width));
-            assert!(split_lines(output.into_iter()).iter().all(|line| line_length(line) <= width));
+            let output =
+                Renderable::render(&columns, &console, &console.options().update_width(width));
+            assert!(
+                split_lines(output.into_iter())
+                    .iter()
+                    .all(|line| line_length(line) <= width)
+            );
         }
         // The probe is rendered exactly once per draw, after allocating gutters
         // and per-cell padding. Cloning columns preserves the borrowed child.
@@ -837,7 +864,11 @@ mod tests {
             text: &'static str,
         }
         impl Renderable for Measured {
-            fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+            fn render<'b>(
+                &'b self,
+                _console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'b>> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(options.max_width, 4);
                 vec![Segment::new(self.text, None)]
@@ -851,8 +882,14 @@ mod tests {
         }
         let calls = Arc::new(AtomicUsize::new(0));
         let columns = Columns::default()
-            .push_measurable(Measured { calls: Arc::clone(&calls), text: "one" })
-            .push_measurable(Measured { calls: Arc::clone(&calls), text: "two" })
+            .push_measurable(Measured {
+                calls: Arc::clone(&calls),
+                text: "one",
+            })
+            .push_measurable(Measured {
+                calls: Arc::clone(&calls),
+                text: "two",
+            })
             .expand(false)
             .gutter(1);
         let console = Console::builder().width(9).tab_size(4).build();
@@ -903,7 +940,12 @@ mod tests {
         .gutter(1);
         let lines = columns.render(9);
         assert_eq!(plain_lines(&columns, 9), ["你好 abcd", "世界 ef  "]);
-        let linked: String = lines.iter().flatten().filter(|segment| segment.style.as_ref() == Some(&style)).map(|segment| segment.text.as_ref()).collect();
+        let linked: String = lines
+            .iter()
+            .flatten()
+            .filter(|segment| segment.style.as_ref() == Some(&style))
+            .map(|segment| segment.text.as_ref())
+            .collect();
         assert_eq!(linked, "你好世界");
     }
 
@@ -911,7 +953,11 @@ mod tests {
     fn bounded_height_skips_later_rows_and_zero_space_skips_children() {
         struct Counted(Arc<AtomicUsize>);
         impl Renderable for Counted {
-            fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+            fn render<'b>(
+                &'b self,
+                _console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'b>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(options.max_height, 2);
                 assert_eq!(options.height, None);
@@ -925,9 +971,18 @@ mod tests {
             .column_count(1);
         let console = Console::builder().width(6).build();
         let output = Renderable::render(&columns, &console, &console.options().update_height(2));
-        assert_eq!(output.into_iter().map(|segment| segment.text).collect::<String>(), "one   \n      ");
+        assert_eq!(
+            output
+                .into_iter()
+                .map(|segment| segment.text)
+                .collect::<String>(),
+            "one   \n      "
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(Renderable::render(&columns, &console, &console.options().update_height(0)).is_empty());
+        assert_eq!(
+            Renderable::render(&columns, &console, &console.options().update_height(0)),
+            Vec::<Segment<'_>>::new()
+        );
         let _ = Renderable::render(&columns, &console, &console.options().update_width(0));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }

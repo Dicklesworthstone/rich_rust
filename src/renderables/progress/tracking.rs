@@ -6,7 +6,8 @@
 
 use super::{Progress, ProgressError, TaskId};
 use crate::text::Text;
-use std::io::{self, IoSlice, IoSliceMut, Read, Write};
+use std::fmt;
+use std::io::{self, BufRead, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 use std::iter::FusedIterator;
 
 struct Tracker {
@@ -53,6 +54,16 @@ impl Tracker {
                 Ok(())
             })
             .err();
+    }
+}
+
+impl fmt::Debug for Tracker {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Tracker")
+            .field("task_id", &self.task_id)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
     }
 }
 
@@ -139,7 +150,34 @@ impl Progress {
         Ok(ProgressReader {
             inner: reader,
             tracker: Tracker::new(self.clone(), task_id)?,
+            buffered: 0,
         })
+    }
+
+    /// Create a byte-counting reader and a new task with an optional total.
+    ///
+    /// Pass a file's remaining length or a response's content length when known.
+    /// Unlike [`Progress::track`], reading through EOF alone leaves an unknown
+    /// total open: streams may produce more data later. Call
+    /// [`Progress::finish_task`] after the application's complete transfer
+    /// succeeds. Neither construction nor reads start or stop the display.
+    #[must_use]
+    pub fn track_read<R: Read>(
+        &self,
+        reader: R,
+        description: impl Into<Text>,
+        total: Option<u64>,
+    ) -> ProgressReader<R> {
+        let task_id = self.add_task(description, total);
+        ProgressReader {
+            inner: reader,
+            tracker: Tracker {
+                progress: self.clone(),
+                task_id,
+                error: None,
+            },
+            buffered: 0,
+        }
     }
 
     /// Count bytes accepted by a writer into an existing task.
@@ -158,6 +196,30 @@ impl Progress {
             tracker: Tracker::new(self.clone(), task_id)?,
         })
     }
+
+    /// Create a byte-counting writer and a new task with an optional total.
+    ///
+    /// The count represents bytes accepted by [`Write::write`], not durable
+    /// storage: a later flush can still fail. Call [`Progress::finish_task`] for
+    /// an unknown total only after the application's transfer has succeeded.
+    /// Construction, writes, and flushes do not manage the display lifecycle.
+    #[must_use]
+    pub fn track_write<W: Write>(
+        &self,
+        writer: W,
+        description: impl Into<Text>,
+        total: Option<u64>,
+    ) -> ProgressWriter<W> {
+        let task_id = self.add_task(description, total);
+        ProgressWriter {
+            inner: writer,
+            tracker: Tracker {
+                progress: self.clone(),
+                task_id,
+                error: None,
+            },
+        }
+    }
 }
 
 /// An iterator that reports consumed items to a shared progress task.
@@ -167,12 +229,16 @@ impl Progress {
 /// Inspect [`Self::tracking_error`] before consuming the adapter if task-update
 /// failures matter to the application.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
+#[derive(Debug)]
 pub struct ProgressIterator<I> {
     inner: I,
     tracker: Tracker,
     exhausted: bool,
     finalize_unknown_total: bool,
 }
+
+/// Short name for [`ProgressIterator`], with the same fused iteration semantics.
+pub type ProgressIter<I> = ProgressIterator<I>;
 
 impl<I> ProgressIterator<I> {
     /// The task receiving this iterator's progress.
@@ -191,6 +257,12 @@ impl<I> ProgressIterator<I> {
     #[must_use]
     pub fn get_ref(&self) -> &I {
         &self.inner
+    }
+
+    /// Access the underlying iterator. Direct consumption bypasses accounting.
+    /// An exhausted adapter stays fused even if its source can yield again.
+    pub fn get_mut(&mut self) -> &mut I {
+        &mut self.inner
     }
 
     /// Extract the iterator without marking unconsumed work complete.
@@ -245,11 +317,7 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for ProgressIterator<I> {
 
 impl<I: ExactSizeIterator> ExactSizeIterator for ProgressIterator<I> {
     fn len(&self) -> usize {
-        if self.exhausted {
-            0
-        } else {
-            self.inner.len()
-        }
+        if self.exhausted { 0 } else { self.inner.len() }
     }
 }
 
@@ -261,9 +329,18 @@ impl<I: Iterator> FusedIterator for ProgressIterator<I> {}
 /// `read` method, retaining progress from successful chunks before an error.
 /// A tracking failure is available through [`Self::tracking_error`] and never replaces
 /// a successful read with an error that could cause data loss on retry.
+///
+/// `BufRead::fill_buf` peeks without advancing progress; matching `consume` calls
+/// count only the observed buffered bytes. Seeks change position without adding
+/// work, and rereading bytes counts another transfer. Buffered consumption
+/// requires a successful `fill_buf` through this adapter after a seek, read
+/// error, or direct mutable access to the underlying reader.
+#[derive(Debug)]
 pub struct ProgressReader<R> {
     inner: R,
     tracker: Tracker,
+    /// Bytes most recently exposed by `fill_buf`, minus subsequent consumption.
+    buffered: usize,
 }
 
 impl<R> ProgressReader<R> {
@@ -286,7 +363,10 @@ impl<R> ProgressReader<R> {
     }
 
     /// Access the reader directly. Reads through this reference are not counted.
+    /// This invalidates the buffered-byte observation; call [`BufRead::fill_buf`]
+    /// again before resuming buffered consumption.
     pub fn get_mut(&mut self) -> &mut R {
+        self.buffered = 0;
         &mut self.inner
     }
 
@@ -295,19 +375,54 @@ impl<R> ProgressReader<R> {
     pub fn into_inner(self) -> R {
         self.inner
     }
+
+    fn account_read(&mut self, result: &io::Result<usize>) {
+        match result {
+            Ok(count) => {
+                self.buffered = self.buffered.saturating_sub(*count);
+                self.tracker.advance(*count);
+            }
+            Err(_) => self.buffered = 0,
+        }
+    }
 }
 
 impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.inner.read(buffer)?;
-        self.tracker.advance(count);
-        Ok(count)
+        let result = self.inner.read(buffer);
+        self.account_read(&result);
+        result
     }
 
     fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        let count = self.inner.read_vectored(buffers)?;
-        self.tracker.advance(count);
-        Ok(count)
+        let result = self.inner.read_vectored(buffers);
+        self.account_read(&result);
+        result
+    }
+}
+
+impl<R: BufRead> BufRead for ProgressReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.buffered = 0;
+        let buffer = self.inner.fill_buf()?;
+        self.buffered = buffer.len();
+        Ok(buffer)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        // Never trigger fresh I/O from consume, which cannot return errors.
+        // Clamp to the bytes actually observed, even for an oversized request.
+        let consumed = amount.min(self.buffered);
+        self.inner.consume(consumed);
+        self.buffered -= consumed;
+        self.tracker.advance(consumed);
+    }
+}
+
+impl<R: Seek> Seek for ProgressReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.buffered = 0;
+        self.inner.seek(position)
     }
 }
 
@@ -316,6 +431,8 @@ impl<R: Read> Read for ProgressReader<R> {
 /// `write_all` routes through this adapter, so a later write error preserves
 /// the count of earlier successful partial writes. A tracking failure never
 /// turns an accepted write into an error that could duplicate data on retry.
+/// Flushes and seeks do not advance progress, and drop never completes a task.
+#[derive(Debug)]
 pub struct ProgressWriter<W> {
     inner: W,
     tracker: Tracker,
@@ -367,6 +484,16 @@ impl<W: Write> Write for ProgressWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for ProgressWriter<W> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        self.inner.stream_position()
     }
 }
 
@@ -736,7 +863,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn exhausting_one_attached_iterator_does_not_finish_other_producers() {
         let progress = progress();
@@ -828,5 +954,499 @@ mod tests {
         assert_send_sync::<ProgressIterator<std::ops::Range<u64>>>();
         assert_send_sync::<ProgressReader<Cursor<Vec<u8>>>>();
         assert_send_sync::<ProgressWriter<Vec<u8>>>();
+    }
+}
+
+#[cfg(test)]
+mod extended_tests {
+    use super::*;
+    use crate::Console;
+    use std::io::{BufReader, Cursor, ErrorKind};
+
+    fn progress() -> Progress {
+        Progress::new(Console::builder().force_terminal(false).build().shared())
+    }
+
+    #[test]
+    fn iterator_counts_front_back_and_skipped_items() {
+        let progress = progress();
+        let mut items = progress.track(0..5, "items");
+        let task = items.task_id();
+        assert_eq!(progress.task(task).unwrap().total, Some(5));
+        assert_eq!(items.len(), 5);
+        assert_eq!(items.next(), Some(0));
+        assert_eq!(items.next_back(), Some(4));
+        assert_eq!(items.nth(1), Some(2));
+        assert_eq!(progress.task(task).unwrap().completed, 4);
+        assert_eq!(items.size_hint(), (1, Some(1)));
+        assert_eq!(items.next_back(), Some(3));
+        assert_eq!(items.next(), None);
+        assert_eq!(items.next_back(), None);
+        assert_eq!(progress.task(task).unwrap().completed, 5);
+        assert!(progress.task(task).unwrap().finished);
+        assert_eq!(items.tracking_error(), None);
+        assert!(!progress.is_started());
+    }
+
+    #[test]
+    fn iterator_early_drop_and_result_errors_do_not_invent_completed_work() {
+        let progress = progress();
+        let mut items = progress.track([Ok(1), Err("bad entry"), Ok(3)], "parse");
+        let task = items.task_id();
+        assert_eq!(items.next(), Some(Ok(1)));
+        assert_eq!(items.next(), Some(Err("bad entry")));
+        drop(items);
+        let task = progress.task(task).unwrap();
+        assert_eq!(
+            task.completed, 2,
+            "tracks yielded, not successfully processed"
+        );
+        assert!(!task.finished);
+    }
+
+    #[test]
+    fn unknown_iterator_finalizes_and_fuses_at_first_exhaustion() {
+        struct Resumable(u8);
+        impl Iterator for Resumable {
+            type Item = u8;
+            fn next(&mut self) -> Option<u8> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Some(10),
+                    3 => Some(20),
+                    _ => None,
+                }
+            }
+        }
+
+        let progress = progress();
+        let mut items = progress.track(Resumable(0), "stream");
+        let task = items.task_id();
+        assert_eq!(progress.task(task).unwrap().total, None);
+        assert_eq!(items.next(), Some(10));
+        assert_eq!(items.next(), None);
+        assert_eq!(items.next(), None);
+        assert_eq!(items.next(), None);
+        assert_eq!(
+            items.get_ref().0,
+            2,
+            "an exhausted source is not polled again"
+        );
+        let snapshot = progress.task(task).unwrap();
+        assert_eq!(snapshot.completed, 1);
+        assert_eq!(snapshot.total, Some(1));
+        assert!(snapshot.finished);
+        // Extracting the source preserves its own resumable behavior; those
+        // subsequent items are intentionally outside this finished tracker.
+        assert_eq!(items.into_inner().next(), Some(20));
+        assert_eq!(progress.task(task).unwrap().completed, 1);
+    }
+
+    #[test]
+    fn uncertain_size_hint_resolves_only_after_exhaustion() {
+        let progress = progress();
+        let mut items = progress.track((0..6).filter(|value| value % 2 == 0), "filtered");
+        let task = items.task_id();
+        assert_eq!(items.size_hint(), (0, Some(6)));
+        assert_eq!(progress.task(task).unwrap().total, None);
+        assert_eq!(items.by_ref().collect::<Vec<_>>(), [0, 2, 4]);
+        assert_eq!(progress.task(task).unwrap().completed, 3);
+        assert_eq!(progress.task(task).unwrap().total, Some(3));
+
+        let empty = progress.track(std::iter::empty::<()>(), "empty");
+        assert_eq!(progress.task(empty.task_id()).unwrap().total, Some(0));
+        assert!(progress.task(empty.task_id()).unwrap().finished);
+    }
+
+    #[test]
+    fn existing_task_adapters_preserve_state_and_reject_missing_tasks() {
+        let progress = progress();
+        let task = progress.add_task("existing", Some(20));
+        progress.update(task, 7).unwrap();
+        progress.stop_task(task).unwrap();
+        progress.set_visible(task, false).unwrap();
+        let items = progress.track_task([1, 2, 3], task).unwrap();
+        assert_eq!(items.sum::<u32>(), 6);
+        let snapshot = progress.task(task).unwrap();
+        assert_eq!(snapshot.completed, 10);
+        assert_eq!(snapshot.total, Some(20));
+        assert!(!snapshot.running);
+        assert!(!snapshot.visible);
+        progress.remove_task(task).unwrap();
+        assert!(matches!(
+            progress.track_task([1], task),
+            Err(ProgressError::UnknownTask(id)) if id == task
+        ));
+        assert!(matches!(
+            progress.wrap_read(Cursor::new(b"data"), task),
+            Err(ProgressError::UnknownTask(id)) if id == task
+        ));
+        assert!(matches!(
+            progress.wrap_write(Vec::new(), task),
+            Err(ProgressError::UnknownTask(id)) if id == task
+        ));
+    }
+
+    #[test]
+    fn partial_read_before_eof_is_counted_without_completing_the_task() {
+        let progress = progress();
+        let mut reader = progress.track_read(Cursor::new(b"hello"), "read", Some(8));
+        let task = reader.task_id();
+        let mut buffer = [0; 8];
+        assert_eq!(
+            reader.read_exact(&mut buffer).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(&buffer[..5], b"hello");
+        assert_eq!(progress.task(task).unwrap().completed, 5);
+        assert!(!progress.task(task).unwrap().finished);
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        assert_eq!(progress.task(task).unwrap().completed, 5);
+        assert_eq!(reader.tracking_error(), None);
+    }
+
+    #[test]
+    fn reader_errors_preserve_bytes_and_error_kinds() {
+        struct ReadErrorOnce {
+            inner: Cursor<&'static [u8]>,
+            error: Option<ErrorKind>,
+        }
+        impl Read for ReadErrorOnce {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if let Some(kind) = self.error.take() {
+                    return Err(io::Error::from(kind));
+                }
+                self.inner.read(buffer)
+            }
+        }
+
+        let progress = progress();
+        let source = ReadErrorOnce {
+            inner: Cursor::new(b"hello"),
+            error: Some(ErrorKind::Interrupted),
+        };
+        let mut reader = progress.track_read(source, "read", None);
+        let task = reader.task_id();
+        let mut prefix = [0; 2];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"he");
+        assert_eq!(progress.task(task).unwrap().completed, 2);
+        reader.get_mut().error = Some(ErrorKind::ConnectionReset);
+        assert_eq!(
+            reader.read(&mut prefix).unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+        assert_eq!(progress.task(task).unwrap().completed, 2);
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "llo");
+        let snapshot = progress.task(task).unwrap();
+        assert_eq!(snapshot.completed, 5);
+        assert_eq!(snapshot.total, None);
+        assert!(!snapshot.finished);
+    }
+
+    #[derive(Debug)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        maximum: usize,
+        error: Option<ErrorKind>,
+        flush_error: bool,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.error.take() {
+                return Err(io::Error::from(kind));
+            }
+            let count = self.maximum.min(buffer.len());
+            self.bytes.extend_from_slice(&buffer[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush_error {
+                Err(io::Error::from(ErrorKind::BrokenPipe))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn short_writes_retries_zero_writes_and_flush_errors_count_only_accepted_bytes() {
+        let progress = progress();
+        let sink = ShortWriter {
+            bytes: Vec::new(),
+            maximum: 2,
+            error: Some(ErrorKind::Interrupted),
+            flush_error: true,
+        };
+        let mut writer = progress.track_write(sink, "write", Some(10));
+        let task = writer.task_id();
+        writer.write_all(b"hello").unwrap();
+        assert_eq!(writer.get_ref().bytes, b"hello");
+        assert_eq!(progress.task(task).unwrap().completed, 5);
+
+        writer.get_mut().error = Some(ErrorKind::PermissionDenied);
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(writer.flush().unwrap_err().kind(), ErrorKind::BrokenPipe);
+        writer.get_mut().maximum = 0;
+        assert_eq!(
+            writer.write_all(b"x").unwrap_err().kind(),
+            ErrorKind::WriteZero
+        );
+        assert_eq!(writer.write(&[]).unwrap(), 0);
+        let snapshot = progress.task(task).unwrap();
+        assert_eq!(snapshot.completed, 5);
+        assert!(!snapshot.finished);
+        assert_eq!(writer.tracking_error(), None);
+    }
+
+    #[test]
+    fn failed_write_all_keeps_only_the_accepted_prefix_counted() {
+        struct FailAfterPrefix(Vec<u8>);
+        impl Write for FailAfterPrefix {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                if self.0.len() == 2 {
+                    return Err(io::Error::from(ErrorKind::BrokenPipe));
+                }
+                let count = buffer.len().min(2 - self.0.len());
+                self.0.extend_from_slice(&buffer[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let progress = progress();
+        let mut writer = progress.track_write(FailAfterPrefix(Vec::new()), "write", Some(5));
+        let task = writer.task_id();
+        assert_eq!(
+            writer.write_all(b"hello").unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(writer.get_ref().0, b"he");
+        let snapshot = progress.task(task).unwrap();
+        assert_eq!(snapshot.completed, 2);
+        assert!(!snapshot.finished);
+        assert_eq!(writer.tracking_error(), None);
+    }
+
+    #[test]
+    fn buffered_peeks_and_mixed_reads_count_each_consumed_byte_once() {
+        let progress = progress();
+        let source = BufReader::with_capacity(4, Cursor::new(b"abcdefgh"));
+        let mut reader = progress.track_read(source, "buffered", Some(8));
+        let task = reader.task_id();
+        assert_eq!(reader.fill_buf().unwrap(), b"abcd");
+        assert_eq!(reader.fill_buf().unwrap(), b"abcd");
+        assert_eq!(progress.task(task).unwrap().completed, 0);
+        reader.consume(2);
+        let mut one = [0];
+        reader.read_exact(&mut one).unwrap();
+        assert_eq!(&one, b"c");
+        assert_eq!(progress.task(task).unwrap().completed, 3);
+        reader.consume(usize::MAX);
+        assert_eq!(progress.task(task).unwrap().completed, 4);
+        reader.consume(100);
+        assert_eq!(progress.task(task).unwrap().completed, 4);
+        assert_eq!(
+            reader.get_ref().get_ref().position(),
+            4,
+            "consume must not refill an exhausted buffer"
+        );
+        assert_eq!(reader.fill_buf().unwrap(), b"efgh");
+        reader.consume(1);
+        assert_eq!(progress.task(task).unwrap().completed, 5);
+        let mut remainder = String::new();
+        reader.read_to_string(&mut remainder).unwrap();
+        assert_eq!(remainder, "fgh");
+        assert_eq!(progress.task(task).unwrap().completed, 8);
+        assert!(progress.task(task).unwrap().finished);
+    }
+
+    #[test]
+    fn buffered_read_lines_and_seek_measure_transfer_not_position() {
+        let progress = progress();
+        let source = BufReader::with_capacity(3, Cursor::new(b"a\nbc\n"));
+        let mut reader = progress.track_read(source, "lines", None);
+        let task = reader.task_id();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "a\n");
+        assert_eq!(progress.task(task).unwrap().completed, 2);
+        assert_eq!(reader.stream_position().unwrap(), 2);
+        reader.rewind().unwrap();
+        assert_eq!(progress.task(task).unwrap().completed, 2);
+        let mut all = String::new();
+        reader.read_to_string(&mut all).unwrap();
+        assert_eq!(all, "a\nbc\n");
+        assert_eq!(progress.task(task).unwrap().completed, 7);
+
+        let mut writer = progress.track_write(Cursor::new(Vec::new()), "overwrite", None);
+        let task = writer.task_id();
+        writer.write_all(b"ab").unwrap();
+        writer.rewind().unwrap();
+        assert_eq!(progress.task(task).unwrap().completed, 2);
+        writer.write_all(b"XY").unwrap();
+        assert_eq!(writer.stream_position().unwrap(), 2);
+        assert_eq!(writer.get_ref().get_ref(), b"XY");
+        assert_eq!(progress.task(task).unwrap().completed, 4);
+    }
+
+    #[test]
+    fn vectored_io_counts_total_transferred_bytes() {
+        let progress = progress();
+        let mut reader = progress.track_read(Cursor::new(b"abcde"), "readv", Some(5));
+        let read_task = reader.task_id();
+        let mut first = [0; 2];
+        let mut second = [0; 3];
+        let count = reader
+            .read_vectored(&mut [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)])
+            .unwrap();
+        assert_eq!(count, 5);
+        assert_eq!(&first, b"ab");
+        assert_eq!(&second, b"cde");
+        assert_eq!(progress.task(read_task).unwrap().completed, 5);
+        let mut writer = progress.track_write(Vec::new(), "writev", Some(5));
+        let write_task = writer.task_id();
+        assert_eq!(
+            writer
+                .write_vectored(&[IoSlice::new(&first), IoSlice::new(&second)])
+                .unwrap(),
+            5
+        );
+        assert_eq!(writer.get_ref(), b"abcde");
+        assert_eq!(progress.task(write_task).unwrap().completed, 5);
+    }
+
+    #[test]
+    fn bookkeeping_failures_cannot_lose_items_or_duplicate_successful_io() {
+        let progress = progress();
+        let task = progress.add_task("overflow", None);
+        progress.update(task, u64::MAX).unwrap();
+        let mut reader = progress.wrap_read(Cursor::new(b"abcd"), task).unwrap();
+        let mut buffer = [0; 2];
+        assert_eq!(reader.read(&mut buffer).unwrap(), 2);
+        assert_eq!(&buffer, b"ab");
+        assert_eq!(
+            reader.tracking_error(),
+            Some(ProgressError::CounterOverflow(task))
+        );
+        progress.remove_task(task).unwrap();
+        assert_eq!(reader.read(&mut buffer).unwrap(), 2);
+        assert_eq!(&buffer, b"cd");
+        assert_eq!(
+            reader.tracking_error(),
+            Some(ProgressError::CounterOverflow(task)),
+            "the first accounting error remains observable"
+        );
+
+        let task = progress.add_task("removed", None);
+        let mut writer = progress.wrap_write(Vec::new(), task).unwrap();
+        let mut items = progress.track_task([1, 2], task).unwrap();
+        progress.remove_task(task).unwrap();
+        writer.write_all(b"written once").unwrap();
+        assert_eq!(writer.get_ref(), b"written once");
+        assert_eq!(
+            writer.tracking_error(),
+            Some(ProgressError::UnknownTask(task))
+        );
+        assert_eq!(items.next(), Some(1));
+        assert_eq!(items.next(), Some(2));
+        assert_eq!(
+            items.tracking_error(),
+            Some(ProgressError::UnknownTask(task))
+        );
+    }
+
+    #[test]
+    fn into_inner_and_direct_access_do_not_fabricate_work() {
+        let progress = progress();
+        let mut items = progress.track(0..4, "items");
+        let task = items.task_id();
+        assert_eq!(items.next(), Some(0));
+        assert_eq!(items.get_mut().next(), Some(1));
+        assert_eq!(items.get_ref().clone().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(items.into_inner().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(progress.task(task).unwrap().completed, 1);
+        assert!(!progress.task(task).unwrap().finished);
+
+        let mut reader = progress.track_read(Cursor::new(b"abcd"), "reader", Some(4));
+        let task = reader.task_id();
+        let mut prefix = [0; 2];
+        reader.read_exact(&mut prefix).unwrap();
+        let mut remainder = String::new();
+        reader.into_inner().read_to_string(&mut remainder).unwrap();
+        assert_eq!(remainder, "cd");
+        assert_eq!(progress.task(task).unwrap().completed, 2);
+
+        let mut writer = progress.track_write(Vec::new(), "writer", Some(4));
+        let task = writer.task_id();
+        writer.write_all(b"ab").unwrap();
+        let mut inner = writer.into_inner();
+        inner.write_all(b"cd").unwrap();
+        assert_eq!(inner, b"abcd");
+        assert_eq!(progress.task(task).unwrap().completed, 2);
+    }
+
+    #[test]
+    fn standard_copy_preserves_content_and_counts_both_sides() {
+        let progress = progress();
+        let input = b"real transfer through standard io::copy\n";
+        let mut reader = progress.track_read(Cursor::new(input), "source", None);
+        let mut writer = progress.track_write(Vec::new(), "destination", None);
+        let read_task = reader.task_id();
+        let write_task = writer.task_id();
+        let copied = io::copy(&mut reader, &mut writer).unwrap();
+        assert_eq!(copied, u64::try_from(input.len()).unwrap());
+        assert_eq!(writer.get_ref(), input);
+        assert_eq!(progress.task(read_task).unwrap().completed, copied);
+        assert_eq!(progress.task(write_task).unwrap().completed, copied);
+        assert!(!progress.task(read_task).unwrap().finished);
+        assert!(!progress.task(write_task).unwrap().finished);
+        assert_eq!(reader.tracking_error(), None);
+        assert_eq!(writer.tracking_error(), None);
+    }
+
+    #[test]
+    fn workers_share_one_task_without_losing_io_updates() {
+        let progress = progress();
+        let task = progress.add_task("all transfers", Some(800));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let progress = progress.clone();
+                std::thread::spawn(move || {
+                    let mut writer = progress.wrap_write(Vec::new(), task).unwrap();
+                    for _ in 0..25 {
+                        writer.write_all(b"data").unwrap();
+                    }
+                    assert_eq!(writer.get_ref().len(), 100);
+                    assert_eq!(writer.tracking_error(), None);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let snapshot = progress.task(task).unwrap();
+        assert_eq!(snapshot.completed, 800);
+        assert!(snapshot.finished);
+    }
+
+    #[test]
+    fn adapters_preserve_send_sync_and_iterator_capabilities() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_fused<T: FusedIterator>() {}
+        assert_send_sync::<ProgressIter<std::ops::Range<usize>>>();
+        assert_send_sync::<ProgressReader<Cursor<Vec<u8>>>>();
+        assert_send_sync::<ProgressWriter<Vec<u8>>>();
+        assert_fused::<ProgressIter<std::ops::Range<usize>>>();
     }
 }

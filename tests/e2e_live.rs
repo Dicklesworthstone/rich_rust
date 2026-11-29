@@ -100,6 +100,84 @@ fn test_progress_pipe_emits_one_final_snapshot_and_no_refresh_flood() {
 }
 
 #[test]
+fn test_progress_custom_columns_follow_live_reconfiguration_and_pipe_completion() {
+    for interactive in [false, true] {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(interactive)
+            .width(60)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let progress = Progress::with_options(
+            console,
+            LiveOptions {
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .with_columns(vec![
+            Arc::new(DescriptionColumn),
+            Arc::new(TaskFieldColumn::new("phase")),
+        ]);
+        let id = progress.add_task("transfer", Some(3));
+        progress.set_field(id, "phase", "queued").unwrap();
+        progress.start().unwrap();
+        if interactive {
+            assert!(buffer.contents().contains("queued"));
+        } else {
+            assert!(buffer.contents().is_empty());
+        }
+        progress.set_columns(vec![
+            Arc::new(DescriptionColumn),
+            Arc::new(MofNCompleteColumn),
+            Arc::new(TaskFieldColumn::new("phase")),
+        ]);
+        let worker = progress.clone();
+        worker.set_field(id, "phase", "complete").unwrap();
+        let mut writer = worker.wrap_write(Vec::new(), id).unwrap();
+        writer.write_all(b"abc").unwrap();
+        assert_eq!(writer.get_ref(), b"abc");
+        drop(writer);
+        drop(worker);
+        buffer.clear();
+        progress.refresh().unwrap();
+        if interactive {
+            let output = buffer.contents();
+            assert!(
+                output.contains("3/3") && output.contains("complete"),
+                "{output:?}"
+            );
+            assert!(!output.contains("queued"));
+        } else {
+            assert!(
+                buffer.contents().is_empty(),
+                "pipes must not emit refresh output"
+            );
+        }
+        progress.stop().unwrap();
+        let output = buffer.contents();
+        if !interactive {
+            assert_eq!(output.matches("transfer").count(), 1);
+            assert!(
+                output.contains("3/3") && output.contains("complete"),
+                "{output:?}"
+            );
+            assert!(!output.contains('\u{1b}'));
+        }
+        progress.stop().unwrap();
+        drop(progress);
+        assert_eq!(
+            buffer.contents(),
+            output,
+            "custom final output must be emitted once"
+        );
+    }
+}
+
+#[test]
 fn test_progress_clone_drop_keeps_display_and_final_drop_restores_cursor() {
     let buffer = SharedBuffer::new();
     let console = Console::builder()

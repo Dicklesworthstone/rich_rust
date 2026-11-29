@@ -6,15 +6,47 @@ This directory contains **fixture-based conformance tests** that compare `rich_r
 
 Behavioral regressions also live alongside the implementation and in the E2E
 tests. The layout allocator, wrapped tree guides, and responsive padding/alignment
-include expectations checked against Python Rich 13.9.4. Nested Markdown tests
-exercise container order, hanging indents, width bounds, and styled content using
-the Rust renderer's existing visual conventions. Tree measurement and Columns
-packing regressions exercise owned/borrowed labels, visible width accounting,
-multiline cells, and narrow reflow. Progress tests verify the Rust task API,
-custom snapshot-based columns, fields, concurrent updates, clock behavior, and
-Live lifecycle. Adapter regressions exercise consumed-item counts, partial and
-failed I/O, interruptions, task removal, and counter overflow. These tests do not
-establish complete Python Rich parity for those feature families.
+include expectations checked against Python Rich 13.9.4. Additional composition
+reference cases use [Python Rich 13.9.4, commit `43d3b047`](https://github.com/Textualize/rich/tree/43d3b04725ab9731727fb1126e35980c62f32377):
+
+- `src/renderables/tree.rs`: `test_tree_nested_renderables_match_python_reference_on_resize`
+  records Tree → Panel → Table output at widths 14, 18, and 24;
+  `test_tree_distinguishes_empty_renderables_from_blank_rows` records empty and
+  explicit blank-label behavior.
+- `src/renderables/columns.rs`: `multiline_cells_match_python_rich_reference`,
+  `column_order_matches_python_rich_for_incomplete_final_rows`, and
+  `panels_match_python_rich_when_resized_and_can_be_borrowed` provide exact
+  expectations for multiline entries, ordering, and panels at widths 18 and 22.
+  Other regressions exercise active-console forwarding, styles, width/height
+  bounds, and measured packing. Unmeasured entries require an explicit column
+  count for side-by-side placement; `equal_width(true).expand(true)` spacing
+  retains the established Rust behavior.
+
+Tree measurement regressions in `src/renderables/tree.rs` exercise borrowed
+labels, visible guide/icon widths, hidden nodes, and measurement without rendering.
+`test_measured_trees_pack_automatically_in_columns_and_reflow` checks narrow
+reflow. `column_first_packing_reconsiders_wide_items_grouped_into_one_column` in
+`src/renderables/columns.rs` checks that unequal-width entries regroup into a
+valid two-column fit after a wider grouping fails.
+
+Nested Markdown tests exercise container order, hanging indents, width bounds,
+and styled content using the Rust renderer's existing visual conventions.
+Progress regressions in `src/renderables/progress/column.rs` exercise frozen
+snapshots, unlocked callbacks, styled fields, and shared column allocations;
+`tests/e2e_live.rs` covers custom-column reconfiguration and final pipe output.
+Other Progress tests cover clock behavior and concurrent updates.
+`src/renderables/progress/tracking.rs` exercises consumed items, short transfers,
+buffered/vectored I/O, seeks, errors, interruptions, task removal, counter overflow,
+and concurrent accounting. Tracking counts consumed items or transferred bytes,
+not processed items or durable writes. Unknown-total tasks created by `track`
+finish at first exhaustion and the iterator stays fused; exhausting `track_task`
+does not finalize a shared task. Unknown-total tasks used for I/O or attached
+iteration require an explicit `finish_task`. The regressions
+`unknown_iterator_becomes_fused_after_first_exhaustion`,
+`exhausting_one_attached_iterator_does_not_finish_other_producers`, and
+`unknown_reader_stays_open_after_eof_and_empty_buffers` distinguish these cases.
+These tests specify the Rust task API and do not establish complete Python Rich
+API/output parity.
 
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.

@@ -467,11 +467,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Task snapshots expose counts, active elapsed time, speed, and estimated remaining
 time. Tasks can be paused, resumed, hidden, reset, or removed. Dropping a worker
 handle leaves the shared display running; dropping the last handle stops it.
-By default, files and pipes receive one final snapshot on stop. Use `set_columns`
-with `ProgressColumn` implementations to choose a layout; built-in columns cover
-bars, descriptions, counts, percentages, spinners, elapsed/remaining time, and
-transfer statistics. `set_field` attaches plain or styled values for a
-`TaskFieldColumn`. Column callbacks receive snapshots without holding task locks.
+By default, files and pipes receive one final snapshot on stop. Custom progress
+columns use the same immutable task snapshot and share column widths across all
+visible tasks. Built-in columns include descriptions, bars, spinners,
+percentages, counts, elapsed/remaining time, file sizes, and transfer rates.
+
+### Custom Columns and Tracking
+
+Use `with_columns` to choose a display, `set_field` for plain or styled task
+metadata, and `track` to count iterator items automatically:
+
+```rust
+use std::sync::Arc;
+use rich_rust::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let progress = Progress::new(Console::new().shared()).with_columns(vec![
+        Arc::new(DescriptionColumn),
+        Arc::new(BarColumn::new()),
+        Arc::new(MofNCompleteColumn),
+        Arc::new(TaskFieldColumn::new("file")),
+    ]);
+    let mut items = progress.track(["main.rs", "lib.rs"], "Reading entries");
+    let task = items.task_id();
+    progress.start()?;
+    for name in items.by_ref() {
+        progress.set_field(task, "file", Text::styled(name, Style::new().bold()))?;
+    }
+    if let Some(error) = items.tracking_error() {
+        return Err(error.into());
+    }
+    progress.stop()?;
+    Ok(())
+}
+```
+
+`ProgressColumn::with_table_column` sets width, alignment, and wrapping. Implement
+`ProgressColumn` or pass a `Fn(&TaskSnapshot) -> Text` closure for custom cells.
+Use `set_columns` to replace a running display's column configuration.
+Callbacks run outside the task lock and should only render their snapshot;
+they must not call display lifecycle methods such as `start`, `stop`, or `refresh`.
+Fields retain styles and hyperlinks, remain literal text, and survive task reset.
 
 ### Iterator and I/O Tracking
 
@@ -493,6 +529,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reader = progress.wrap_read(Cursor::new(b"payload"), read_task)?;
     let mut writer = progress.wrap_write(Vec::new(), write_task)?;
     io::copy(&mut reader, &mut writer)?;
+    assert!(reader.tracking_error().is_none());
+    assert!(writer.tracking_error().is_none());
     assert_eq!(writer.into_inner(), b"payload");
 
     progress.stop()?;
@@ -502,37 +540,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `track` infers a total only from an exact size hint. It counts items as they are
 consumed, before the loop body processes them; dropping it early preserves
-partial progress. `track_task` attaches to an existing task and leaves its total
-and timing unchanged, allowing several producers to share one task.
+partial progress. Its `ProgressIterator` adapter (also named `ProgressIter`) is
+fused: the first exhaustion stops further polling, and a task created with an
+unknown total is finished using the consumed count. `track_task` attaches to an
+existing task without resetting its total, count, or timing configuration.
+Exhausting one attached iterator does not finalize that shared task; call
+`finish_task` when all producers have completed an unknown-total task.
 
-`wrap_read` and `wrap_write` count successful bytes, including partial transfers
-before an error. Empty operations, errors, and flushes add no bytes. Task removal
-or counter overflow is exposed by `tracking_error()` without changing the
-underlying I/O result. Unknown-total I/O and shared iterator tasks are completed
-explicitly with `finish_task` when the application knows the operation succeeded.
+`track_read` and `track_write` create byte-counting tasks; `wrap_read` and
+`wrap_write` attach to existing tasks. They count bytes read or accepted by the
+writer, including successful partial transfers before a later error. These
+counts do not imply durable storage. Empty operations, errors, and flushes add
+no bytes. Readers also support `BufRead` when the source does: `fill_buf` peeks
+without counting, and `consume` counts the observed bytes. Readers and writers
+forward `Seek` without counting changes of position.
+
+Unknown-total I/O tasks remain open after EOF, flush, or drop; call `finish_task`
+when the application knows the complete operation succeeded. Task removal or
+counter overflow is exposed by `tracking_error()` without discarding iterator
+items or changing underlying I/O results. Adapters do not start or stop the display.
 
 ### Trees
 
 ```rust
-let tree = Tree::new(
-    TreeNode::new("Root")
-        .child(TreeNode::new("A long label that wraps at the console width"))
-        .child(TreeNode::new("Child 2\nAdditional detail")),
-);
+let details = Panel::from_text("Ready\nWaiting for work");
+let tree = Tree::with_label("Root")
+    .child(TreeNode::new("A long label that wraps at the console width"))
+    .child(TreeNode::from_renderable(&details));
 console.print_renderable(&tree);
 ```
 
-Tree labels wrap within their allotted width, retaining styles, hyperlinks, and
-ancestor guides on continuation lines. `tree.render_with_width(width)` provides
-the same bounded rendering when working directly with segments. Use
-`TreeNode::from_renderable` or `Tree::from_renderable` for nested panels, tables,
-or other renderables. `from_measurable` preserves a child's natural width without
-rendering it during measurement; both owned and borrowed children are supported.
+Text labels wrap within their allotted width, retaining styles, hyperlinks, and
+ancestor guides on continuation lines. `TreeNode::from_renderable` and
+`Tree::from_renderable` accept owned or borrowed renderables, including panels
+and tables, and render them using the enclosing console and available width.
+`tree.render_with_width(width)` provides bounded rendering with a default console
+when working directly with segments.
 
-`Columns::push` composes arbitrary renderables and preserves their multiline
-content. `push_measurable(&tree)` uses the tree's visible guides, icons, and labels
-to choose a natural width and reflow as the terminal narrows. Column-first and
-right-to-left layouts are supported.
+`TreeNode::from_measurable` and `Tree::from_measurable` also retain a child's
+`RichMeasure` implementation. Tree measurement accounts for visible guides,
+icons, and labels without rendering children. Use `Columns::push_measurable(&tree)`
+to preserve that natural width and reflow the tree as the terminal narrows.
+
+`TreeNode::label()` now returns `Option<&Text>`: text labels return `Some`, and
+renderable labels return `None`. Callers inspecting a label should handle both.
+
+### Columns of Renderables
+
+```rust
+let cards = Columns::from_renderables([
+    Panel::from_text("Build\nready"),
+    Panel::from_text("Upload\nwaiting"),
+])
+.column_count(2)
+.gutter(2);
+console.print_renderable(&cards);
+```
+
+Columns preserve multiline cells and render owned or borrowed children at their
+allocated width. Use `push` to mix renderable types, `column_first(true)` to fill
+down columns, or `right_to_left(true)` to reverse their visual order. Unmeasured
+renderables conservatively use the available width: set `column_count` for
+side-by-side placement, or use `push_measurable` with a `RichMeasure` implementation
+for automatic packing. Packing reevaluates unequal-width groups as the available
+width changes. The existing `equal_width(true).expand(true)` spacing follows this
+crate's established behavior; complete Python Rich layout parity is not claimed.
 
 ### Responsive Padding and Alignment
 
@@ -800,10 +872,12 @@ src/
 See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for detailed behavior notes.
 
 **Implemented**
+
 - Markup (`[bold red]text[/]`), styles, colors, hyperlinks
 - Tables, panels, rules, trees, columns, padding, alignment
+- Owned/borrowed renderable Tree labels and Columns entries, with multiline layout
 - Terminal control renderable (`Control`) + control-code helpers
-- Progress bars, spinners, and shared multi-task progress displays (`Progress`)
+- Progress bars, spinners, shared tasks, custom columns/fields, and iterator/I/O tracking
 - Live updating / dynamic refresh (`Live`)
 - Layout engine (`Layout`) with bounded integer allocation during narrow resizes
 - Logging handler integration (`RichLogger`)
@@ -815,7 +889,9 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Unicode width handling + auto color downgrade
 
 **Notes**
+
 - rich_rust is output-focused, but it also includes small, pragmatic interactive helpers (prompts, pager, status) for common CLI workflows.
+- These capabilities do not imply complete Python Rich API or output parity. The matrix records covered reference cases and remaining limitations, including Columns measurement and spacing differences.
 
 ---
 

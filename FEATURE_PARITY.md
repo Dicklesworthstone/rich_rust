@@ -59,10 +59,10 @@ This document is the source of truth. If code or docs change, update this file, 
 | Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | E2E and golden tests cover tables. Grid and row tests cover implicit columns, ragged rows, styled cells, collapsed gutters, expansion, multiline alignment, and no-wrap overflow. Nested renderables receive the column width and the active console. Tests cover resizing, blank lines, style spans, and nested tables. |
 | Panel | Panels with titles, subtitles, and nested renderables | Implemented | `src/renderables/panel.rs` | `tests/e2e_panel.rs` covers rendering children at the available interior width and height through the enclosing console. |
 | Rule | Horizontal rules | Implemented | `src/renderables/rule.rs` | E2E + golden tests |
-| Tree | Hierarchical trees | Implemented | `src/renderables/tree.rs` | Owned/borrowed renderable labels retain active-console rendering, multiline guides, styles, icons, collapse and depth limits. `RichMeasure` and `from_measurable` preserve natural widths for automatic composition without speculative rendering. Inline regressions cover borrowed labels, hidden nodes, width bounds, and Columns reflow; existing text-wrapping expectations include Python Rich 13.9.4 references. |
+| Tree | Hierarchical trees | Implemented | `src/renderables/tree.rs` | `TreeNode::from_renderable` and `Tree::from_renderable` accept owned or borrowed labels and forward the active console and allocated width. `RichMeasure` and `from_measurable` retain natural widths without speculative rendering. Inline regressions exercise multiline guides, styles, links, icons, collapse/depth limits, empty labels, height bounds, and Columns reflow. `test_tree_nested_renderables_match_python_reference_on_resize` includes Python Rich 13.9.4 expectations at widths 14, 18, and 24. Complete upstream Tree API parity is not claimed. |
 | Progress | Progress bars + spinners | Implemented | `src/renderables/progress.rs` | E2E + golden tests |
-| Progress | Multi-task progress manager | Implemented | `Progress`, `TaskId`, `TaskOptions`, `TaskSnapshot`, `ProgressColumn` | Shared worker handles, atomic counts, timing snapshots, configurable columns, styled task fields, Live integration, iterator tracking, and byte-counting Read/Write adapters. Inline regressions exercise partial/error I/O, early iterator exits, unknown totals, task removal, counter overflow, and concurrent adapters; E2E/thread-safety tests cover lifecycle and pipe output. Counts represent consumed items or accepted bytes, not successful application work or durable storage. These Rust APIs do not establish complete Python Progress API parity. |
-| Columns | Multi-column layout | Implemented | `src/renderables/columns.rs` | Owned/borrowed renderables and explicit measured children receive the active console and allocated widths. Multiline cells, styles, blank lines, alignment, automatic packing, column-first ordering, and right-to-left presentation have inline coverage. Regression cases include regrouping unequal-width entries into a valid two-column fit. |
+| Progress | Multi-task progress manager | Implemented | `src/renderables/progress.rs`, `src/renderables/progress/{column,tracking}.rs` | Shared task state, atomic counts, timing, visibility, Live lifecycle, configurable `ProgressColumn` cells, styled `Text` fields, iterator tracking, and Read/Write adapters. Inline regressions exercise frozen snapshots, unlocked callbacks, shared widths, partial/error I/O, early iterator exits, unknown totals, task removal, counter overflow, and concurrent accounting. E2E/thread-safety tests cover lifecycle, custom-column reconfiguration, and final pipe output. These Rust APIs do not establish complete Python Progress API/output parity. |
+| Columns | Multi-column layout | Implemented | `src/renderables/columns.rs` | Owned/borrowed renderables and measured children receive the active console and allocated widths. Multiline cells, styles, blank lines, alignment, column-first order, and right-to-left order are supported. Reference cases include Python Rich 13.9.4 multiline text, incomplete rows, and panels at widths 18 and 22. Packing regressions include regrouping unequal-width entries into a valid two-column fit. `push_measurable` uses `RichMeasure`; unmeasured entries use the available width, so set `column_count` for side-by-side placement. Equal-width expanded spacing retains Rust behavior and is not full Python layout parity. |
 | Emoji | Emoji renderable | Implemented | `src/renderables/emoji.rs` | Unit tests |
 | Padding | Padding | Implemented | `src/renderables/padding.rs` | Golden tests and inline responsive-composition tests. `Padding::from_renderable` accepts owned/borrowed children, forwards the active console and reduced dimensions, and preserves styles and explicit blank rows. |
 | Align | Alignment | Implemented | `src/renderables/align.rs` | Golden and inline tests cover responsive child rendering, multiline block alignment, vertical placement, optional fill, and explicit size bounds. |
@@ -75,6 +75,30 @@ This document is the source of truth. If code or docs change, update this file, 
 | JSON | JSON pretty-print | Implemented | `src/renderables/json.rs` (feature `json`) | Python fixture conformance covers `json/basic`, `json/nested`, `json/compact_indent_none`, `json/indent_tab`, `json/bools_null`, `json/ensure_ascii`. Supports Python Rich compatible options: `indent: None|int|str`, `sort_keys`, `ensure_ascii`, `highlight`, plus `from_data` constructor parity. |
 
 ---
+
+Tree and Columns render children with the enclosing console after allocating
+guides, gutters, and padding. Explicit height limits clip the resulting flow;
+labels and cells retain their natural heights. Their regression cases preserve
+blank lines, styles, hyperlinks, and responsive nested panels/tables.
+
+Progress columns render immutable `TaskSnapshot`s outside the task lock. Fields
+are a `BTreeMap<String, Text>` and retain literal text, spans, and hyperlinks;
+resetting a task preserves them. Built-in columns cover descriptions, bars,
+spinners, percentages, counts, elapsed/remaining time, file sizes, and transfer
+rates. `ProgressColumn::with_table_column` configures layout, and closures
+`Fn(&TaskSnapshot) -> Text` can supply application-specific cells.
+
+Tracking adapters count yielded iterator items and bytes actually read or
+accepted by a writer. They do not measure successful item processing or durable
+storage. `track` creates a fused `ProgressIterator` (also named `ProgressIter`):
+on first exhaustion, its unknown total becomes the consumed count and the task
+finishes. Exhausting `track_task` never finalizes a shared task. Unknown-total
+I/O tasks remain open after EOF, flush, or drop; the application calls
+`finish_task` when the complete operation succeeds. Buffered consumption counts
+observed bytes, while peeks and seeks add no progress. Bookkeeping failures are
+exposed through `tracking_error()` without discarding items or replacing
+successful I/O results. These semantics are exercised in
+`src/renderables/progress/tracking.rs`, separately from Python output conformance.
 
 Markdown's nested quote/list regressions in `tests/e2e_markdown.rs` cover restored
 outer quote context, ordered marker widths, styled links, and available-width

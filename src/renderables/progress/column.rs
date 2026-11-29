@@ -47,7 +47,9 @@ pub trait ProgressColumn: Send + Sync {
 
     /// Configure this column's width, ratio, style, alignment, and overflow.
     fn table_column(&self) -> Column {
-        Column::default().no_wrap().overflow(OverflowMethod::Ellipsis)
+        Column::default()
+            .no_wrap()
+            .overflow(OverflowMethod::Ellipsis)
     }
 
     /// Override table layout without implementing a new column type.
@@ -106,12 +108,18 @@ pub struct TaskProgressColumn;
 impl ProgressColumn for TaskProgressColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
         task.total
-            .map_or_else(|| "--%".to_string(), |_| format!("{:3.0}%", task.percentage()))
+            .map_or_else(
+                || "--%".to_string(),
+                |_| format!("{:3.0}%", task.percentage()),
+            )
             .into()
     }
 
     fn table_column(&self) -> Column {
-        Column::default().width(4).no_wrap().justify(JustifyMethod::Right)
+        Column::default()
+            .width(4)
+            .no_wrap()
+            .justify(JustifyMethod::Right)
     }
 }
 
@@ -121,7 +129,9 @@ pub struct MofNCompleteColumn;
 
 impl ProgressColumn for MofNCompleteColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
-        let total = task.total.map_or_else(|| "?".to_string(), |total| total.to_string());
+        let total = task
+            .total
+            .map_or_else(|| "?".to_string(), |total| total.to_string());
         format!("{}/{total}", task.completed).into()
     }
 
@@ -156,7 +166,11 @@ impl TaskFieldColumn {
 
 impl ProgressColumn for TaskFieldColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
-        task.fields.get(&self.name).unwrap_or(&self.fallback).clone().into()
+        task.fields
+            .get(&self.name)
+            .unwrap_or(&self.fallback)
+            .clone()
+            .into()
     }
 }
 
@@ -177,7 +191,9 @@ impl BarColumn {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            bar: ProgressBar::new().show_brackets(false).show_percentage(false),
+            bar: ProgressBar::new()
+                .show_brackets(false)
+                .show_percentage(false),
         }
     }
 
@@ -204,7 +220,10 @@ struct TaskBar(ProgressBar);
 
 impl Renderable for TaskBar {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.0.clone().width(options.max_width).render(options.max_width)
+        self.0
+            .clone()
+            .width(options.max_width)
+            .render(options.max_width)
     }
 }
 
@@ -273,7 +292,9 @@ pub struct TimeElapsedColumn;
 
 impl ProgressColumn for TimeElapsedColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
-        task.elapsed.map_or_else(|| "--".to_string(), ProgressBar::format_duration).into()
+        task.elapsed
+            .map_or_else(|| "--".to_string(), ProgressBar::format_duration)
+            .into()
     }
 }
 
@@ -283,13 +304,17 @@ pub struct TimeRemainingColumn;
 
 impl ProgressColumn for TimeRemainingColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
-        task.time_remaining.map_or_else(
-            || "--".to_string(),
-            |remaining| {
-                let seconds = remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos() > 0));
-                ProgressBar::format_duration(Duration::from_secs(seconds))
-            },
-        ).into()
+        task.time_remaining
+            .map_or_else(
+                || "--".to_string(),
+                |remaining| {
+                    let seconds = remaining
+                        .as_secs()
+                        .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                    ProgressBar::format_duration(Duration::from_secs(seconds))
+                },
+            )
+            .into()
     }
 }
 
@@ -343,13 +368,18 @@ impl ProgressColumn for TransferSpeedColumn {
 mod tests {
     use super::*;
     use crate::cells::cell_len;
-    use crate::renderables::progress::{Progress, ProgressError, ProgressTask, TaskId, TaskOptions};
+    use crate::renderables::progress::{
+        Progress, ProgressError, ProgressTask, TaskId, TaskOptions,
+    };
     use crate::style::Attributes;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     fn plain(segments: &[Segment<'_>]) -> String {
-        segments.iter().map(|segment| segment.text.as_ref()).collect()
+        segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect()
     }
 
     fn text_cell(column: &dyn ProgressColumn, task: &TaskSnapshot) -> Text {
@@ -363,32 +393,67 @@ mod tests {
     fn fields_are_isolated_atomic_and_retained_on_reset() {
         let progress = Progress::new(Console::new().shared());
         let id = progress.add_task("download", Some(10));
-        let filename = Text::styled("archive.zip", Style::new().bold().link("https://example.com"));
-        progress.set_field(id, "filename", filename.clone()).unwrap();
-        progress.update_fields(id, [
-            ("phase".to_string(), Text::new("queued")),
-            ("host".to_string(), Text::new("localhost")),
-        ]).unwrap();
+        let filename = Text::styled(
+            "archive.zip",
+            Style::new().bold().link("https://example.com"),
+        );
+        progress
+            .set_field(id, "filename", filename.clone())
+            .unwrap();
+        progress
+            .update_fields(
+                id,
+                [
+                    ("phase".to_string(), Text::new("queued")),
+                    ("host".to_string(), Text::new("localhost")),
+                ],
+            )
+            .unwrap();
         let mut snapshot = progress.task(id).unwrap();
-        snapshot.fields.get_mut("filename").unwrap().append(" changed");
-        assert_eq!(progress.task(id).unwrap().fields["filename"].plain(), "archive.zip");
+        snapshot
+            .fields
+            .get_mut("filename")
+            .unwrap()
+            .append(" changed");
+        assert_eq!(
+            progress.task(id).unwrap().fields["filename"].plain(),
+            "archive.zip"
+        );
         progress.advance(id, 3).unwrap();
         progress.reset(id).unwrap();
         let reset = progress.task(id).unwrap();
         assert_eq!(reset.completed, 0);
         assert_eq!(reset.fields.len(), 3);
         assert_eq!(reset.fields["filename"].style(), filename.style());
-        progress.reset_with_options(id, TaskOptions { start: false, ..TaskOptions::default() }).unwrap();
+        progress
+            .reset_with_options(
+                id,
+                TaskOptions {
+                    start: false,
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
         assert_eq!(progress.task(id).unwrap().fields["phase"].plain(), "queued");
-        assert_eq!(progress.remove_field(id, "host").unwrap().unwrap().plain(), "localhost");
+        assert_eq!(
+            progress.remove_field(id, "host").unwrap().unwrap().plain(),
+            "localhost"
+        );
         assert!(progress.remove_field(id, "missing").unwrap().is_none());
         progress.remove_task(id).unwrap();
-        assert_eq!(progress.set_field(id, "phase", "done"), Err(ProgressError::UnknownTask(id)));
+        assert_eq!(
+            progress.set_field(id, "phase", "done"),
+            Err(ProgressError::UnknownTask(id))
+        );
     }
 
     #[test]
     fn custom_columns_share_widths_preserve_styles_and_resize() {
-        let console = Console::builder().width(60).force_terminal(false).build().shared();
+        let console = Console::builder()
+            .width(60)
+            .force_terminal(false)
+            .build()
+            .shared();
         let progress = Progress::new(Arc::clone(&console)).with_columns(vec![
             Arc::new(DescriptionColumn.with_table_column(Column::default().width(8).no_wrap())),
             Arc::new(BarColumn::new().bar_style(BarStyle::Ascii)),
@@ -399,55 +464,113 @@ mod tests {
         let second = progress.add_task("worker", Some(100));
         progress.update(first, 9).unwrap();
         progress.update(second, 75).unwrap();
-        progress.set_field(first, "file", Text::styled("alpha", Style::new().bold().link("https://example.com/alpha"))).unwrap();
+        progress
+            .set_field(
+                first,
+                "file",
+                Text::styled(
+                    "alpha",
+                    Style::new().bold().link("https://example.com/alpha"),
+                ),
+            )
+            .unwrap();
         progress.set_field(second, "file", "[literal]").unwrap();
         for width in [40, 60, 32, 48] {
-            let segments = Renderable::render(&progress, &console, &console.options().update_width(width));
+            let segments =
+                Renderable::render(&progress, &console, &console.options().update_width(width));
             let output = plain(&segments);
             let lines: Vec<_> = output.lines().collect();
             assert_eq!(lines.len(), 2, "{output:?}");
-            assert!(lines.iter().all(|line| cell_len(line) <= width), "{output:?}");
-            assert!(lines[0].contains("9/100") && lines[1].contains("75/100"), "{output:?}");
+            assert!(
+                lines.iter().all(|line| cell_len(line) <= width),
+                "{output:?}"
+            );
+            assert!(
+                lines[0].contains("9/100") && lines[1].contains("75/100"),
+                "{output:?}"
+            );
             let first_suffix = &lines[0][..lines[0].find("9/100").unwrap()];
             let second_suffix = &lines[1][..lines[1].find("75/100").unwrap()];
             assert_eq!(cell_len(first_suffix) + 5, cell_len(second_suffix) + 6);
-            assert!(segments.iter().any(|segment| segment.text.contains("alpha") && segment.style.as_ref().is_some_and(|style| style.attributes.contains(Attributes::BOLD) && style.link.as_deref() == Some("https://example.com/alpha"))));
+            assert!(segments.iter().any(|segment| {
+                segment.text.contains("alpha")
+                    && segment.style.as_ref().is_some_and(|style| {
+                        style.attributes.contains(Attributes::BOLD)
+                            && style.link.as_deref() == Some("https://example.com/alpha")
+                    })
+            }));
             assert!(output.contains("[literal]"), "fields must not parse markup");
         }
-        assert_eq!(progress.task(first).unwrap().completed, 9, "rendering cannot advance work");
+        assert_eq!(
+            progress.task(first).unwrap().completed,
+            9,
+            "rendering cannot advance work"
+        );
         progress.set_visible(second, false).unwrap();
         let output = plain(&Renderable::render(&progress, &console, &console.options()));
         assert_eq!(output.lines().count(), 1);
         progress.set_columns(Vec::new());
-        assert!(Renderable::render(&progress, &console, &console.options()).is_empty());
+        assert_eq!(
+            Renderable::render(&progress, &console, &console.options()),
+            Vec::<Segment<'_>>::new()
+        );
         progress.reset_columns();
-        assert!(plain(&Renderable::render(&progress, &console, &console.options())).contains("9/100"));
+        assert!(
+            plain(&Renderable::render(&progress, &console, &console.options())).contains("9/100")
+        );
     }
 
     #[test]
     fn custom_columns_obey_tiny_widths_and_explicit_heights() {
-        let console = Console::builder().width(40).force_terminal(false).build().shared();
+        let console = Console::builder()
+            .width(40)
+            .force_terminal(false)
+            .build()
+            .shared();
         let progress = Progress::new(Arc::clone(&console)).with_columns(vec![
-            Arc::new(DescriptionColumn), Arc::new(BarColumn::new()), Arc::new(TaskProgressColumn),
+            Arc::new(DescriptionColumn),
+            Arc::new(BarColumn::new()),
+            Arc::new(TaskProgressColumn),
         ]);
         progress.add_task("界界 long work\nsecond line", Some(10));
         progress.add_task("waiting", None);
         for width in 0..=40 {
             let options = console.options().update_width(width);
             let output = plain(&Renderable::render(&progress, &console, &options));
-            assert!(output.lines().all(|line| cell_len(line) <= width), "width={width}: {output:?}");
+            assert!(
+                output.lines().all(|line| cell_len(line) <= width),
+                "width={width}: {output:?}"
+            );
         }
         let mut options = console.options();
         options.height = Some(1);
-        assert_eq!(plain(&Renderable::render(&progress, &console, &options)).lines().count(), 1);
+        assert_eq!(
+            plain(&Renderable::render(&progress, &console, &options))
+                .lines()
+                .count(),
+            1
+        );
         options.height = Some(20);
         options.max_height = 1;
-        assert_eq!(plain(&Renderable::render(&progress, &console, &options)).lines().count(), 1);
+        assert_eq!(
+            plain(&Renderable::render(&progress, &console, &options))
+                .lines()
+                .count(),
+            1
+        );
         options.height = None;
-        assert!(plain(&Renderable::render(&progress, &console, &options)).lines().count() > 1,
-            "viewport height alone must not clip scrolling output");
+        assert!(
+            plain(&Renderable::render(&progress, &console, &options))
+                .lines()
+                .count()
+                > 1,
+            "viewport height alone must not clip scrolling output"
+        );
         options.height = Some(0);
-        assert!(Renderable::render(&progress, &console, &options).is_empty());
+        assert_eq!(
+            Renderable::render(&progress, &console, &options),
+            Vec::<Segment<'_>>::new()
+        );
     }
 
     #[test]
@@ -460,70 +583,142 @@ mod tests {
             Arc::new(move |snapshot: &TaskSnapshot| {
                 // A lock regression here deadlocks: column callbacks may read
                 // live state even though their output uses the frozen snapshot.
-                let handle = Progress { inner: weak.upgrade().unwrap() };
+                let handle = Progress {
+                    inner: weak.upgrade().unwrap(),
+                };
                 handle.set_field(snapshot.id, "phase", "after").unwrap();
                 snapshot.fields["phase"].clone()
             }),
             Arc::new(TaskFieldColumn::new("phase")),
         ]);
-        let output = plain(&Renderable::render(&progress, progress.console(), &progress.console().options()));
-        assert_eq!(output.split_whitespace().collect::<Vec<_>>(), ["before", "before"]);
+        let output = plain(&Renderable::render(
+            &progress,
+            progress.console(),
+            &progress.console().options(),
+        ));
+        assert_eq!(
+            output.split_whitespace().collect::<Vec<_>>(),
+            ["before", "before"]
+        );
         assert_eq!(progress.task(id).unwrap().fields["phase"].plain(), "after");
     }
 
     #[test]
     fn renderable_cells_receive_active_console_and_allocated_width() {
-        struct Probe { console: Arc<Console>, seen: Arc<Mutex<Vec<usize>>> }
+        struct Probe {
+            console: Arc<Console>,
+            seen: Arc<Mutex<Vec<usize>>>,
+        }
         impl Renderable for Probe {
-            fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
                 assert!(std::ptr::eq(console, self.console.as_ref()));
                 self.seen.lock().unwrap().push(options.max_width);
                 vec![Segment::new("content", Some(Style::new().italic()))]
             }
         }
-        struct ProbeColumn { console: Arc<Console>, seen: Arc<Mutex<Vec<usize>>> }
+        struct ProbeColumn {
+            console: Arc<Console>,
+            seen: Arc<Mutex<Vec<usize>>>,
+        }
         impl ProgressColumn for ProbeColumn {
             fn render(&self, _task: &TaskSnapshot) -> TableEntry {
-                TableEntry::renderable(Probe { console: Arc::clone(&self.console), seen: Arc::clone(&self.seen) })
+                TableEntry::renderable(Probe {
+                    console: Arc::clone(&self.console),
+                    seen: Arc::clone(&self.seen),
+                })
             }
-            fn table_column(&self) -> Column { Column::default().width(7) }
+            fn table_column(&self) -> Column {
+                Column::default().width(7)
+            }
         }
         let console = Console::builder().width(30).build().shared();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let progress = Progress::new(Arc::clone(&console)).with_columns(vec![
-            Arc::new(ProbeColumn { console: Arc::clone(&console), seen: Arc::clone(&seen) }),
+            Arc::new(ProbeColumn {
+                console: Arc::clone(&console),
+                seen: Arc::clone(&seen),
+            }),
             Arc::new(BarColumn::new()),
         ]);
         progress.add_task("work", Some(10));
         let segments = Renderable::render(&progress, &console, &console.options());
         assert_eq!(*seen.lock().unwrap(), vec![7]);
-        assert!(segments.iter().any(|segment| segment.text.contains("content") && segment.style.as_ref().is_some_and(|style| style.attributes.contains(Attributes::ITALIC))));
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains("content")
+                && segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::ITALIC))
+        }));
     }
 
     #[test]
     fn builtins_use_live_snapshot_counts_clocks_and_unknown_values() {
         let now = Instant::now();
-        let mut task = ProgressTask::new(TaskId(0), Text::new("work"), TaskOptions { total: Some(10_000), ..TaskOptions::default() }, now);
+        let mut task = ProgressTask::new(
+            TaskId(0),
+            Text::new("work"),
+            TaskOptions {
+                total: Some(10_000),
+                ..TaskOptions::default()
+            },
+            now,
+        );
         task.set_completed(2_000, now + Duration::from_secs(2));
         let snapshot = task.snapshot_at(now + Duration::from_secs(2));
         assert_eq!(text_cell(&TaskProgressColumn, &snapshot).plain(), " 20%");
-        assert_eq!(text_cell(&MofNCompleteColumn, &snapshot).plain(), "2000/10000");
+        assert_eq!(
+            text_cell(&MofNCompleteColumn, &snapshot).plain(),
+            "2000/10000"
+        );
         assert_eq!(text_cell(&TimeElapsedColumn, &snapshot).plain(), "2s");
         assert_eq!(text_cell(&TimeRemainingColumn, &snapshot).plain(), "8s");
-        assert_eq!(text_cell(&FileSizeColumn::default(), &snapshot).plain(), "2.0 kB");
-        assert_eq!(text_cell(&TotalFileSizeColumn::default(), &snapshot).plain(), "10.0 kB");
-        assert_eq!(text_cell(&DownloadColumn::default(), &snapshot).plain(), "2.0/10.0 kB");
-        assert_eq!(text_cell(&TransferSpeedColumn::default(), &snapshot).plain(), "1.0 kB/s");
+        assert_eq!(
+            text_cell(&FileSizeColumn::default(), &snapshot).plain(),
+            "2.0 kB"
+        );
+        assert_eq!(
+            text_cell(&TotalFileSizeColumn::default(), &snapshot).plain(),
+            "10.0 kB"
+        );
+        assert_eq!(
+            text_cell(&DownloadColumn::default(), &snapshot).plain(),
+            "2.0/10.0 kB"
+        );
+        assert_eq!(
+            text_cell(&TransferSpeedColumn::default(), &snapshot).plain(),
+            "1.0 kB/s"
+        );
         let mut unknown = snapshot.clone();
         unknown.total = None;
         unknown.speed = None;
         unknown.time_remaining = None;
         assert_eq!(text_cell(&TaskProgressColumn, &unknown).plain(), "--%");
-        assert_eq!(text_cell(&DownloadColumn::default(), &unknown).plain(), "2.0/? kB");
-        assert_eq!(text_cell(&TotalFileSizeColumn::default(), &unknown).plain(), "?");
-        assert_eq!(text_cell(&TransferSpeedColumn::default(), &unknown).plain(), "?");
+        assert_eq!(
+            text_cell(&DownloadColumn::default(), &unknown).plain(),
+            "2.0/? kB"
+        );
+        assert_eq!(
+            text_cell(&TotalFileSizeColumn::default(), &unknown).plain(),
+            "?"
+        );
+        assert_eq!(
+            text_cell(&TransferSpeedColumn::default(), &unknown).plain(),
+            "?"
+        );
         assert_eq!(text_cell(&TimeRemainingColumn, &unknown).plain(), "--");
-        assert_eq!(text_cell(&TaskFieldColumn::new("missing").fallback("pending"), &unknown).plain(), "pending");
+        assert_eq!(
+            text_cell(
+                &TaskFieldColumn::new("missing").fallback("pending"),
+                &unknown
+            )
+            .plain(),
+            "pending"
+        );
         unknown.time_remaining = Some(Duration::from_millis(1_001));
         assert_eq!(text_cell(&TimeRemainingColumn, &unknown).plain(), "2s");
     }
@@ -531,7 +726,15 @@ mod tests {
     #[test]
     fn spinner_uses_elapsed_clock_and_completion_marker() {
         let now = Instant::now();
-        let mut task = ProgressTask::new(TaskId(0), Text::new("work"), TaskOptions { total: None, ..TaskOptions::default() }, now);
+        let mut task = ProgressTask::new(
+            TaskId(0),
+            Text::new("work"),
+            TaskOptions {
+                total: None,
+                ..TaskOptions::default()
+            },
+            now,
+        );
         let column = SpinnerColumn::new(Spinner::simple().style(Style::new().bold()));
         let first = text_cell(&column, &task.snapshot_at(now));
         let next = text_cell(&column, &task.snapshot_at(now + Duration::from_millis(80)));
@@ -540,9 +743,20 @@ mod tests {
         assert!(next.style().attributes.contains(Attributes::BOLD));
         task.paused = true;
         task.reconcile_clock(now + Duration::from_millis(80));
-        assert_eq!(text_cell(&column, &task.snapshot_at(now + Duration::from_secs(10))).plain(), "/");
+        assert_eq!(
+            text_cell(&column, &task.snapshot_at(now + Duration::from_secs(10))).plain(),
+            "/"
+        );
         task.total = Some(0);
         assert_eq!(text_cell(&column, &task.snapshot_at(now)).plain(), "✓");
-        assert_eq!(text_cell(&SpinnerColumn::new(Spinner::custom(Vec::new())), &ProgressTask::new(TaskId(1), Text::new("empty"), TaskOptions::default(), now).snapshot_at(now)).plain(), " ");
+        assert_eq!(
+            text_cell(
+                &SpinnerColumn::new(Spinner::custom(Vec::new())),
+                &ProgressTask::new(TaskId(1), Text::new("empty"), TaskOptions::default(), now)
+                    .snapshot_at(now)
+            )
+            .plain(),
+            " "
+        );
     }
 }

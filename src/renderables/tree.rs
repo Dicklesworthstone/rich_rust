@@ -614,14 +614,12 @@ impl<'a> Tree<'a> {
                         .as_renderable()
                         .render(state.console, &child_options);
                     let has_segments = !child_segments.is_empty();
-                    let mut lines = split_lines(
-                        child_segments.into_iter().map(Segment::into_owned),
-                    );
+                    let mut lines =
+                        split_lines(child_segments.into_iter().map(Segment::into_owned));
                     // A final newline terminates the preceding row. Earlier
                     // blank rows are actual label content. A child yielding
                     // nothing contributes no row, but may still have children.
-                    if lines.last().is_some_and(Vec::is_empty)
-                        && (lines.len() > 1 || !has_segments)
+                    if lines.last().is_some_and(Vec::is_empty) && (lines.len() > 1 || !has_segments)
                     {
                         lines.pop();
                     }
@@ -1305,10 +1303,7 @@ mod tests {
             (None, "root\n│   └── leaf\n└── last\n"),
             (Some(""), "root\n├── \n│   └── leaf\n└── last\n"),
             (Some("\n"), "root\n├── \n│   └── leaf\n└── last\n"),
-            (
-                Some("\n\n"),
-                "root\n├── \n│   \n│   └── leaf\n└── last\n",
-            ),
+            (Some("\n\n"), "root\n├── \n│   \n│   └── leaf\n└── last\n"),
         ] {
             let tree = Tree::with_label("root")
                 .child(TreeNode::from_renderable(Raw(label)).child(TreeNode::new("leaf")))
@@ -1368,9 +1363,11 @@ mod tests {
     fn test_tree_forwards_remaining_width_and_height_to_borrowed_child() {
         use std::sync::Mutex;
 
+        type RecordedConstraints = (usize, usize, Option<usize>, usize);
+
         struct Allocation<'a> {
             expected_console: &'a Console,
-            seen: Mutex<Vec<(usize, usize, Option<usize>, usize)>>,
+            seen: Mutex<Vec<RecordedConstraints>>,
         }
         impl Renderable for Allocation<'_> {
             fn render<'a>(
@@ -1431,7 +1428,7 @@ mod tests {
                 .collect();
             assert_eq!(actual, if height == 0 { "" } else { "root\n" });
         }
-        assert!(tree.render_with_width(0).is_empty());
+        assert_eq!(tree.render_with_width(0), Vec::<Segment<'_>>::new());
         // The branch consumes the full width, leaving no space for the child.
         let plain: String = tree
             .render_with_width(4)
@@ -1445,7 +1442,7 @@ mod tests {
                 .collapsed(),
         )
         .hide_root();
-        assert!(hidden.render().is_empty());
+        assert_eq!(hidden.render(), Vec::<Segment<'_>>::new());
     }
 
     #[test]
@@ -1464,7 +1461,7 @@ mod tests {
         for width in 0..=24 {
             let segments = tree.render_with_width(width);
             if width == 0 {
-                assert!(segments.is_empty());
+                assert_eq!(segments, Vec::<Segment<'_>>::new());
             }
             for line in split_lines(segments.into_iter()) {
                 assert!(
@@ -1520,9 +1517,11 @@ mod tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        type RecordedMeasurementConstraints = (usize, usize, Option<usize>);
+
         struct Measured<'a> {
             console: &'a Console,
-            measurements: Mutex<Vec<(usize, usize, Option<usize>)>>,
+            measurements: Mutex<Vec<RecordedMeasurementConstraints>>,
             renders: AtomicUsize,
         }
 

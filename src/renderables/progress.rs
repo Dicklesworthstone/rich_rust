@@ -21,12 +21,11 @@ use std::time::{Duration, Instant};
 
 mod column;
 mod tracking;
-pub use tracking::{ProgressIterator, ProgressReader, ProgressWriter};
-
 pub use column::{
     BarColumn, ConfiguredColumn, DescriptionColumn, MofNCompleteColumn, ProgressColumn,
     SpinnerColumn, TaskFieldColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn,
 };
+pub use tracking::{ProgressIter, ProgressIterator, ProgressReader, ProgressWriter};
 
 /// Bar style variants for the progress bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1592,7 +1591,7 @@ impl Renderable for ProgressDisplay {
                 table.add_column(column.table_column());
             }
             for task in self.tasks.iter().filter(|task| task.visible) {
-                table.add_row(crate::renderables::Row::from_entries(
+                table.add_row_entries(crate::renderables::Row::from_entries(
                     columns.iter().map(|column| column.render(task)),
                 ));
             }
@@ -1617,8 +1616,13 @@ impl Renderable for ProgressDisplay {
         if lines.last().is_some_and(Vec::is_empty) {
             lines.pop(); // A final newline terminates the row; it does not add one.
         }
-        lines.into_iter()
-            .take(options.height.map_or(usize::MAX, |height| height.min(options.max_height)))
+        lines
+            .into_iter()
+            .take(
+                options
+                    .height
+                    .map_or(usize::MAX, |height| height.min(options.max_height)),
+            )
             .flat_map(|line| {
                 let mut line =
                     crate::segment::adjust_line_length(line, options.max_width, None, false);
@@ -2605,7 +2609,11 @@ mod tests {
         for (current, total, unit, expected) in cases {
             let column = DownloadColumn::new(current, total).unit(unit);
             assert_eq!(column.render_plain(), expected);
-            let rendered: String = column.render().iter().map(|segment| segment.text.as_ref()).collect();
+            let rendered: String = column
+                .render()
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
             assert_eq!(rendered, expected);
         }
     }
@@ -2631,7 +2639,10 @@ mod tests {
         // total is unknown, with a single suffix after the question mark.
         let column = DownloadColumn::new(1500, 0);
         let segments = column.render_with_total(None);
-        let rendered: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+        let rendered: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
         assert_eq!(rendered, "1.5/? kB");
     }
 
