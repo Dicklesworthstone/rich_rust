@@ -1204,6 +1204,16 @@ fn render_lines(
 
 ---
 
+The Rust string and prepared-Text print paths use the same width-aware Text
+renderer. Ordinary output wraps at the active console width and may scroll
+vertically. A per-print width can narrow the viewport. String tabs use the
+console setting; prepared Text retains its own formatting, tab size, and end
+string. The end string is appended once after rendering. Soft-wrap mode defaults
+to no synthetic wrapping and ignored overflow, while explicit no-wrap/overflow
+options take precedence. Outside soft-wrap mode, explicit cropping clips completed
+lines. Render hooks
+run after formatting, and capture records the segments that are written.
+
 ## 8. Box Characters
 
 > Source: `rich/box.py` (474 lines)

@@ -228,9 +228,9 @@ pub struct PrintOptions {
     pub highlighter: Option<Arc<dyn Highlighter>>,
     /// Override width.
     pub width: Option<usize>,
-    /// Crop output to width.
+    /// Crop rendered lines to the active output width.
     pub crop: bool,
-    /// Soft wrap at width.
+    /// Let the terminal wrap text, disabling automatic word wrapping and cropping.
     pub soft_wrap: bool,
 }
 
@@ -322,14 +322,17 @@ impl PrintOptions {
         self
     }
 
-    /// Crop output to width.
+    /// Crop rendered lines to the active output width.
     #[must_use]
     pub fn with_crop(mut self, crop: bool) -> Self {
         self.crop = crop;
         self
     }
 
-    /// Soft wrap at width.
+    /// Let the terminal wrap text without inserting line breaks or cropping.
+    ///
+    /// Explicit `no_wrap` and overflow options still take precedence over this
+    /// mode's defaults. The `crop` option is disabled in soft-wrap mode.
     #[must_use]
     pub fn with_soft_wrap(mut self, soft_wrap: bool) -> Self {
         self.soft_wrap = soft_wrap;
@@ -774,11 +777,7 @@ impl Console {
 
     /// Print a prepared Text object to a specific writer.
     pub fn print_text_to<W: Write>(&self, writer: &mut W, text: &Text) -> io::Result<()> {
-        let segments: Vec<Segment<'static>> = text
-            .render(&text.end)
-            .into_iter()
-            .map(Segment::into_owned)
-            .collect();
+        let segments = self.render_text_segments(text, &self.options(), &text.end);
         let segments = self.apply_render_hooks(segments);
         self.write_segments_raw(writer, &segments)
     }
@@ -982,6 +981,7 @@ impl Console {
         } else {
             Text::new(content.as_ref())
         };
+        text.tab_size = self.tab_size;
 
         let highlight_enabled = options.highlight.unwrap_or(self.highlight);
         if highlight_enabled {
@@ -998,65 +998,35 @@ impl Console {
         if let Some(no_wrap) = options.no_wrap {
             text.no_wrap = no_wrap;
         }
-        if options.crop {
-            text.overflow = OverflowMethod::Crop;
-        }
-        // soft_wrap enables wrapping by overriding text's no_wrap setting
+        // Soft wrapping leaves line breaks to the terminal. Explicit formatting
+        // options take precedence over the mode's defaults, as in Python Rich.
         if options.soft_wrap {
-            text.no_wrap = false;
+            text.no_wrap = options.no_wrap.unwrap_or(true);
+            text.overflow = options.overflow.unwrap_or(OverflowMethod::Ignore);
         }
 
-        let width = options.width.or_else(|| {
-            if options.justify.is_some()
-                || options.overflow.is_some()
-                || options.no_wrap.is_some()
-                || options.crop
-                || options.soft_wrap
-            {
-                Some(self.width())
-            } else {
-                None
-            }
-        });
-
+        let mut render_options = self.options();
+        if let Some(width) = options.width {
+            render_options = render_options.update_width(width);
+        }
         let end = if options.no_newline { "" } else { &options.end };
-        let mut segments: Vec<Segment<'static>> = if let Some(width) = width {
-            let mut rendered = Vec::new();
-            let lines = if text.no_wrap {
-                text.split_lines()
-            } else {
-                text.wrap(width)
-            };
-            let last_index = lines.len().saturating_sub(1);
-            let justify = match text.justify {
-                JustifyMethod::Default => JustifyMethod::Left,
-                other => other,
-            };
+        let mut segments = self.render_text_segments(&text, &render_options, end);
 
-            for (index, mut line) in lines.into_iter().enumerate() {
-                if text.no_wrap && line.cell_len() > width {
-                    line.truncate(width, line.overflow, false);
+        if options.crop && !options.soft_wrap {
+            let lines = crate::segment::split_lines(segments.into_iter());
+            segments = Vec::new();
+            for (index, line) in lines.into_iter().enumerate() {
+                if index > 0 {
+                    segments.push(Segment::line());
                 }
-
-                if matches!(
-                    justify,
-                    JustifyMethod::Center | JustifyMethod::Right | JustifyMethod::Full
-                ) && line.cell_len() < width
-                {
-                    line.pad(width, justify);
-                }
-
-                let line_end = if index == last_index { end } else { "\n" };
-                rendered.extend(line.render(line_end).into_iter().map(Segment::into_owned));
+                segments.extend(crate::segment::adjust_line_length(
+                    line,
+                    render_options.max_width,
+                    None,
+                    false,
+                ));
             }
-
-            rendered
-        } else {
-            text.render(end)
-                .into_iter()
-                .map(Segment::into_owned)
-                .collect()
-        };
+        }
 
         // Apply any overall style
         if let Some(ref style) = options.style {
@@ -1070,6 +1040,26 @@ impl Console {
             }
         }
 
+        segments
+    }
+
+    fn render_text_segments(
+        &self,
+        text: &Text,
+        options: &ConsoleOptions,
+        end: &str,
+    ) -> Vec<Segment<'static>> {
+        if options.max_width == 0 {
+            return Vec::new();
+        }
+
+        let mut segments: Vec<_> = Renderable::render(text, self, options)
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect();
+        if !end.is_empty() {
+            segments.push(Segment::plain(end.to_owned()));
+        }
         segments
     }
 
@@ -3617,6 +3607,48 @@ mod tests {
     }
 
     // ========== Width Constraint Tests ==========
+
+    #[test]
+    fn test_text_print_paths_apply_hooks_once_after_wrapping() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingHook(Arc<AtomicUsize>);
+
+        impl RenderHook for CountingHook {
+            fn process(
+                &self,
+                _console: &Console,
+                segments: &[Segment<'static>],
+            ) -> Vec<Segment<'static>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let mut output = segments.to_vec();
+                output.push(Segment::plain("<hook>"));
+                output
+            }
+        }
+
+        let console = Console::builder()
+            .width(3)
+            .highlight(false)
+            .force_terminal(false)
+            .build();
+        let calls = Arc::new(AtomicUsize::new(0));
+        console.push_render_hook(Arc::new(CountingHook(Arc::clone(&calls))));
+        console.begin_capture();
+        let mut output = Vec::new();
+        console
+            .print_to(&mut output, "abcdef", &PrintOptions::new())
+            .unwrap();
+        console
+            .print_text_to(&mut output, &Text::new("ghijkl"))
+            .unwrap();
+        let segments = console.end_capture();
+
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output, "abc\ndef\n<hook>ghi\njkl\n<hook>");
+        assert_eq!(Console::segments_to_plain(&segments), output);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn test_print_with_width_constraint() {

@@ -33,7 +33,7 @@ This document is the source of truth. If code or docs change, update this file, 
 
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
-| Console | Console print/render pipeline | Implemented | `src/console.rs` | Extensive unit/e2e tests in `tests/` |
+| Console | Console print/render pipeline | Implemented | `src/console.rs` | String and prepared Text printing share width-aware rendering. Default wrapping, narrower per-print widths, tab settings, terminators, soft-wrap overrides, final cropping, and hooks/capture have regression cases in `tests/e2e_text.rs` and inline Console tests. |
 | Console | Capture output segments | Implemented | `Console::begin_capture/end_capture` | `src/console.rs` tests |
 | Console | Plain text export | Implemented | `Console::export_text*` | `src/console.rs` tests |
 | Style | Style attributes, combine | Implemented | `src/style.rs` | Unit tests + regression tests |

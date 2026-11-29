@@ -304,6 +304,13 @@ console.print_styled("Styled text", Style::new().bold().underline());
 console.print_plain("[brackets] are literal here");
 ```
 
+Ordinary string printing and prepared `Text` wrap at the console's configured
+width. A per-print width may narrow that allocation. String tabs use the
+console's tab size; prepared `Text` keeps its own formatting, tab size, and
+terminator. `PrintOptions::with_soft_wrap(true)` lets the terminal wrap instead;
+explicit overflow and no-wrap options still take precedence. Capture and exports
+retain the formatted output.
+
 ### 3. Create a Table
 
 ```rust

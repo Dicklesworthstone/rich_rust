@@ -13,7 +13,227 @@
 mod common;
 
 use common::init_test_logging;
+use rich_rust::console::PrintOptions;
 use rich_rust::prelude::*;
+
+// =============================================================================
+// Console text rendering
+// =============================================================================
+
+#[test]
+fn e2e_console_default_print_wraps_at_console_width() {
+    let console = Console::builder()
+        .width(4)
+        .height(1)
+        .highlight(false)
+        .file(Box::new(std::io::sink()))
+        .build();
+    console.begin_capture();
+    console.print("abcdefghij");
+    let segments = console.end_capture();
+    let output: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+
+    // The terminal's height is a scrolling viewport, not a limit on print output.
+    assert_eq!(output, "abcd\nefgh\nij\n");
+    assert_eq!(console.export_text("abcdefghij"), output);
+}
+
+#[test]
+fn e2e_console_default_print_wraps_words_and_wide_characters() {
+    let console = Console::builder().width(10).highlight(false).build();
+    assert_eq!(console.export_text("Alpha beta gamma"), "Alpha beta\ngamma\n");
+
+    let console = Console::builder().width(4).highlight(false).build();
+    let output = console.export_text("中文ab中");
+    assert_eq!(output, "中文\nab中\n");
+    assert!(output.lines().all(|line| rich_rust::cells::cell_len(line) <= 4));
+}
+
+#[test]
+fn e2e_console_print_width_cannot_expand_the_viewport() {
+    let console = Console::builder().width(4).highlight(false).build();
+    let options = PrintOptions::new().with_width(40);
+    assert_eq!(
+        console.export_text_with_options("abcdefghij", &options),
+        "abcd\nefgh\nij\n"
+    );
+
+    let options = PrintOptions::new().with_width(2).with_end("!");
+    assert_eq!(
+        console.export_text_with_options("abcde", &options),
+        "ab\ncd\ne!"
+    );
+}
+
+#[test]
+fn e2e_console_zero_width_emits_no_text_or_terminator() {
+    let console = Console::builder().width(0).build();
+    assert_eq!(console.export_text("hidden"), "");
+    let mut output = Vec::new();
+    console.print_text_to(&mut output, &Text::new("hidden")).unwrap();
+    assert!(output.is_empty());
+
+    let console = Console::builder().width(8).build();
+    assert_eq!(
+        console.export_text_with_options("hidden", &PrintOptions::new().with_width(0)),
+        ""
+    );
+}
+
+#[test]
+fn e2e_console_wrapping_preserves_explicit_line_breaks_and_end() {
+    let console = Console::builder().width(3).highlight(false).build();
+    assert_eq!(console.export_text("abcd\n\nef\n"), "abc\nd\n\nef\n\n");
+    assert_eq!(console.export_text(""), "\n");
+    assert_eq!(
+        console.export_text_with_options(
+            "abcdefg",
+            &PrintOptions::new().with_no_newline(true),
+        ),
+        "abc\ndef\ng"
+    );
+}
+
+#[test]
+fn e2e_console_prepared_text_wraps_with_styles_and_its_own_end() {
+    let console = Console::builder()
+        .width(4)
+        .force_terminal(false)
+        .build();
+    let style = Style::new().bold().link("https://example.com");
+    let mut text = Text::new("abcdefghij");
+    text.stylize(2, 8, style.clone());
+    text.end = "!".to_owned();
+
+    console.begin_capture();
+    let mut output = Vec::new();
+    console.print_text_to(&mut output, &text).unwrap();
+    let segments = console.end_capture();
+    assert_eq!(String::from_utf8(output).unwrap(), "abcd\nefgh\nij!");
+    let styled: String = segments
+        .iter()
+        .filter(|segment| segment.style.as_ref() == Some(&style))
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(styled, "cdefgh");
+    assert_eq!(text.plain(), "abcdefghij");
+    assert_eq!(text.spans()[0].start, 2);
+    assert_eq!(text.spans()[0].end, 8);
+}
+
+#[test]
+fn e2e_console_prepared_text_keeps_no_wrap_and_justification() {
+    let console = Console::builder()
+        .width(4)
+        .force_terminal(false)
+        .build();
+    let mut text = Text::new("abcdef");
+    text.no_wrap = true;
+    text.overflow = OverflowMethod::Crop;
+    let mut output = Vec::new();
+    console.print_text_to(&mut output, &text).unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "abcd\n");
+
+    let mut text = Text::new("x");
+    text.justify = JustifyMethod::Right;
+    text.end.clear();
+    let mut output = Vec::new();
+    console.print_text_to(&mut output, &text).unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "   x");
+}
+
+#[test]
+fn e2e_console_expands_tabs_before_wrapping_and_no_wrap_cropping() {
+    let console = Console::builder()
+        .width(5)
+        .tab_size(4)
+        .highlight(false)
+        .build();
+    assert_eq!(console.export_text("a\tb"), "a   b\n");
+    assert_eq!(console.export_text("a\tb\nc\td"), "a   b\nc   d\n");
+
+    let options = PrintOptions::new()
+        .with_width(4)
+        .with_no_wrap(true)
+        .with_overflow(OverflowMethod::Crop);
+    assert_eq!(console.export_text_with_options("a\tb", &options), "a   \n");
+}
+
+#[test]
+fn e2e_console_prepared_text_preserves_its_tab_size() {
+    let console = Console::builder()
+        .width(5)
+        .tab_size(4)
+        .force_terminal(false)
+        .build();
+    let mut text = Text::new("a\tb");
+    text.tab_size = 2;
+    let mut output = Vec::new();
+    console.print_text_to(&mut output, &text).unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "a b\n");
+    assert_eq!(text.plain(), "a\tb");
+}
+
+#[test]
+fn e2e_console_soft_wrap_leaves_line_breaks_to_the_terminal() {
+    let console = Console::builder()
+        .width(4)
+        .tab_size(4)
+        .highlight(false)
+        .build();
+    let options = PrintOptions::new()
+        .with_soft_wrap(true)
+        .with_crop(true)
+        .with_width(2);
+
+    // Rich 13.9.4 Console.print disables wrapping and crop in soft-wrap mode.
+    assert_eq!(
+        console.export_text_with_options("abcdefghij\nklmnop", &options),
+        "abcdefghij\nklmnop\n"
+    );
+    assert_eq!(
+        console.export_text_with_options("a\tb", &options),
+        "a   b\n"
+    );
+}
+
+#[test]
+fn e2e_console_soft_wrap_respects_explicit_formatting_overrides() {
+    let console = Console::builder().width(4).highlight(false).build();
+    let options = PrintOptions::new()
+        .with_soft_wrap(true)
+        .with_overflow(OverflowMethod::Crop);
+    assert_eq!(console.export_text_with_options("abcdef", &options), "abcd\n");
+
+    let options = PrintOptions::new()
+        .with_soft_wrap(true)
+        .with_no_wrap(false)
+        .with_overflow(OverflowMethod::Fold);
+    assert_eq!(
+        console.export_text_with_options("abcdef", &options),
+        "abcd\nef\n"
+    );
+}
+
+#[test]
+fn e2e_console_crop_bounds_rendered_lines_without_disabling_wrap() {
+    let console = Console::builder().width(4).highlight(false).build();
+    let options = PrintOptions::new().with_crop(true);
+    assert_eq!(
+        console.export_text_with_options("abcdefghij", &options),
+        "abcd\nefgh\nij\n"
+    );
+
+    let options = PrintOptions::new().with_overflow(OverflowMethod::Ignore);
+    assert_eq!(
+        console.export_text_with_options("abcdef\nghijkl", &options),
+        "abcdef\nghijkl\n"
+    );
+    assert_eq!(
+        console.export_text_with_options("abcdef\nghijkl", &options.with_crop(true)),
+        "abcd\nghij\n"
+    );
+}
 
 // =============================================================================
 // Scenario 1: Basic Word Wrap
