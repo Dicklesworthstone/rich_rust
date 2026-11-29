@@ -290,6 +290,10 @@ fn golden_columns_basic() {
 #[test]
 fn golden_columns_multiline() {
     init_test_logging();
+    // Keep the established equal-width allocation (18 cells per column).
+    // Continuation rows now remain in their cells instead of being flattened.
+    // Exact Python Rich reference layouts are covered in columns.rs; its
+    // equal+expand spacing differs from this crate's equal-width convention.
     let columns = Columns::from_strings(&[
         "First column\nwith multiple\nlines",
         "Second column\nalso multiline",

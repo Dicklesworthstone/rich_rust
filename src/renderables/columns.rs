@@ -22,17 +22,41 @@
 
 use crate::cells::cell_len;
 use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
-use crate::segment::Segment;
+use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
+use crate::text::Text;
+use std::fmt;
+use std::sync::Arc;
 
 use super::align::{Align, AlignMethod};
+
+trait MeasurableRenderable: Renderable + RichMeasure {}
+impl<T: Renderable + RichMeasure> MeasurableRenderable for T {}
+
+#[derive(Clone)]
+enum ColumnItem<'a> {
+    Segments(Vec<Segment<'a>>),
+    Renderable(Arc<dyn Renderable + Send + Sync + 'a>),
+    Measurable(Arc<dyn MeasurableRenderable + Send + Sync + 'a>),
+}
+
+impl fmt::Debug for ColumnItem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Segments(segments) => segments.fmt(f),
+            Self::Renderable(_) => f.write_str("Renderable(..)"),
+            Self::Measurable(_) => f.write_str("Measurable(..)"),
+        }
+    }
+}
 
 /// A renderable that arranges items in columns.
 #[derive(Debug, Clone)]
 pub struct Columns<'a> {
-    /// Items to arrange (each item is a list of segments representing one line).
-    items: Vec<Vec<Segment<'a>>>,
+    /// Text or children that are rendered at their allocated column width.
+    items: Vec<ColumnItem<'a>>,
     /// Number of columns (None = auto-calculate based on content width).
     column_count: Option<usize>,
     /// Space between columns.
@@ -50,6 +74,10 @@ pub struct Columns<'a> {
     /// Maximum total width for the columns layout.
     /// When set, prevents columns from spreading across very wide terminals.
     max_width: Option<usize>,
+    /// Fill each column from top to bottom before starting the next column.
+    column_first: bool,
+    /// Reverse the visual order of columns, including empty final cells.
+    right_to_left: bool,
 }
 
 impl Default for Columns<'_> {
@@ -64,6 +92,8 @@ impl Default for Columns<'_> {
             padding: 0,
             gutter_style: Style::new(),
             max_width: None,
+            column_first: false,
+            right_to_left: false,
         }
     }
 }
@@ -73,7 +103,7 @@ impl<'a> Columns<'a> {
     #[must_use]
     pub fn new(items: Vec<Vec<Segment<'a>>>) -> Self {
         Self {
-            items,
+            items: items.into_iter().map(ColumnItem::Segments).collect(),
             ..Default::default()
         }
     }
@@ -84,6 +114,58 @@ impl<'a> Columns<'a> {
         let segments: Vec<Vec<Segment<'a>>> =
             items.iter().map(|s| vec![Segment::new(*s, None)]).collect();
         Self::new(segments)
+    }
+
+    /// Create columns containing owned or borrowed renderables of one type.
+    ///
+    /// Children receive the active console and their allocated width on every
+    /// render. Use [`Self::push`] to combine different renderable types.
+    /// Renderables without a measurement use the available width; set
+    /// [`Self::column_count`] when arranging several such children side by side.
+    ///
+    /// ```
+    /// use rich_rust::renderables::{Columns, Panel};
+    /// let columns = Columns::from_renderables([
+    ///     Panel::from_text("First"),
+    ///     Panel::from_text("Second"),
+    /// ]).column_count(2);
+    /// # rich_rust::Console::new().print_renderable(&columns);
+    /// ```
+    #[must_use]
+    pub fn from_renderables<R: Renderable + Send + Sync + 'a>(
+        items: impl IntoIterator<Item = R>,
+    ) -> Self {
+        items.into_iter().fold(Self::default(), Self::push)
+    }
+
+    /// Append an owned or borrowed renderable.
+    ///
+    /// Children are shared when the columns are cloned. Their `Send + Sync`
+    /// bounds allow the layout to be used in a live display on another thread.
+    #[must_use]
+    pub fn push<R: Renderable + Send + Sync + 'a>(mut self, child: R) -> Self {
+        self.items.push(ColumnItem::Renderable(Arc::new(child)));
+        self
+    }
+
+    /// Append a child with a width measurement used for automatic packing.
+    ///
+    /// Measurement and rendering both use the active console. The child is
+    /// never rendered speculatively while deciding how many columns fit.
+    #[must_use]
+    pub fn push_measurable<R: Renderable + RichMeasure + Send + Sync + 'a>(
+        mut self,
+        child: R,
+    ) -> Self {
+        self.items.push(ColumnItem::Measurable(Arc::new(child)));
+        self
+    }
+
+    /// Append already styled text segments, preserving explicit line breaks.
+    #[must_use]
+    pub fn push_segments(mut self, segments: Vec<Segment<'a>>) -> Self {
+        self.items.push(ColumnItem::Segments(segments));
+        self
     }
 
     /// Set the number of columns.
@@ -111,6 +193,20 @@ impl<'a> Columns<'a> {
     #[must_use]
     pub fn equal_width(mut self, equal: bool) -> Self {
         self.equal_width = equal;
+        self
+    }
+
+    /// Fill down columns instead of across rows, balancing their item counts.
+    #[must_use]
+    pub fn column_first(mut self, column_first: bool) -> Self {
+        self.column_first = column_first;
+        self
+    }
+
+    /// Display columns from right to left without reversing text within cells.
+    #[must_use]
+    pub fn right_to_left(mut self, right_to_left: bool) -> Self {
+        self.right_to_left = right_to_left;
         self
     }
 
@@ -154,227 +250,370 @@ impl<'a> Columns<'a> {
         self
     }
 
-    /// Get the width of an item in cells.
+    /// Get the widest logical line, allowing style boundaries within a line.
     fn item_width(item: &[Segment<'_>]) -> usize {
-        item.iter().map(|s| cell_len(&s.text)).sum()
+        let mut maximum = 0;
+        let mut current: usize = 0;
+        for segment in item.iter().filter(|segment| !segment.is_control()) {
+            for (index, part) in segment.text.split('\n').enumerate() {
+                if index > 0 {
+                    maximum = maximum.max(current);
+                    current = 0;
+                }
+                current = current.saturating_add(cell_len(part));
+            }
+        }
+        maximum.max(current)
     }
 
-    /// Calculate column widths.
-    fn calculate_column_widths(&self, total_width: usize, num_columns: usize) -> Vec<usize> {
-        if num_columns == 0 || self.items.is_empty() {
-            return vec![];
+    fn item_text(segments: &[Segment<'_>], tab_size: usize) -> Text {
+        let mut text = Text::new("");
+        text.tab_size = tab_size;
+        for segment in segments.iter().filter(|segment| !segment.is_control()) {
+            if let Some(style) = &segment.style {
+                text.append_styled(segment.text.as_ref(), style.clone());
+            } else {
+                text.append(segment.text.as_ref());
+            }
         }
+        text
+    }
 
-        // Calculate gutter space needed
-        let total_gutter = self.gutter * (num_columns - 1);
+    fn measure_items(&self, console: &Console, options: &ConsoleOptions) -> Vec<Measurement> {
+        let padding = self.padding.saturating_mul(2).min(options.max_width);
+        let mut child_options = options.update_width(options.max_width - padding);
+        child_options.min_width = 0;
+        self.items
+            .iter()
+            .map(|item| {
+                let measurement = match item {
+                    ColumnItem::Segments(segments) => {
+                        let text = Self::item_text(segments, console.tab_size())
+                            .expand_tabs(console.tab_size());
+                        let maximum = Self::item_width(&text.render(""));
+                        let minimum = text
+                            .plain()
+                            .split_whitespace()
+                            .map(cell_len)
+                            .max()
+                            .unwrap_or(0);
+                        Measurement::new(minimum, maximum)
+                    }
+                    ColumnItem::Renderable(_) => Measurement::get(console, &child_options, None),
+                    ColumnItem::Measurable(child) => {
+                        Measurement::get(console, &child_options, Some(&**child))
+                    }
+                };
+                measurement
+                    .add(padding)
+                    .with_maximum(options.max_width)
+                    .normalize()
+            })
+            .collect()
+    }
+
+    /// Map a visual cell to its item, including balanced column-first ordering.
+    fn item_index(&self, row: usize, column: usize, num_columns: usize) -> Option<usize> {
+        let column = if self.right_to_left {
+            num_columns - 1 - column
+        } else {
+            column
+        };
+        self.logical_item_index(row, column, num_columns)
+    }
+
+    fn logical_item_index(&self, row: usize, column: usize, num_columns: usize) -> Option<usize> {
+        if self.column_first {
+            let base = self.items.len() / num_columns;
+            let remainder = self.items.len() % num_columns;
+            let length = base + usize::from(column < remainder);
+            (row < length).then(|| column * base + column.min(remainder) + row)
+        } else {
+            let index = row * num_columns + column;
+            (index < self.items.len()).then_some(index)
+        }
+    }
+
+    fn desired_column_widths(
+        &self,
+        measurements: &[Measurement],
+        num_columns: usize,
+    ) -> Vec<usize> {
+        let mut widths = vec![0; num_columns];
+        for row in 0..self.items.len().div_ceil(num_columns) {
+            for (column, width) in widths.iter_mut().enumerate() {
+                if let Some(index) = self.item_index(row, column, num_columns) {
+                    *width = (*width).max(measurements[index].maximum);
+                }
+            }
+        }
+        if self.equal_width {
+            let maximum = widths.iter().copied().max().unwrap_or(0);
+            widths.fill(maximum);
+        }
+        widths
+    }
+
+    /// Allocate widths once, before rendering any children.
+    fn calculate_column_widths(
+        &self,
+        total_width: usize,
+        num_columns: usize,
+        measurements: &[Measurement],
+    ) -> Vec<usize> {
+        if num_columns == 0 || self.items.is_empty() {
+            return Vec::new();
+        }
+        let total_gutter = self.gutter.saturating_mul(num_columns - 1);
         let available_width = total_width.saturating_sub(total_gutter);
+        let mut widths = self.desired_column_widths(measurements, num_columns);
 
         if self.equal_width {
-            // Equal width columns
-            let column_width = available_width / num_columns;
-            vec![column_width; num_columns]
-        } else {
-            // Calculate max width for each column based on content
-            let mut max_widths = vec![0usize; num_columns];
-
-            for (idx, item) in self.items.iter().enumerate() {
-                let col = idx % num_columns;
-                let item_w = Self::item_width(item) + self.padding * 2;
-                max_widths[col] = max_widths[col].max(item_w);
-            }
-
-            if self.expand {
-                // Distribute remaining space proportionally
-                let content_total: usize = max_widths.iter().sum();
-                if content_total < available_width {
-                    let extra = available_width - content_total;
-                    let per_column = extra / num_columns;
-                    let remainder = extra % num_columns;
-
-                    for (i, width) in max_widths.iter_mut().enumerate() {
-                        *width += per_column;
-                        if i < remainder {
-                            *width += 1;
-                        }
-                    }
-                }
-            }
-
-            // Ensure widths fit within the available space.
-            let total: usize = max_widths.iter().sum();
-            if total > available_width {
-                max_widths = self.collapse_widths(&max_widths, available_width);
-            }
-
-            max_widths
+            let available_per_column = available_width / num_columns;
+            let column_width = if self.expand {
+                available_per_column
+            } else {
+                widths[0].min(available_per_column)
+            };
+            widths.fill(column_width);
+            return widths;
         }
+
+        let total: u128 = widths.iter().map(|&width| width as u128).sum();
+        if total > available_width as u128 {
+            // Widen the product so extreme public width/padding values cannot
+            // overflow while fitting a small terminal.
+            for width in &mut widths {
+                *width = usize::try_from((*width as u128) * (available_width as u128) / total)
+                    .expect("a column allocation cannot exceed available_width");
+            }
+            let remaining = available_width - widths.iter().sum::<usize>();
+            for width in widths.iter_mut().take(remaining) {
+                *width += 1;
+            }
+        } else if self.expand {
+            let extra = available_width - widths.iter().sum::<usize>();
+            for (index, width) in widths.iter_mut().enumerate() {
+                *width += extra / num_columns + usize::from(index < extra % num_columns);
+            }
+        }
+        widths
     }
 
-    /// Collapse column widths to fit the available width.
-    fn collapse_widths(&self, widths: &[usize], available_width: usize) -> Vec<usize> {
-        let total: usize = widths.iter().sum();
-        if total <= available_width {
-            return widths.to_vec();
-        }
-
-        let mut result = widths.to_vec();
-        let excess = total - available_width;
-        let minimums = vec![0usize; widths.len()];
-        let shrinkable: Vec<usize> = result
-            .iter()
-            .zip(minimums.iter())
-            .map(|(w, m)| w.saturating_sub(*m))
-            .collect();
-        let total_shrinkable: usize = shrinkable.iter().sum();
-        if total_shrinkable == 0 {
-            return result;
-        }
-
-        for (i, shrink) in shrinkable.iter().enumerate() {
-            if *shrink > 0 {
-                let reduction = *shrink * excess / total_shrinkable;
-                result[i] = result[i].saturating_sub(reduction);
-            }
-        }
-
-        let new_total: usize = result.iter().sum();
-        if new_total > available_width {
-            let mut diff = new_total - available_width;
-            for i in (0..result.len()).rev() {
-                if diff == 0 {
-                    break;
-                }
-                if result[i] > minimums[i] {
-                    let can_remove = (result[i] - minimums[i]).min(diff);
-                    result[i] -= can_remove;
-                    diff -= can_remove;
-                }
-            }
-        }
-
-        result
-    }
-
-    /// Auto-calculate number of columns based on content and width.
-    fn auto_column_count(&self, total_width: usize) -> usize {
-        if self.items.is_empty() {
+    /// Pack according to each actual column's widest item, not the widest item
+    /// in the entire collection. This allows mixed short and wide cells to fit.
+    fn auto_column_count(&self, total_width: usize, measurements: &[Measurement]) -> usize {
+        if total_width == 0 || self.items.is_empty() {
             return 1;
         }
 
-        // Find the widest item
-        let max_item_width = self
-            .items
-            .iter()
-            .map(|item| Self::item_width(item) + self.padding * 2)
-            .max()
-            .unwrap_or(1);
-
-        // Calculate how many columns can fit
-        let min_column_width = max_item_width.max(1);
-        let mut columns = 1;
-
-        while columns < self.items.len() {
-            let next = columns + 1;
-            let needed_width = next * min_column_width + (next - 1) * self.gutter;
-            if needed_width > total_width {
-                break;
+        let mut count = if self.gutter == 0 {
+            self.items.len()
+        } else {
+            self.items
+                .len()
+                .min((total_width / self.gutter).saturating_add(1))
+        };
+        let equal_width = self.equal_width.then(|| {
+            measurements
+                .iter()
+                .map(|measurement| measurement.maximum)
+                .max()
+                .unwrap_or(0)
+        });
+        'candidate: while count > 1 {
+            let mut widths = vec![0; count];
+            let mut visited = 0;
+            let mut needed = 0u128;
+            for row in 0..self.items.len().div_ceil(count) {
+                for (column, width) in widths.iter_mut().enumerate() {
+                    if column >= visited {
+                        if column > 0 {
+                            needed += self.gutter as u128;
+                        }
+                        visited = column + 1;
+                    }
+                    // Choose the grid before mirroring it. Right-to-left is a
+                    // presentation option and must not alter the item grouping.
+                    if let Some(index) = self.logical_item_index(row, column, count) {
+                        let desired = equal_width.unwrap_or(measurements[index].maximum);
+                        if desired > *width {
+                            needed += (desired - *width) as u128;
+                            *width = desired;
+                        }
+                    }
+                    if needed > total_width as u128 {
+                        // An early overflow can eliminate many candidates at
+                        // once, avoiding quadratic scans for large item lists.
+                        count = visited.saturating_sub(1).max(1);
+                        continue 'candidate;
+                    }
+                }
             }
-            columns = next;
+            return count;
         }
-
-        columns
+        1
     }
 
-    /// Render the columns to lines of segments.
-    #[must_use]
-    pub fn render(&self, total_width: usize) -> Vec<Vec<Segment<'a>>> {
-        if self.items.is_empty() {
-            return vec![];
+    fn render_item(
+        &self,
+        item: &ColumnItem<'_>,
+        console: &Console,
+        options: &ConsoleOptions,
+    ) -> Vec<Vec<Segment<'a>>> {
+        if options.max_width == 0 || options.max_height == 0 {
+            return vec![Vec::new()];
         }
-
-        // Apply max_width constraint to prevent excessive spreading on wide terminals
-        let effective_width = match self.max_width {
-            Some(max) => total_width.min(max),
-            None => total_width,
+        let mut lines = match item {
+            ColumnItem::Segments(segments) => {
+                let text = Self::item_text(segments, console.tab_size());
+                split_lines(
+                    Renderable::render(&text, console, options)
+                        .into_iter()
+                        .map(Segment::into_owned),
+                )
+            }
+            ColumnItem::Renderable(child) => Self::render_child(&**child, console, options),
+            ColumnItem::Measurable(child) => Self::render_child(&**child, console, options),
         };
+        lines.truncate(options.max_height);
+        for line in &mut lines {
+            *line = adjust_line_length(std::mem::take(line), options.max_width, None, false);
+        }
+        lines
+    }
+
+    fn render_child(
+        child: &dyn Renderable,
+        console: &Console,
+        options: &ConsoleOptions,
+    ) -> Vec<Vec<Segment<'a>>> {
+        let segments = child
+            .render(console, options)
+            .into_iter()
+            .filter(|segment| !segment.is_control())
+            .map(Segment::into_owned);
+        let mut lines = split_lines(segments);
+        // Renderables commonly terminate their final row with a newline. Only
+        // that terminator is removed; earlier empty rows are actual content.
+        if lines.len() > 1 && lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    fn render_with(&self, console: &Console, options: &ConsoleOptions) -> Vec<Vec<Segment<'a>>> {
+        let effective_width = self
+            .max_width
+            .unwrap_or(options.max_width)
+            .min(options.max_width);
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if self.items.is_empty() || height == 0 {
+            return Vec::new();
+        }
+        let measurements = self.measure_items(console, &options.update_width(effective_width));
 
         let num_columns = self
             .column_count
-            .unwrap_or_else(|| self.auto_column_count(effective_width));
-        let column_widths = self.calculate_column_widths(effective_width, num_columns);
-
-        if column_widths.is_empty() {
-            return vec![];
-        }
-
-        // Calculate number of rows needed
+            .unwrap_or_else(|| self.auto_column_count(effective_width, &measurements))
+            .min(self.items.len());
+        let column_widths =
+            self.calculate_column_widths(effective_width, num_columns, &measurements);
         let num_rows = self.items.len().div_ceil(num_columns);
-
         let mut result = Vec::with_capacity(num_rows);
 
         for row_idx in 0..num_rows {
-            let mut row_segments = Vec::new();
-
-            #[expect(
-                clippy::needless_range_loop,
-                reason = "col_idx used for multiple purposes"
-            )]
-            for col_idx in 0..num_columns {
-                let item_idx = row_idx * num_columns + col_idx;
-                let column_width = column_widths[col_idx];
-
-                // Add gutter before columns (except first)
-                if col_idx > 0 && self.gutter > 0 {
-                    row_segments.push(Segment::new(
-                        " ".repeat(self.gutter),
-                        Some(self.gutter_style.clone()),
-                    ));
-                }
-
-                if item_idx < self.items.len() {
-                    // Add padding, content, padding
+            if result.len() == height {
+                break;
+            }
+            let remaining_height = height - result.len();
+            let mut cells = Vec::with_capacity(num_columns);
+            for (col_idx, &column_width) in column_widths.iter().enumerate() {
+                let lines = if let Some(item_idx) = self.item_index(row_idx, col_idx, num_columns) {
                     let effective_padding = self.padding.min(column_width / 2);
-                    if effective_padding > 0 {
-                        row_segments.push(Segment::new(" ".repeat(effective_padding), None));
-                    }
-
-                    let content_width = column_width.saturating_sub(effective_padding * 2);
-                    let mut content = self.items[item_idx].clone();
-
-                    // Sanitize content to prevent layout breakage
-                    for seg in &mut content {
-                        if seg.text.contains('\n') {
-                            seg.text = std::borrow::Cow::Owned(seg.text.replace('\n', " "));
-                        }
-                    }
-
-                    content =
-                        crate::segment::adjust_line_length(content, content_width, None, false);
-                    let aligned = Align::new(content, content_width)
-                        .method(self.align)
-                        .render();
-                    row_segments.extend(aligned);
-
-                    if effective_padding > 0 {
-                        row_segments.push(Segment::new(" ".repeat(effective_padding), None));
-                    }
+                    let content_width = column_width - effective_padding * 2;
+                    let mut child_options = options.update_width(content_width);
+                    child_options.min_width = content_width;
+                    child_options.size.width = content_width;
+                    child_options.size.height = child_options.size.height.min(remaining_height);
+                    child_options.max_height = remaining_height;
+                    // The cell may use up to the remaining space but should not
+                    // stretch a child to fill the entire columns container.
+                    child_options.height = None;
+                    self.render_item(&self.items[item_idx], console, &child_options)
+                        .into_iter()
+                        .map(|line| {
+                            let mut padded = Vec::new();
+                            if effective_padding > 0 {
+                                padded.push(Segment::new(" ".repeat(effective_padding), None));
+                            }
+                            padded.extend(
+                                Align::new(line, content_width).method(self.align).render(),
+                            );
+                            if effective_padding > 0 {
+                                padded.push(Segment::new(" ".repeat(effective_padding), None));
+                            }
+                            padded
+                        })
+                        .collect::<Vec<_>>()
                 } else {
-                    // Empty cell - fill with spaces
-                    row_segments.push(Segment::new(" ".repeat(column_width), None));
-                }
+                    Vec::new()
+                };
+                cells.push(lines);
             }
 
-            // Keep each row within the requested width, even when explicit
-            // gutters are wider than the available width budget.
-            result.push(crate::segment::adjust_line_length(
-                row_segments,
-                effective_width,
-                None,
-                false,
-            ));
+            let row_height = cells
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0)
+                .max(1)
+                .min(remaining_height);
+            for line_idx in 0..row_height {
+                let mut row_segments = Vec::new();
+                for (column, (&column_width, cell)) in column_widths.iter().zip(&cells).enumerate()
+                {
+                    if column > 0 {
+                        let gutter = self
+                            .gutter
+                            .min(effective_width.saturating_sub(line_length(&row_segments)));
+                        if gutter > 0 {
+                            row_segments.push(Segment::new(
+                                " ".repeat(gutter),
+                                Some(self.gutter_style.clone()),
+                            ));
+                        }
+                    }
+                    if let Some(line) = cell.get(line_idx) {
+                        row_segments.extend(line.clone());
+                    } else if column_width > 0 {
+                        row_segments.push(Segment::new(" ".repeat(column_width), None));
+                    }
+                }
+                result.push(adjust_line_length(
+                    row_segments,
+                    effective_width,
+                    None,
+                    false,
+                ));
+            }
         }
-
         result
+    }
+
+    /// Render to lines of segments using a default console.
+    ///
+    /// Printing through [`Renderable`] forwards the enclosing console instead.
+    #[must_use]
+    pub fn render(&self, total_width: usize) -> Vec<Vec<Segment<'a>>> {
+        let console = Console::new();
+        let mut options = console.options();
+        options.max_width = total_width;
+        options.min_width = options.min_width.min(total_width);
+        options.size.width = total_width;
+        self.render_with(&console, &options)
     }
 
     /// Render to a single flat list of segments with newlines.
@@ -395,14 +634,294 @@ impl<'a> Columns<'a> {
 }
 
 impl Renderable for Columns<'_> {
-    fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
-        self.render_flat(options.max_width).into_iter().collect()
+    fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+        let mut segments = Vec::new();
+        for (index, line) in self.render_with(console, options).into_iter().enumerate() {
+            if index > 0 {
+                segments.push(Segment::line());
+            }
+            segments.extend(line);
+        }
+        segments
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderables::{Panel, Table};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn measurements(columns: &Columns<'_>, width: usize) -> Vec<Measurement> {
+        let console = Console::builder().width(width).build();
+        columns.measure_items(&console, &console.options())
+    }
+
+    fn plain_lines(columns: &Columns<'_>, width: usize) -> Vec<String> {
+        columns
+            .render(width)
+            .into_iter()
+            .map(|line| line.into_iter().map(|segment| segment.text).collect())
+            .collect()
+    }
+
+    #[test]
+    fn multiline_cells_match_python_rich_reference() {
+        // Python Rich 13.9.4, Columns(items, padding=(0, 2)), Console(width=60).
+        // Reference commit: 43d3b04725ab9731727fb1126e35980c62f32377.
+        let columns = Columns::from_strings(&[
+            "First column\nwith multiple\nlines",
+            "Second column\nalso multiline",
+            "Third",
+        ])
+        .gutter(2)
+        .expand(false);
+        assert_eq!(
+            plain_lines(&columns, 60),
+            [
+                "First column   Second column   Third",
+                "with multiple  also multiline       ",
+                "lines                               ",
+            ]
+        );
+    }
+
+    #[test]
+    fn multiline_cells_preserve_blank_rows_trailing_rows_and_styles() {
+        let linked = Style::new().bold().link("https://example.com/item");
+        let columns = Columns::new(vec![
+            vec![Segment::new("one\n\nthree\n", Some(linked.clone()))],
+            vec![Segment::new("right\nend", Some(Style::new().italic()))],
+            vec![Segment::new("last", None)],
+        ])
+        .gutter(1)
+        .expand(false);
+        // Python Rich 13.9.4: Columns([Text("one\n\nthree\n"),
+        // Text("right\nend"), Text("last")], padding=(0, 1)), width=11.
+        assert_eq!(
+            plain_lines(&columns, 11),
+            [
+                "one   right",
+                "      end  ",
+                "three      ",
+                "           ",
+                "last       ",
+            ]
+        );
+        for line in columns.render(11) {
+            for segment in line {
+                if matches!(segment.text.as_ref(), "one" | "three") {
+                    assert_eq!(segment.style.as_ref(), Some(&linked));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_order_matches_python_rich_for_incomplete_final_rows() {
+        // Python Rich 13.9.4, Columns(list("ABCDEFG"), padding=(0, 1),
+        // column_first=..., right_to_left=...), Console(width=5).
+        let cases = [
+            (false, false, ["A B C", "D E F", "G    "]),
+            (false, true, ["C B A", "F E D", "    G"]),
+            (true, false, ["A D F", "B E G", "C    "]),
+            (true, true, ["F D A", "G E B", "    C"]),
+        ];
+        for (column_first, right_to_left, expected) in cases {
+            let columns = Columns::from_strings(&["A", "B", "C", "D", "E", "F", "G"])
+                .gutter(1)
+                .expand(false)
+                .column_first(column_first)
+                .right_to_left(right_to_left);
+            assert_eq!(plain_lines(&columns, 5), expected);
+        }
+    }
+
+    #[test]
+    fn panels_match_python_rich_when_resized_and_can_be_borrowed() {
+        let first = Panel::from_text("one");
+        let second = Panel::from_text("two\nlast");
+        let columns = Columns::from_renderables([&first, &second]).column_count(2);
+        // Python Rich 13.9.4: Columns([Panel("one"), Panel("two\nlast")],
+        // padding=(0, 2), expand=True), captured at both console widths.
+        assert_eq!(
+            plain_lines(&columns, 18),
+            [
+                "╭──────╮  ╭──────╮",
+                "│ one  │  │ two  │",
+                "╰──────╯  │ last │",
+                "          ╰──────╯",
+            ]
+        );
+        assert_eq!(
+            plain_lines(&columns, 22),
+            [
+                "╭────────╮  ╭────────╮",
+                "│ one    │  │ two    │",
+                "╰────────╯  │ last   │",
+                "            ╰────────╯",
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_tables_render_in_their_cell_on_each_resize() {
+        let table = Table::grid()
+            .padding(0, 0)
+            .with_row_cells(["two"])
+            .with_row_cells(["end"]);
+        let columns = Columns::default()
+            .push(Panel::default().with_renderable(&table))
+            .push(table.clone())
+            .column_count(2)
+            .equal_width(true);
+        for width in [18, 22] {
+            let lines = plain_lines(&columns, width);
+            let text = lines.join("\n");
+            assert_eq!(text.matches("two").count(), 2);
+            assert_eq!(text.matches("end").count(), 2);
+            assert!(lines.iter().all(|line| cell_len(line) <= width));
+            assert_eq!(lines.len(), 4);
+        }
+    }
+
+    #[test]
+    fn children_receive_active_console_and_only_final_allocated_widths() {
+        struct Probe {
+            widths: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Renderable for Probe {
+            fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+                assert_eq!(console.tab_size(), 4);
+                assert_eq!(options.markup, Some(false));
+                assert!(!options.is_terminal);
+                assert_eq!(options.min_width, options.max_width);
+                assert_eq!(options.size.width, options.max_width);
+                self.widths.lock().unwrap().push(options.max_width);
+                vec![Segment::new("ok\n\nlast\n", Some(Style::new().bold()))]
+            }
+        }
+        let widths = Arc::new(Mutex::new(Vec::new()));
+        let probe = Probe { widths: Arc::clone(&widths) };
+        let columns = Columns::default()
+            .push(&probe)
+            .push(Panel::from_text("owned"))
+            .column_count(2)
+            .equal_width(true)
+            .padding(1);
+        let console = Console::builder().width(22).tab_size(4).markup(false).force_terminal(false).build();
+        for width in [14, 22] {
+            let output = Renderable::render(&columns, &console, &console.options().update_width(width));
+            assert!(split_lines(output.into_iter()).iter().all(|line| line_length(line) <= width));
+        }
+        // The probe is rendered exactly once per draw, after allocating gutters
+        // and per-cell padding. Cloning columns preserves the borrowed child.
+        assert_eq!(*widths.lock().unwrap(), [4, 8]);
+        let cloned = columns.clone();
+        let _ = Renderable::render(&cloned, &console, &console.options());
+        assert_eq!(*widths.lock().unwrap(), [4, 8, 8]);
+    }
+
+    #[test]
+    fn measured_children_pack_without_speculative_rendering() {
+        struct Measured {
+            calls: Arc<AtomicUsize>,
+            text: &'static str,
+        }
+        impl Renderable for Measured {
+            fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(options.max_width, 4);
+                vec![Segment::new(self.text, None)]
+            }
+        }
+        impl RichMeasure for Measured {
+            fn rich_measure(&self, console: &Console, _options: &ConsoleOptions) -> Measurement {
+                assert_eq!(console.tab_size(), 4);
+                Measurement::exact(4)
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let columns = Columns::default()
+            .push_measurable(Measured { calls: Arc::clone(&calls), text: "one" })
+            .push_measurable(Measured { calls: Arc::clone(&calls), text: "two" })
+            .expand(false)
+            .gutter(1);
+        let console = Console::builder().width(9).tab_size(4).build();
+        let output = Renderable::render(&columns, &console, &console.options());
+        let plain: String = output.into_iter().map(|segment| segment.text).collect();
+        assert_eq!(plain, "one  two ");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn width_allocation_respects_no_expand_and_mixed_item_sizes() {
+        let unequal = Columns::from_strings(&["long entry", "x", "second", "y"])
+            .gutter(1)
+            .expand(false);
+        // Python Rich 13.9.4, default unequal columns, padding=(0, 1), width=12.
+        assert_eq!(plain_lines(&unequal, 12), ["long entry x", "second     y"]);
+        let equal = Columns::from_strings(&["a", "wide"])
+            .gutter(1)
+            .equal_width(true)
+            .expand(false);
+        assert_eq!(plain_lines(&equal, 80), ["a    wide"]);
+    }
+
+    #[test]
+    fn styled_cells_wrap_instead_of_losing_content_when_narrowed() {
+        let style = Style::new().italic().link("https://example.com/wrapped");
+        let columns = Columns::new(vec![
+            vec![Segment::new("你好世界", Some(style.clone()))],
+            vec![Segment::new("abcdef", None)],
+        ])
+        .column_count(2)
+        .equal_width(true)
+        .gutter(1);
+        let lines = columns.render(9);
+        assert_eq!(plain_lines(&columns, 9), ["你好 abcd", "世界 ef  "]);
+        let linked: String = lines.iter().flatten().filter(|segment| segment.style.as_ref() == Some(&style)).map(|segment| segment.text.as_ref()).collect();
+        assert_eq!(linked, "你好世界");
+    }
+
+    #[test]
+    fn bounded_height_skips_later_rows_and_zero_space_skips_children() {
+        struct Counted(Arc<AtomicUsize>);
+        impl Renderable for Counted {
+            fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(options.max_height, 2);
+                assert_eq!(options.height, None);
+                vec![Segment::new("one\n\nthree\n", None)]
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let columns = Columns::default()
+            .push(Counted(Arc::clone(&calls)))
+            .push(Counted(Arc::clone(&calls)))
+            .column_count(1);
+        let console = Console::builder().width(6).build();
+        let output = Renderable::render(&columns, &console, &console.options().update_height(2));
+        assert_eq!(output.into_iter().map(|segment| segment.text).collect::<String>(), "one   \n      ");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(Renderable::render(&columns, &console, &console.options().update_height(0)).is_empty());
+        let _ = Renderable::render(&columns, &console, &console.options().update_width(0));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn extreme_spacing_and_column_counts_stay_within_small_widths() {
+        let columns = Columns::from_strings(&["A", "B"])
+            .column_count(usize::MAX)
+            .gutter(usize::MAX)
+            .padding(usize::MAX);
+        for width in [0, 1, 8] {
+            let lines = columns.render(width);
+            assert_eq!(lines.len(), 1);
+            assert!(lines.iter().all(|line| line_length(line) <= width));
+        }
+    }
 
     #[test]
     fn test_columns_new() {
@@ -473,7 +992,7 @@ mod tests {
         let cols = Columns::from_strings(&["Hello", "World", "Test", "Here"]);
 
         // Auto-calc should determine column count based on content width
-        let auto_count = cols.auto_column_count(50);
+        let auto_count = cols.auto_column_count(50, &measurements(&cols, 50));
         assert!(auto_count >= 1);
     }
 
@@ -483,7 +1002,7 @@ mod tests {
             .column_count(2)
             .equal_width(true);
 
-        let widths = cols.calculate_column_widths(40, 2);
+        let widths = cols.calculate_column_widths(40, 2, &measurements(&cols, 40));
 
         // Both columns should be same width
         assert_eq!(widths[0], widths[1]);
@@ -680,7 +1199,7 @@ mod tests {
             .equal_width(false)
             .expand(false);
 
-        let widths = cols.calculate_column_widths(40, 2);
+        let widths = cols.calculate_column_widths(40, 2, &measurements(&cols, 40));
 
         // Without equal_width, columns can have different widths based on content
         // Both should be within bounds
@@ -694,7 +1213,7 @@ mod tests {
             .gutter(2)
             .expand(true);
 
-        let widths = cols.calculate_column_widths(20, 2);
+        let widths = cols.calculate_column_widths(20, 2, &measurements(&cols, 20));
 
         // With gutter=2, available = 18, so columns should fill that
         let total: usize = widths.iter().sum();
