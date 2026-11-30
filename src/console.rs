@@ -883,8 +883,9 @@ impl Console {
     /// All subsequent console output will be captured to an internal buffer
     /// until [`end_capture`](Self::end_capture) is called.
     pub fn begin_capture(&self) {
-        self.record.store(true, Ordering::Relaxed);
-        lock_recover(&self.buffer).clear();
+        let mut buffer = lock_recover(&self.buffer);
+        buffer.clear();
+        self.record.store(true, Ordering::Release);
     }
 
     /// End recording and return captured segments.
@@ -892,8 +893,9 @@ impl Console {
     /// Returns all segments captured since [`begin_capture`](Self::begin_capture)
     /// was called, and clears the internal buffer.
     pub fn end_capture(&self) -> Vec<Segment<'static>> {
-        self.record.store(false, Ordering::Relaxed);
-        std::mem::take(&mut *lock_recover(&self.buffer))
+        let mut buffer = lock_recover(&self.buffer);
+        self.record.store(false, Ordering::Release);
+        std::mem::take(&mut *buffer)
     }
 
     /// Collect formatted print output on the calling thread without writing it
@@ -1122,6 +1124,32 @@ impl Console {
         Self::segments_to_plain(&segments)
     }
 
+    /// Export the recorded transcript as plain text or styled ANSI text.
+    ///
+    /// Enable recording with [`ConsoleBuilder::record`] or [`Self::begin_capture`].
+    /// A styled transcript preserves colors and hyperlinks even for redirected
+    /// output. Both formats omit terminal control segments. Clearing consumes
+    /// the current transcript and leaves recording active for subsequent prints.
+    #[must_use]
+    pub fn export_recorded_text(&self, clear: bool, styles: bool) -> String {
+        let segments = self.recorded_segments(clear);
+        if !styles {
+            return Self::segments_to_plain(&segments);
+        }
+        let mut text = String::new();
+        for segment in segments.iter().filter(|segment| !segment.is_control()) {
+            if let Some(style) = &segment.style {
+                let codes = style.render_ansi(ColorSystem::TrueColor);
+                text.push_str(&codes.0);
+                text.push_str(&segment.text);
+                text.push_str(&codes.1);
+            } else {
+                text.push_str(&segment.text);
+            }
+        }
+        text
+    }
+
     /// Export recorded output to HTML.
     #[must_use]
     pub fn export_html(&self, clear: bool) -> String {
@@ -1145,10 +1173,6 @@ impl Console {
     /// Mirrors Python Rich's `Console.export_html(...)` behavior.
     #[must_use]
     pub fn export_html_with_options(&self, options: &ExportHtmlOptions) -> String {
-        assert!(
-            self.record.load(Ordering::Relaxed),
-            "To export console contents call Console::begin_capture() first"
-        );
         let segments = self.recorded_segments(options.clear);
         export_segments_to_html_rich(&segments, options)
     }
@@ -1158,10 +1182,6 @@ impl Console {
     /// Mirrors Python Rich's `Console.export_svg(...)` behavior.
     #[must_use]
     pub fn export_svg_with_options(&self, options: &ExportSvgOptions) -> String {
-        assert!(
-            self.record.load(Ordering::Relaxed),
-            "To export console contents call Console::begin_capture() first"
-        );
         let segments = self.recorded_segments(options.clear);
         export_segments_to_svg_rich(&segments, self.width(), options)
     }
@@ -1405,11 +1425,15 @@ impl Console {
 
     fn recorded_segments(&self, clear: bool) -> Vec<Segment<'static>> {
         let mut buffer = lock_recover(&self.buffer);
-        let segments = buffer.clone();
+        assert!(
+            self.record.load(Ordering::Relaxed),
+            "To export console contents call Console::begin_capture() first"
+        );
         if clear {
-            buffer.clear();
+            std::mem::take(&mut *buffer)
+        } else {
+            buffer.clone()
         }
-        segments
     }
 
     fn prepare_render_hooks(&self) -> PreparedRenderHooks {
@@ -1522,8 +1546,11 @@ impl Console {
         segments: &[Segment<'_>],
         console_output: bool,
     ) -> io::Result<()> {
-        if self.record.load(Ordering::Relaxed) {
-            lock_recover(&self.buffer).extend(segments.iter().cloned().map(Segment::into_owned));
+        if self.record.load(Ordering::Acquire) {
+            let mut buffer = lock_recover(&self.buffer);
+            if self.record.load(Ordering::Relaxed) {
+                buffer.extend(segments.iter().cloned().map(Segment::into_owned));
+            }
         }
         self.encode_segments(writer, segments, console_output)
     }
@@ -2460,6 +2487,7 @@ impl Drop for ThemeGuard<'_> {
 /// Builder for creating a Console with custom settings.
 #[derive(Default)]
 pub struct ConsoleBuilder {
+    record: bool,
     color_system: Option<ColorSystem>,
     force_terminal: Option<bool>,
     tab_size: Option<usize>,
@@ -2477,6 +2505,7 @@ pub struct ConsoleBuilder {
 impl std::fmt::Debug for ConsoleBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsoleBuilder")
+            .field("record", &self.record)
             .field("color_system", &self.color_system)
             .field("force_terminal", &self.force_terminal)
             .field("tab_size", &self.tab_size)
@@ -2497,6 +2526,13 @@ impl std::fmt::Debug for ConsoleBuilder {
 }
 
 impl ConsoleBuilder {
+    /// Record printed output for text, HTML and SVG export from the first print.
+    #[must_use]
+    pub fn record(mut self, enabled: bool) -> Self {
+        self.record = enabled;
+        self
+    }
+
     /// Set the color system.
     #[must_use]
     pub fn color_system(mut self, system: ColorSystem) -> Self {
@@ -2592,6 +2628,7 @@ impl ConsoleBuilder {
     #[must_use]
     pub fn build(self) -> Console {
         let mut console = Console::new();
+        *console.record.get_mut() = self.record;
 
         if let Some(cs) = self.color_system {
             console.color_system = Some(cs);

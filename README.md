@@ -882,24 +882,26 @@ let summary = console.capture(|c| {
     c.print("[bold]Build complete[/]");
     c.print_plain("3 targets passed");
 });
-Pager::new().allow_color(false).page(&console, |c| {
+let paged = Pager::new().allow_color(false).page(&console, |c| {
     c.print_renderable(&Rule::with_title("Results"));
     c.print_plain("3 targets passed");
-})?;
-# Ok::<(), std::io::Error>(())
+});
+paged.expect("could not display the report");
 ```
 
-### HTML/SVG Export
+### Text, HTML and SVG export
 
 Export terminal output to shareable files:
 
 ```rust
 use rich_rust::prelude::*;
 
-let mut console = Console::new();
-console.begin_capture();
+let console = Console::builder().record(true).build();
 console.print("[bold green]Hello[/]");
 
+let text = console.export_recorded_text(false, false);
+assert_eq!(text, "Hello\n");
+let ansi = console.export_recorded_text(false, true);
 let html = console.export_html(false);  // false = don't clear buffer
 let svg = console.export_svg(true);     // true = clear buffer after
 ```

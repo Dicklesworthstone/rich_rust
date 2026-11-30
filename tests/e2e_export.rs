@@ -9,6 +9,30 @@ mod common;
 use common::init_test_logging;
 use rich_rust::prelude::*;
 
+#[test]
+fn recorded_transcript_exports_plain_and_styled_output_even_to_a_pipe() {
+    let console = Console::builder()
+        .record(true)
+        .force_terminal(false)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let style = Style::new().bold().link("https://example.test/Report");
+    console.print_segments(&[
+        Segment::styled("界", style.clone()),
+        Segment::control(vec![ControlCode::new(ControlType::Home)]),
+        Segment::plain("\n"),
+    ]);
+    assert_eq!(console.export_recorded_text(false, false), "界\n");
+    assert!(console.export_html(false).contains("Report"));
+    assert_eq!(
+        console.export_recorded_text(true, true),
+        format!("{}\n", style.render("界", ColorSystem::TrueColor))
+    );
+    assert_eq!(console.export_recorded_text(false, false), "");
+    console.print_plain("next page");
+    assert_eq!(console.export_recorded_text(true, false), "next page\n");
+}
+
 fn export_html_inline(console: &Console, clear: bool) -> String {
     console.export_html_with_options(&ExportHtmlOptions {
         clear,
