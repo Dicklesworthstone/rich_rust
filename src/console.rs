@@ -973,7 +973,7 @@ impl Console {
         self.write_segments_raw(writer, &segments)
     }
 
-    fn render_str_segments(&self, content: &str, options: &PrintOptions) -> Vec<Segment<'static>> {
+    fn prepare_text(&self, content: &str, options: &PrintOptions) -> Text {
         let content = if self.emoji {
             emoji::replace(content, None)
         } else {
@@ -997,6 +997,11 @@ impl Console {
             highlighter.highlight(self, &mut text);
         }
 
+        text
+    }
+
+    fn render_str_segments(&self, content: &str, options: &PrintOptions) -> Vec<Segment<'static>> {
+        let mut text = self.prepare_text(content, options);
         if let Some(justify) = options.justify {
             text.justify = justify;
         }
@@ -1347,60 +1352,31 @@ impl Console {
             LogLevel::Error => ("[ERROR]", Style::parse("bold red").unwrap_or_default()),
         };
 
-        {
-            let mut file = lock_recover(&self.file);
-            // Print timestamp if enabled
-            if options.show_timestamp {
-                let timestamp = Self::format_timestamp(options.timestamp_format.as_deref());
-                let ts_style = Style::parse("dim").unwrap_or_default();
-                let _ = self.print_to(
-                    &mut *file,
-                    &timestamp,
-                    &PrintOptions::new().with_markup(false).with_style(ts_style),
-                );
-                let _ = write!(file, " ");
-            }
-
-            // Print file/line info if provided
-            if options.file_path.is_some() || options.line_number.is_some() {
-                let path_style = Style::parse("magenta").unwrap_or_default();
-                let path_info = match (&options.file_path, options.line_number) {
-                    (Some(path), Some(line)) => format!("{path}:{line}"),
-                    (Some(path), None) => path.clone(),
-                    (None, Some(line)) => format!(":{line}"),
-                    (None, None) => String::new(),
-                };
-                if !path_info.is_empty() {
-                    let _ = self.print_to(
-                        &mut *file,
-                        &path_info,
-                        &PrintOptions::new()
-                            .with_markup(false)
-                            .with_style(path_style),
-                    );
-                    let _ = write!(file, " ");
-                }
-            }
-
-            // Print level prefix if enabled
-            if options.show_level {
-                let _ = self.print_to(
-                    &mut *file,
-                    level_prefix,
-                    &PrintOptions::new()
-                        .with_markup(false)
-                        .with_style(level_style),
-                );
-                let _ = write!(file, " ");
-            }
-
-            // Print the message
-            let _ = self.print_to(
-                &mut *file,
-                message,
-                &PrintOptions::new().with_markup(self.markup),
-            );
+        let mut record = Text::new("");
+        record.tab_size = self.tab_size;
+        if options.show_timestamp {
+            let timestamp = Self::format_timestamp(options.timestamp_format.as_deref());
+            record.append_styled(&timestamp, Style::new().dim());
+            record.append(" ");
         }
+        let path = match (&options.file_path, options.line_number) {
+            (Some(path), Some(line)) => format!("{path}:{line}"),
+            (Some(path), None) => path.clone(),
+            (None, Some(line)) => format!(":{line}"),
+            (None, None) => String::new(),
+        };
+        if !path.is_empty() {
+            record.append_styled(&path, Style::parse("magenta").unwrap_or_default());
+            record.append(" ");
+        }
+        if options.show_level {
+            record.append_styled(level_prefix, level_style);
+            record.append(" ");
+        }
+        let message_options =
+            PrintOptions::new().with_highlight(options.highlight || self.highlight);
+        record.append_text(&self.prepare_text(message, &message_options));
+        self.print_text(&record);
     }
 
     /// Format the current time as a timestamp string.
@@ -3242,6 +3218,48 @@ mod tests {
     }
 
     // ========== Log Method Tests ==========
+
+    #[test]
+    fn log_captures_one_record_with_literal_metadata_and_styled_message() {
+        let console = Console::builder()
+            .width(80)
+            .highlight(false)
+            .file(Box::new(io::sink()))
+            .build();
+        console.begin_capture();
+        console.log_with_options(
+            "[bold]ready[/]",
+            LogLevel::Info,
+            &LogOptions::new()
+                .with_timestamp(true)
+                .with_timestamp_format("TIME")
+                .with_path("[a].rs", 42),
+        );
+        let segments = console.end_capture();
+        assert_eq!(
+            Console::segments_to_plain(&segments),
+            "TIME [a].rs:42 [INFO] ready\n"
+        );
+        assert!(segments.iter().any(|segment| segment.text == "ready"
+            && segment.style.as_ref() == Some(&Style::new().bold())));
+    }
+
+    #[test]
+    fn log_wraps_the_combined_prefix_and_message() {
+        let console = Console::builder()
+            .width(11)
+            .highlight(false)
+            .file(Box::new(io::sink()))
+            .build();
+        console.begin_capture();
+        console.log("one two", LogLevel::Info);
+        let captured = Console::segments_to_plain(&console.end_capture());
+        assert_eq!(
+            captured.lines().map(str::trim_end).collect::<Vec<_>>(),
+            ["[INFO] one", "two"]
+        );
+        assert!(captured.ends_with('\n'));
+    }
 
     #[test]
     fn test_log_debug() {
