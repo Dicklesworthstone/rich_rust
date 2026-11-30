@@ -65,6 +65,8 @@ pub struct RichLogger {
     last_time: Mutex<Option<String>>,
     rich_tracebacks: bool,
     tracebacks_extra_lines: usize,
+    #[cfg(feature = "syntax")]
+    tracebacks_theme: Option<String>,
 }
 
 impl RichLogger {
@@ -89,6 +91,8 @@ impl RichLogger {
             last_time: Mutex::new(None),
             rich_tracebacks: false,
             tracebacks_extra_lines: 3,
+            #[cfg(feature = "syntax")]
+            tracebacks_theme: None,
         }
     }
 
@@ -184,6 +188,15 @@ impl RichLogger {
     #[must_use]
     pub fn tracebacks_extra_lines(mut self, extra_lines: usize) -> Self {
         self.tracebacks_extra_lines = extra_lines;
+        self
+    }
+
+    /// Enable syntax highlighting for source excerpts in error logs.
+    /// Uses the same theme names as [`Traceback::source_theme`].
+    #[cfg(feature = "syntax")]
+    #[must_use]
+    pub fn tracebacks_theme(mut self, theme: impl Into<String>) -> Self {
+        self.tracebacks_theme = Some(theme.into());
         self
     }
 
@@ -342,13 +355,10 @@ impl RichLogger {
         let exception_message = record.args().to_string();
 
         #[cfg(feature = "backtrace")]
-        {
-            Traceback::capture(exception_type, exception_message)
-                .extra_lines(self.tracebacks_extra_lines)
-        }
+        let report = Traceback::capture(exception_type, exception_message);
 
         #[cfg(not(feature = "backtrace"))]
-        {
+        let report = {
             let name = record.module_path().unwrap_or(record.target()).to_string();
 
             let line = record.line().unwrap_or(0) as usize;
@@ -358,8 +368,13 @@ impl RichLogger {
             }
 
             Traceback::new(vec![frame], exception_type, exception_message)
-                .extra_lines(self.tracebacks_extra_lines)
+        };
+        let report = report.extra_lines(self.tracebacks_extra_lines);
+        #[cfg(feature = "syntax")]
+        if let Some(theme) = &self.tracebacks_theme {
+            return report.source_theme(theme);
         }
+        report
     }
 }
 

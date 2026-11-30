@@ -122,6 +122,8 @@ pub struct Traceback {
     title: Text,
     extra_lines: usize,
     show_locals: bool,
+    #[cfg(feature = "syntax")]
+    source_theme: Option<String>,
     sources: Vec<String>,
     source_chain_end: Option<SourceChainEnd>,
     show_empty_stack: bool,
@@ -152,6 +154,8 @@ impl Traceback {
             ),
             extra_lines: 0,
             show_locals: false,
+            #[cfg(feature = "syntax")]
+            source_theme: None,
             sources: Vec::new(),
             source_chain_end: None,
             show_empty_stack: true,
@@ -217,6 +221,16 @@ impl Traceback {
     #[must_use]
     pub fn extra_lines(mut self, extra_lines: usize) -> Self {
         self.extra_lines = extra_lines;
+        self
+    }
+
+    /// Highlight frame source with the selected [`Syntax`](super::Syntax) theme.
+    /// The filename and first line identify the language. Frames with no filename
+    /// use Rust. Unknown themes fall back to the built-in compatibility theme.
+    #[cfg(feature = "syntax")]
+    #[must_use]
+    pub fn source_theme(mut self, theme: impl Into<String>) -> Self {
+        self.source_theme = Some(theme.into());
         self
     }
 
@@ -404,6 +418,52 @@ impl Traceback {
 }
 
 impl Traceback {
+    fn source_rows(
+        &self,
+        frame: &TracebackFrame,
+        source: String,
+        first_line: usize,
+        start: usize,
+        end: usize,
+    ) -> Vec<Vec<Segment<'static>>> {
+        let start_idx = start - first_line;
+        let count = end - start + 1;
+        #[cfg(feature = "syntax")]
+        if let Some(theme) = &self.source_theme {
+            use super::Syntax;
+
+            let error_line = frame.line - first_line + 1;
+            let syntax = if let Some(filename) = &frame.filename {
+                Syntax::from_source_path(source, filename)
+            } else {
+                Syntax::new(source, "rust")
+            }
+            .theme(theme)
+            .line_range(start_idx + 1..=end - first_line + 1)
+            .stylize_range(
+                Style::new().bold(),
+                (error_line, 0)..(error_line, usize::MAX),
+            );
+            let mut rows = split_lines(syntax.render_for_console(0).into_iter());
+            // A selected range emits a line ending after its last source row.
+            rows.truncate(count);
+            return rows;
+        }
+
+        source
+            .lines()
+            .skip(start_idx)
+            .take(count)
+            .zip(start..=end)
+            .map(|(code, line)| {
+                vec![Segment::new(
+                    code.to_owned(),
+                    (line == frame.line).then(|| Style::new().bold()),
+                )]
+            })
+            .collect()
+    }
+
     fn frame_lines(&self) -> Vec<Vec<Segment<'static>>> {
         // Define styles for traceback components
         let file_style = Style::parse("cyan").ok();
@@ -411,7 +471,6 @@ impl Traceback {
         let func_style = Style::parse("bright_green").ok();
         let separator_style = None;
         let dim_style = Style::parse("dim").ok();
-        let error_line_style = Style::parse("bold").ok();
         let exception_type_style = Style::parse("bold bright_red").ok();
 
         let mut content_lines: Vec<Vec<Segment<'static>>> = Vec::new();
@@ -440,45 +499,38 @@ impl Traceback {
                 content_lines.push(vec![Segment::new(String::new(), None)]);
 
                 // Render source context with line numbers
-                let source_lines: Vec<&str> = source.lines().collect();
-                let last_line = first_line.saturating_add(source_lines.len().saturating_sub(1));
+                let line_count = source.lines().count();
+                let last_line = first_line.saturating_add(line_count.saturating_sub(1));
 
                 // Calculate which lines to show based on extra_lines
                 let start = frame.line.saturating_sub(self.extra_lines).max(first_line);
                 let end = frame.line.saturating_add(self.extra_lines).min(last_line);
 
-                if start <= end && frame.line >= first_line && frame.line <= last_line {
+                if line_count != 0 && start <= end && (first_line..=last_line).contains(&frame.line)
+                {
+                    let rows = self.source_rows(frame, source, first_line, start, end);
                     let line_number_width = end.to_string().len() + 5;
+                    for (line_no, code) in (start..=end).zip(rows) {
+                        let is_error_line = line_no == frame.line;
+                        let indicator = if is_error_line { "❱" } else { " " };
 
-                    for line_no in start..=end {
-                        let source_idx = line_no.saturating_sub(first_line);
-                        if source_idx < source_lines.len() {
-                            let code = source_lines[source_idx];
-                            let is_error_line = line_no == frame.line;
-                            let indicator = if is_error_line { "❱" } else { " " };
-                            let line_style = if is_error_line {
-                                error_line_style.clone()
-                            } else {
-                                None
-                            };
+                        // Style for the indicator: bold red for error line, dim otherwise
+                        let indicator_style = if is_error_line {
+                            exception_type_style.clone() // reuse bold red
+                        } else {
+                            dim_style.clone()
+                        };
 
-                            // Style for the indicator: bold red for error line, dim otherwise
-                            let indicator_style = if is_error_line {
-                                exception_type_style.clone() // reuse bold red
-                            } else {
-                                dim_style.clone()
-                            };
-
-                            content_lines.push(vec![
-                                Segment::new(indicator.to_string(), indicator_style),
-                                Segment::new(" ", None),
-                                Segment::new(
-                                    format!("{line_no:<line_number_width$}"),
-                                    lineno_style.clone(),
-                                ),
-                                Segment::new(code.to_string(), line_style),
-                            ]);
-                        }
+                        let mut line = vec![
+                            Segment::new(indicator.to_string(), indicator_style),
+                            Segment::new(" ", None),
+                            Segment::new(
+                                format!("{line_no:<line_number_width$}"),
+                                lineno_style.clone(),
+                            ),
+                        ];
+                        line.extend(code);
+                        content_lines.push(line);
                     }
                 }
 
@@ -1041,6 +1093,34 @@ mod tests {
 
         // Should show exception info
         assert!(output.contains("PanicError: oops"));
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn themed_frame_source_preserves_lexer_state_and_original_numbers() {
+        use crate::color::Color;
+        use crate::style::Attributes;
+
+        let frame = TracebackFrame::new("report", 52)
+            .filename("embedded.rs")
+            .source_context("let x = r#\"open\n  still inside\n\"#; 42;", 51);
+        let report =
+            Traceback::new(vec![frame], "Error", "message").source_theme("python-rich-default");
+        let rows = report.frame_lines();
+        let row = rows
+            .iter()
+            .find(|row| row.iter().any(|s| s.text.contains("still inside")))
+            .unwrap();
+        let code = row
+            .iter()
+            .find(|s| s.text.contains("still inside"))
+            .unwrap();
+        let style = code.style.as_ref().unwrap();
+        assert_eq!(style.color, Some(Color::from_rgb(230, 219, 116)));
+        assert!(style.attributes.contains(Attributes::BOLD));
+        assert!(row.iter().any(|s| s.text.trim() == "52"));
+        assert!(row.iter().any(|s| s.text == "❱"));
+        assert!(rows.iter().flatten().all(|s| !s.text.contains("let x")));
     }
 
     #[test]
