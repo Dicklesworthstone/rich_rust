@@ -94,7 +94,7 @@ use crate::live::LiveInner;
 use crate::markup;
 use crate::measure::{Measurement, RichMeasure};
 use crate::protocol::{RichCast, RichCastOutput};
-use crate::renderables::Renderable;
+use crate::renderables::{Renderable, Rule};
 use crate::segment::{ControlCode, ControlType, Segment};
 use crate::style::{Attributes, Style, StyleParseError};
 use crate::sync::lock_recover;
@@ -1406,39 +1406,28 @@ impl Console {
 
     /// Print a blank line.
     pub fn line(&self) {
-        let mut file = lock_recover(&self.file);
-        let _ = writeln!(file);
+        let _ = self.write_rendered_segments(vec![Segment::line()]);
     }
 
     /// Print a rule (horizontal line).
     pub fn rule(&self, title: Option<&str>) {
         let width = self.width();
-        let line_char = if self.safe_box { '-' } else { '\u{2500}' };
-
-        let mut file = lock_recover(&self.file);
-        if let Some(title) = title {
-            // Ensure title fits within width, accounting for 2 spaces padding
-            let max_title_width = width.saturating_sub(2);
-            let title_len = crate::cells::cell_len(title);
-
-            let display_title = if title_len > max_title_width {
-                let mut t = Text::new(title);
-                t.truncate(max_title_width, OverflowMethod::Ellipsis, false);
-                t.plain().to_string()
-            } else {
-                title.to_string()
-            };
-
-            let display_len = crate::cells::cell_len(&display_title);
-            let available = width.saturating_sub(display_len + 2);
-            let left_pad = available / 2;
-            let right_pad = available - left_pad;
-            let left = line_char.to_string().repeat(left_pad);
-            let right = line_char.to_string().repeat(right_pad);
-            let _ = writeln!(file, "{left} {display_title} {right}");
+        let mut rule = if let Some(title) = title {
+            let mut text = Text::styled(
+                title.replace(['\r', '\n'], " "),
+                self.get_style("rule.text"),
+            );
+            if width >= 2 {
+                text.truncate(width - 2, OverflowMethod::Ellipsis, false);
+            }
+            Rule::with_title(text)
         } else {
-            let _ = writeln!(file, "{}", line_char.to_string().repeat(width));
+            Rule::new()
+        };
+        if self.safe_box {
+            rule = rule.character("-");
         }
+        let _ = self.write_rendered_segments(rule.style(self.get_style("rule.line")).render(width));
     }
 
     /// Clear the screen.
@@ -3332,6 +3321,39 @@ mod tests {
     }
 
     // ========== Rule Method Tests ==========
+
+    #[test]
+    fn rules_and_blank_lines_use_the_recorded_hook_pipeline() {
+        struct MarkOutput;
+        impl RenderHook for MarkOutput {
+            fn process(&self, _: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                let mut marked = vec![Segment::plain(">")];
+                marked.extend_from_slice(segments);
+                marked
+            }
+        }
+        let console = Console::builder()
+            .width(8)
+            .safe_box(true)
+            .file(Box::new(io::sink()))
+            .build();
+        console.push_render_hook(Arc::new(MarkOutput));
+        console.begin_capture();
+        console.line();
+        console.rule(Some("界"));
+        console.rule(None);
+        let captured = console.end_capture();
+        assert_eq!(
+            Console::segments_to_plain(&captured),
+            ">\n>-- 界 --\n>--------\n"
+        );
+        let rule_style = console.get_style("rule.line");
+        assert!(
+            captured
+                .iter()
+                .any(|seg| seg.text == "--------" && seg.style.as_ref() == Some(&rule_style))
+        );
+    }
 
     #[test]
     fn test_rule_without_title() {
