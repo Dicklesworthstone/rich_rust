@@ -674,18 +674,18 @@ impl Style {
         static CACHE: LazyLock<Mutex<LruCache<String, Style>>> =
             LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(512).expect("non-zero"))));
 
-        let normalized = style.trim().to_lowercase();
+        let definition = style.trim();
 
         {
             let mut cache = lock_recover(&CACHE);
-            if let Some(cached) = cache.get(&normalized) {
+            if let Some(cached) = cache.get(definition) {
                 return Ok(cached.clone());
             }
         }
 
-        let result = Self::parse_uncached(&normalized)?;
+        let result = Self::parse_uncached(definition)?;
 
-        lock_recover(&CACHE).put(normalized, result.clone());
+        lock_recover(&CACHE).put(definition.to_owned(), result.clone());
 
         Ok(result)
     }
@@ -704,97 +704,40 @@ impl Style {
     }
 
     fn parse_uncached(style: &str) -> Result<Self, StyleParseError> {
-        if style.is_empty() || style == "none" {
+        if style.is_empty() || style.eq_ignore_ascii_case("none") {
             return Ok(Self::null());
         }
 
         let mut result = Style::new();
-        let words: Vec<&str> = style.split_whitespace().collect();
-        let mut i = 0;
+        let mut words = style.split_whitespace();
 
-        while i < words.len() {
-            let word = words[i];
-
-            // Handle "not <attribute>"
-            if word == "not" {
-                if i + 1 >= words.len() {
-                    return Err(StyleParseError::InvalidFormat(
-                        "'not' requires an attribute".to_string(),
-                    ));
-                }
-                i += 1;
-                let attr_name = words[i];
-                if let Some(attr) = parse_attribute(attr_name) {
-                    result = result.not(attr);
-                } else {
-                    return Err(StyleParseError::UnknownAttribute(attr_name.to_string()));
-                }
-                i += 1;
-                continue;
+        while let Some(word) = words.next() {
+            if word.eq_ignore_ascii_case("not") {
+                let name = words.next().ok_or_else(|| {
+                    StyleParseError::InvalidFormat("'not' requires an attribute".to_string())
+                })?;
+                let attr = parse_attribute(name)
+                    .ok_or_else(|| StyleParseError::UnknownAttribute(name.to_owned()))?;
+                result = result.not(attr);
+            } else if word.eq_ignore_ascii_case("on") {
+                let color = words.next().ok_or_else(|| {
+                    StyleParseError::InvalidFormat("'on' requires a color".to_string())
+                })?;
+                result = result.bgcolor_str(color)?;
+            } else if word.eq_ignore_ascii_case("link") {
+                let url = words.next().ok_or_else(|| {
+                    StyleParseError::InvalidFormat("'link' requires a URL".to_string())
+                })?;
+                result = result.link(url);
+            } else if let Some(attr) = parse_attribute(word) {
+                result.attributes.insert(attr);
+                result.set_attributes.insert(attr);
+                result.null = false;
+            } else if let Ok(color) = Color::parse(word) {
+                result = result.color(color);
+            } else {
+                return Err(StyleParseError::UnknownToken(word.to_owned()));
             }
-
-            // Handle "on <color>" for background
-            if word == "on" {
-                if i + 1 >= words.len() {
-                    return Err(StyleParseError::InvalidFormat(
-                        "'on' requires a color".to_string(),
-                    ));
-                }
-                i += 1;
-                let color_name = words[i];
-                result = result.bgcolor_str(color_name)?;
-                i += 1;
-                continue;
-            }
-
-            // Handle "link <url>"
-            if word == "link" {
-                if i + 1 >= words.len() {
-                    return Err(StyleParseError::InvalidFormat(
-                        "'link' requires a URL".to_string(),
-                    ));
-                }
-                i += 1;
-                result = result.link(words[i]);
-                i += 1;
-                continue;
-            }
-
-            // Try as attribute
-            if let Some(attr) = parse_attribute(word) {
-                match attr {
-                    Attributes::BOLD => result = result.bold(),
-                    Attributes::DIM => result = result.dim(),
-                    Attributes::ITALIC => result = result.italic(),
-                    Attributes::UNDERLINE => result = result.underline(),
-                    Attributes::BLINK => result = result.blink(),
-                    Attributes::REVERSE => result = result.reverse(),
-                    Attributes::CONCEAL => result = result.conceal(),
-                    Attributes::STRIKE => result = result.strike(),
-                    Attributes::OVERLINE => result = result.overline(),
-                    // Attributes without dedicated builder methods
-                    Attributes::BLINK2
-                    | Attributes::UNDERLINE2
-                    | Attributes::FRAME
-                    | Attributes::ENCIRCLE => {
-                        result.attributes.insert(attr);
-                        result.set_attributes.insert(attr);
-                        result.null = false;
-                    }
-                    _ => {}
-                }
-                i += 1;
-                continue;
-            }
-
-            // Try as foreground color
-            if Color::parse(word).is_ok() {
-                result = result.color_str(word)?;
-                i += 1;
-                continue;
-            }
-
-            return Err(StyleParseError::UnknownToken(word.to_string()));
         }
 
         Ok(result)
@@ -848,13 +791,19 @@ impl fmt::Display for Style {
             (Attributes::ITALIC, "italic"),
             (Attributes::UNDERLINE, "underline"),
             (Attributes::BLINK, "blink"),
+            (Attributes::BLINK2, "blink2"),
             (Attributes::REVERSE, "reverse"),
             (Attributes::CONCEAL, "conceal"),
             (Attributes::STRIKE, "strike"),
+            (Attributes::UNDERLINE2, "underline2"),
+            (Attributes::FRAME, "frame"),
+            (Attributes::ENCIRCLE, "encircle"),
             (Attributes::OVERLINE, "overline"),
         ] {
             if self.attributes.contains(attr) {
                 parts.push(name.to_string());
+            } else if self.set_attributes.contains(attr) {
+                parts.push(format!("not {name}"));
             }
         }
 
@@ -931,6 +880,13 @@ impl From<[u8; 3]> for Style {
 
 /// Parse an attribute name to its flag.
 fn parse_attribute(name: &str) -> Option<Attributes> {
+    let lowercase;
+    let name = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        lowercase = name.to_ascii_lowercase();
+        lowercase.as_str()
+    } else {
+        name
+    };
     match name {
         "bold" | "b" => Some(Attributes::BOLD),
         "dim" | "d" => Some(Attributes::DIM),
@@ -1121,6 +1077,51 @@ mod tests {
     fn test_style_parse_link() {
         let style = Style::parse("link https://example.com").unwrap();
         assert_eq!(style.link, Some("https://example.com".to_string()));
+    }
+
+    #[test]
+    fn parse_preserves_hyperlink_targets_in_styles_cache_and_osc8() {
+        let upper = "https://example.org/Build/Über?Token=AB12#Overview";
+        let lower = "https://example.org/build/über?token=ab12#overview";
+        for url in [upper, lower, upper] {
+            let definition = format!("BoLD ReD ON BLuE NoT ItALiC LiNk {url}");
+            let style = Style::parse(&definition).unwrap();
+            assert_eq!(style.link.as_deref(), Some(url));
+            assert!(style.attributes.contains(Attributes::BOLD));
+            assert!(style.set_attributes.contains(Attributes::ITALIC));
+            assert!(!style.attributes.contains(Attributes::ITALIC));
+            assert_eq!(style.color, Some(Color::parse("red").unwrap()));
+            assert_eq!(style.bgcolor, Some(Color::parse("blue").unwrap()));
+            assert!(style.render("link", ColorSystem::TrueColor).contains(url));
+            assert_eq!(Style::parse(&Style::normalize(&definition)).unwrap(), style);
+        }
+    }
+
+    #[test]
+    fn normalization_preserves_explicit_attributes_for_nested_markup() {
+        for name in [
+            "blink2",
+            "underline2",
+            "frame",
+            "encircle",
+            "not bold",
+            "not underline2",
+        ] {
+            assert_eq!(Style::normalize(name), name);
+        }
+        let text = crate::markup::render("[bold][not bold]quiet[/]loud[/]").unwrap();
+        let segments = text.render("");
+        let is_bold = |word| {
+            segments
+                .iter()
+                .find(|s| s.text == word)
+                .unwrap()
+                .style
+                .as_ref()
+                .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+        };
+        assert!(!is_bold("quiet"));
+        assert!(is_bold("loud"));
     }
 
     #[test]
