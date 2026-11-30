@@ -187,7 +187,18 @@ pub use syntax::{Syntax, SyntaxError};
 #[cfg(feature = "syntax")]
 impl Renderable for Syntax {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.render_for_console(options.max_width)
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if options.max_width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let segments = if height == usize::MAX {
+            self.render_for_console(options.max_width)
+        } else {
+            self.render_for_console_with_height(options.max_width, height)
+        };
+        truncate_rendered_height(segments, height)
     }
 }
 
@@ -201,8 +212,38 @@ pub use markdown::Markdown;
 #[cfg(feature = "markdown")]
 impl Renderable for Markdown {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.render(options.max_width).into_iter().collect()
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if options.max_width == 0 || height == 0 {
+            return Vec::new();
+        }
+        truncate_rendered_height(self.render(options.max_width), height)
     }
+}
+
+#[cfg(any(feature = "syntax", feature = "markdown"))]
+fn truncate_rendered_height(mut segments: Vec<Segment<'_>>, height: usize) -> Vec<Segment<'_>> {
+    if height == usize::MAX {
+        return segments;
+    }
+    let mut remaining = height;
+    for (index, segment) in segments.iter_mut().enumerate() {
+        if segment.is_control() {
+            continue;
+        }
+        if let Some((end, _)) = segment.text.match_indices('\n').nth(remaining - 1) {
+            if end == 0 {
+                segments.truncate(index);
+            } else {
+                segment.text = segment.text[..end].to_owned().into();
+                segments.truncate(index + 1);
+            }
+            return segments;
+        }
+        remaining -= segment.text.bytes().filter(|byte| *byte == b'\n').count();
+    }
+    segments
 }
 
 // Phase 4: JSON rendering (requires "json" feature)
@@ -271,5 +312,268 @@ mod tests {
             .expect("print_segments_to failed");
         let ansi = String::from_utf8(buf).expect("utf8");
         assert!(ansi.contains("\x1b["));
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    #[cfg(feature = "syntax")]
+    mod syntax {
+        use crate::color::Color;
+        use crate::console::Console;
+        use crate::renderables::{Renderable, Syntax};
+        use crate::style::Style;
+
+        #[test]
+        fn syntax_renderable_rejects_empty_viewports_before_expanding_source() {
+            let console = Console::builder().width(8).build();
+            let syntax = Syntax::new("\tcontent", "rust")
+                .tab_size(usize::MAX)
+                .padding(usize::MAX, usize::MAX);
+            for options in [
+                console.options().update_width(0),
+                console.options().update_height(0),
+                console.options().update_dimensions(0, 0),
+            ] {
+                assert!(Renderable::render(&syntax, &console, &options).is_empty());
+            }
+
+            // The direct API still supports natural-width output for inline code.
+            let inline = Syntax::new("x", "text");
+            assert_eq!(
+                inline.render(None).unwrap(),
+                inline.render(Some(0)).unwrap()
+            );
+        }
+
+        #[test]
+        fn syntax_explicit_height_clips_rows_without_limiting_scrolling_output() {
+            let console = Console::builder().width(8).build();
+            let syntax = Syntax::new("first\nsecond\nthird", "rust");
+            let mut options = console.options();
+            options.max_height = 1;
+            let scrolling: String = Renderable::render(&syntax, &console, &options)
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(scrolling, "first   \nsecond  \nthird   \n");
+
+            let clipped: String = Renderable::render(&syntax, &console, &options.update_height(2))
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(clipped, "first   ");
+
+            options.max_height = 3;
+            let clipped: String = Renderable::render(&syntax, &console, &options.update_height(2))
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(clipped, "first   \nsecond  ");
+        }
+
+        #[test]
+        fn bounded_syntax_handles_extreme_padding_and_tab_stops() {
+            let console = Console::builder().width(5).build();
+            let options = console.options().update_height(2);
+            for (syntax, expected) in [
+                (
+                    Syntax::new("\tx\nnext", "text").tab_size(usize::MAX),
+                    "     \nnext ",
+                ),
+                (
+                    Syntax::new("\tx", "text")
+                        .tab_size(usize::MAX)
+                        .word_wrap(Some(5)),
+                    "     \n     ",
+                ),
+                (
+                    Syntax::new("hidden", "text").padding(usize::MAX, usize::MAX),
+                    "     \n     ",
+                ),
+                (
+                    Syntax::new("hidden", "text").padding(0, usize::MAX),
+                    "     \n",
+                ),
+            ] {
+                let actual: String = Renderable::render(&syntax, &console, &options)
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+
+            // A width alone is sufficient to bound a cropped tab expansion.
+            let syntax = Syntax::new("\tx", "text").tab_size(usize::MAX);
+            let actual: String = syntax
+                .render(Some(5))
+                .unwrap()
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(actual, "     \n");
+        }
+
+        #[test]
+        fn bounded_syntax_preserves_wrap_boundaries_and_partial_unicode_cells() {
+            let console = Console::builder().width(5).build();
+            for (syntax, width, expected) in [
+                (
+                    Syntax::new("aa bbbbbbbbb", "text").word_wrap(Some(5)),
+                    5,
+                    "aa   ",
+                ),
+                (Syntax::new("界\tX", "text"), 3, "界 "),
+                (Syntax::new("e\u{301}\tX", "text"), 2, "e\u{301} "),
+                (Syntax::new("界", "text"), 1, " "),
+                (Syntax::new("界x", "text").word_wrap(Some(1)), 1, " "),
+                (Syntax::new("\tx", "text").indent_guides(true), 2, "│ "),
+            ] {
+                let options = console.options().update_dimensions(width, 1);
+                let actual: String = Renderable::render(&syntax, &console, &options)
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+
+        #[test]
+        fn bounded_syntax_preserves_lexer_context_and_skips_hidden_expansions() {
+            let console = Console::builder().width(24).build();
+            let syntax = Syntax::new("/*\tcontinued\ncomment */ let x = 1;\n\thidden", "rust")
+                .tab_size(usize::MAX);
+            let rendered =
+                Renderable::render(&syntax, &console, &console.options().update_height(2));
+            let plain: String = rendered
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, "/*                      \ncomment */ let x = 1;   ");
+            for (token, expected_color) in [
+                ("comment */", Color::from_rgb(117, 113, 94)),
+                ("let", Color::from_rgb(102, 217, 239)),
+                ("1", Color::from_rgb(174, 129, 255)),
+            ] {
+                let segment = rendered
+                    .iter()
+                    .find(|segment| segment.text == token)
+                    .expect("visible tokens keep their source styles");
+                assert_eq!(segment.style.as_ref().unwrap().color, Some(expected_color));
+            }
+
+            let hidden = Syntax::new("visible\n\thidden", "text")
+                .tab_size(usize::MAX)
+                .word_wrap(Some(24));
+            let rendered =
+                Renderable::render(&hidden, &console, &console.options().update_height(1));
+            assert_eq!(
+                rendered
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect::<String>(),
+                "visible                 "
+            );
+        }
+
+        #[test]
+        fn bounded_source_ranges_remain_aligned_after_dedenting_and_expanding_tabs() {
+            let console = Console::builder().width(6).build();
+            let syntax = Syntax::new(
+                "    omitted\r\n    界\talpha beta gamma\r\n    hidden",
+                "text",
+            )
+            .dedent(true)
+            .line_range(2..=3)
+            .word_wrap(Some(6))
+            .stylize_range(
+                Style::new().underline().link("https://example.org/source"),
+                (2, 1)..(2, 8),
+            );
+            let rendered =
+                Renderable::render(&syntax, &console, &console.options().update_height(2));
+            let plain: String = rendered
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, "界    \nalpha ");
+            let marked: String = rendered
+                .iter()
+                .filter(|segment| {
+                    segment.style.as_ref().is_some_and(|style| {
+                        style.link.as_deref() == Some("https://example.org/source")
+                            && style
+                                .attributes
+                                .contains(crate::style::Attributes::UNDERLINE)
+                    })
+                })
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(marked, "  alpha");
+        }
+    }
+
+    #[cfg(feature = "markdown")]
+    mod markdown {
+        use crate::console::Console;
+        use crate::renderables::{Markdown, Renderable};
+        use crate::style::Attributes;
+
+        #[test]
+        fn markdown_renderable_honors_explicit_viewports_and_preserves_styles() {
+            let console = Console::builder().width(8).build();
+            let markdown = Markdown::new("[first](https://example.org)  \n**second**  \nthird");
+            for options in [
+                console.options().update_width(0),
+                console.options().update_height(0),
+            ] {
+                assert!(Renderable::render(&markdown, &console, &options).is_empty());
+            }
+
+            let rendered = Renderable::render(
+                &markdown,
+                &console,
+                &console.options().update_dimensions(8, 2),
+            );
+            let plain: String = rendered
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, "first   \nsecond  ");
+            let first = rendered
+                .iter()
+                .find(|segment| segment.text == "first")
+                .unwrap();
+            assert_eq!(
+                first.style.as_ref().unwrap().link.as_deref(),
+                Some("https://example.org")
+            );
+            let second = rendered
+                .iter()
+                .find(|segment| segment.text == "second")
+                .unwrap();
+            assert!(
+                second
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+
+            let mut options = console.options();
+            options.max_height = 1;
+            let scrolling: String = Renderable::render(&markdown, &console, &options)
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(scrolling.contains("third"));
+            let clipped: String =
+                Renderable::render(&markdown, &console, &options.update_height(3))
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect();
+            assert_eq!(clipped, "first   ");
+        }
     }
 }
