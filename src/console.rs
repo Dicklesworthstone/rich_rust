@@ -203,6 +203,32 @@ impl ConsoleOptions {
     }
 }
 
+/// One borrowed argument to [`Console::print_items`].
+///
+/// Strings use the console's markup, emoji, and highlighting settings. Prepared
+/// text keeps its existing styles. Other renderables supply their own segments.
+#[derive(Clone, Copy)]
+pub enum PrintItem<'a> {
+    /// A string to parse and highlight with the active console.
+    Str(&'a str),
+    /// A prepared inline value with its original styles and links.
+    Text(&'a Text),
+    /// A block that renders itself with the current layout options.
+    Renderable(&'a dyn Renderable),
+}
+
+impl<'a> From<&'a str> for PrintItem<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Str(value)
+    }
+}
+
+impl<'a> From<&'a Text> for PrintItem<'a> {
+    fn from(value: &'a Text) -> Self {
+        Self::Text(value)
+    }
+}
+
 /// Print options for controlling output.
 #[derive(Clone, Default)]
 pub struct PrintOptions {
@@ -864,6 +890,39 @@ impl Console {
         self.print_with_options(content, &PrintOptions::new().with_markup(self.markup));
     }
 
+    /// Print several values in one output operation. Adjacent strings and
+    /// prepared text share one line layout and a separator. Renderables interrupt
+    /// the text run and keep their own line endings.
+    ///
+    /// ```
+    /// use rich_rust::prelude::*;
+    ///
+    /// let console = Console::new();
+    /// let status = Text::styled("ready", Style::new().bold());
+    /// console.print_items(&["Status".into(), (&status).into()]);
+    /// ```
+    pub fn print_items(&self, items: &[PrintItem<'_>]) {
+        self.print_items_with_options(items, &PrintOptions::new());
+    }
+
+    /// Print multiple values with per-call formatting. Each run of text
+    /// receives the configured terminator. An empty argument list prints a blank line.
+    pub fn print_items_with_options(&self, items: &[PrintItem<'_>], options: &PrintOptions) {
+        let segments = self.render_items_segments(items, options);
+        let _ = self.write_rendered_segments(segments);
+    }
+
+    /// Write a multi-value print to a specific writer, propagating I/O errors.
+    pub fn print_items_to<W: Write>(
+        &self,
+        writer: &mut W,
+        items: &[PrintItem<'_>],
+        options: &PrintOptions,
+    ) -> io::Result<()> {
+        let segments = self.render_items_segments(items, options);
+        self.write_rendered_segments_to(writer, segments)
+    }
+
     /// Print a prepared Text object.
     pub fn print_text(&self, text: &Text) {
         let segments = self.render_text_segments(text, &self.options(), &text.end);
@@ -912,20 +971,10 @@ impl Console {
         match crate::protocol::rich_cast(value) {
             RichCastOutput::Str(text) => self.render_str_segments(&text, options),
             RichCastOutput::Renderable(renderable) => {
-                let options = self.options();
-                renderable
-                    .render(self, &options)
-                    .into_iter()
-                    .map(Segment::into_owned)
-                    .collect()
+                self.render_items_segments(&[PrintItem::Renderable(renderable.as_ref())], options)
             }
             RichCastOutput::Castable(renderable) => {
-                let options = self.options();
-                renderable
-                    .render(self, &options)
-                    .into_iter()
-                    .map(Segment::into_owned)
-                    .collect()
+                self.render_items_segments(&[PrintItem::Renderable(renderable.as_ref())], options)
             }
         }
     }
@@ -935,7 +984,7 @@ impl Console {
         self.print_cast_with_options(value, &PrintOptions::new().with_markup(self.markup));
     }
 
-    /// Print a castable value with custom options (string options apply when the cast yields a string).
+    /// Print a castable value with custom formatting for its resolved type.
     pub fn print_cast_with_options(&self, value: &dyn RichCast, options: &PrintOptions) {
         let segments = self.render_rich_cast_segments(value, options);
         let _ = self.write_rendered_segments(segments);
@@ -1095,31 +1144,87 @@ impl Console {
         text
     }
 
-    fn render_str_segments(&self, content: &str, options: &PrintOptions) -> Vec<Segment<'static>> {
-        let mut text = self.prepare_text(content, options);
-        if let Some(justify) = options.justify {
-            text.justify = justify;
-        }
-        if let Some(overflow) = options.overflow {
-            text.overflow = overflow;
-        }
-        if let Some(no_wrap) = options.no_wrap {
-            text.no_wrap = no_wrap;
-        }
-        // Soft wrapping leaves line breaks to the terminal. Explicit formatting
-        // options take precedence over the mode's defaults, as in Python Rich.
-        if options.soft_wrap {
-            text.no_wrap = options.no_wrap.unwrap_or(true);
-            text.overflow = options.overflow.unwrap_or(OverflowMethod::Ignore);
-        }
-
+    fn print_render_options(&self, options: &PrintOptions) -> ConsoleOptions {
         let mut render_options = self.options();
         if let Some(width) = options.width {
             render_options = render_options.update_width(width);
         }
-        let end = if options.no_newline { "" } else { &options.end };
-        let mut segments = self.render_text_segments(&text, &render_options, end);
+        render_options.justify = options.justify;
+        render_options.overflow = options
+            .overflow
+            .or(options.soft_wrap.then_some(OverflowMethod::Ignore));
+        render_options.no_wrap = options.no_wrap.or(options.soft_wrap.then_some(true));
+        render_options.highlight = options.highlight.or(render_options.highlight);
+        render_options.markup = options.markup.or(render_options.markup);
+        render_options
+    }
 
+    fn render_str_segments(&self, content: &str, options: &PrintOptions) -> Vec<Segment<'static>> {
+        let text = self.prepare_text(content, options);
+        let render_options = self.print_render_options(options);
+        let end = if options.no_newline { "" } else { &options.end };
+        let segments = self.render_text_segments(&text, &render_options, end);
+        Self::finish_print_segments(segments, render_options.max_width, options)
+    }
+
+    fn render_items_segments(
+        &self,
+        items: &[PrintItem<'_>],
+        options: &PrintOptions,
+    ) -> Vec<Segment<'static>> {
+        let render_options = self.print_render_options(options);
+        let end = if options.no_newline { "" } else { &options.end };
+        let mut segments = Vec::new();
+        if render_options.max_width == 0 {
+            return segments;
+        }
+        if items.is_empty() {
+            segments.push(Segment::line());
+        }
+
+        let mut run: Option<Text> = None;
+        for item in items {
+            let prepared;
+            let text = match item {
+                PrintItem::Str(value) => {
+                    prepared = self.prepare_text(value, options);
+                    &prepared
+                }
+                PrintItem::Text(value) => *value,
+                PrintItem::Renderable(block) => {
+                    if let Some(text) = run.take() {
+                        segments.extend(self.render_text_segments(&text, &render_options, end));
+                    }
+                    segments.extend(
+                        block
+                            .render(self, &render_options)
+                            .into_iter()
+                            .map(Segment::into_owned),
+                    );
+                    continue;
+                }
+            };
+            if let Some(joined) = &mut run {
+                joined.append(&options.sep);
+            }
+            run.get_or_insert_with(|| {
+                let mut joined = Text::new("");
+                joined.tab_size = self.tab_size;
+                joined
+            })
+            .append_text(text);
+        }
+        if let Some(text) = run {
+            segments.extend(self.render_text_segments(&text, &render_options, end));
+        }
+        Self::finish_print_segments(segments, render_options.max_width, options)
+    }
+
+    fn finish_print_segments(
+        mut segments: Vec<Segment<'static>>,
+        width: usize,
+        options: &PrintOptions,
+    ) -> Vec<Segment<'static>> {
         if options.crop && !options.soft_wrap {
             let lines = crate::segment::split_lines(segments.into_iter());
             segments = Vec::new();
@@ -1127,12 +1232,7 @@ impl Console {
                 if index > 0 {
                     segments.push(Segment::line());
                 }
-                segments.extend(crate::segment::adjust_line_length(
-                    line,
-                    render_options.max_width,
-                    None,
-                    false,
-                ));
+                segments.extend(crate::segment::adjust_line_length(line, width, None, false));
             }
         }
 
@@ -3276,6 +3376,123 @@ mod tests {
         assert!(result.contains("Styled"));
         // Should contain ANSI codes for bold
         assert!(result.contains("\x1b["));
+    }
+
+    #[test]
+    fn print_items_joins_styled_text_before_wrapping_and_runs_hooks_once() {
+        struct Prefix;
+        impl RenderHook for Prefix {
+            fn process(&self, _: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                let mut marked = vec![Segment::plain(">")];
+                marked.extend_from_slice(segments);
+                marked
+            }
+        }
+        let console = Console::builder()
+            .width(10)
+            .file(Box::new(io::sink()))
+            .build();
+        console.push_render_hook(Arc::new(Prefix));
+        let literal = Text::styled("cd", Style::new().link("https://example.org"));
+        let options = PrintOptions::new()
+            .with_width(4)
+            .with_sep("|")
+            .with_style(Style::new().italic());
+        console.begin_capture();
+        console.print_items_with_options(&["[bold]ab[/]".into(), (&literal).into()], &options);
+        let segments = console.end_capture();
+        // Python Rich 13.9.4 wraps the joined run as "ab|c\nd\n".
+        assert_eq!(Console::segments_to_plain(&segments), ">ab|c\nd\n");
+        let linked: String = segments
+            .iter()
+            .filter(|s| {
+                s.style.as_ref().is_some_and(|style| {
+                    style.link.as_deref() == Some("https://example.org")
+                        && style.attributes.contains(Attributes::ITALIC)
+                })
+            })
+            .map(|s| s.text.as_ref())
+            .collect();
+        assert_eq!(linked, "cd");
+        assert!(segments.iter().any(|s| {
+            s.text == "ab"
+                && s.style.as_ref().is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+        }));
+    }
+
+    #[test]
+    fn print_items_flushes_text_around_blocks_and_forwards_layout_options() {
+        struct Probe;
+        impl Renderable for Probe {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert_eq!(options.max_width, 5);
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.highlight, Some(false));
+                assert_eq!(options.no_wrap, Some(true));
+                vec![Segment::plain("12345678\n")]
+            }
+        }
+        let console = Console::builder().width(12).force_terminal(false).build();
+        let options = PrintOptions::new()
+            .with_sep("|")
+            .with_end("!")
+            .with_width(5)
+            .with_crop(true)
+            .with_markup(false)
+            .with_highlight(false)
+            .with_no_wrap(true);
+        let mut out = Vec::new();
+        console
+            .print_items_to(
+                &mut out,
+                &[
+                    "A".into(),
+                    PrintItem::Renderable(&Probe),
+                    "B".into(),
+                    "".into(),
+                ],
+                &options,
+            )
+            .unwrap();
+        // The first text run has no newline before the block. Crop the
+        // assembled physical line once, retaining the block's newline.
+        assert_eq!(out, b"A!123\nB|!");
+    }
+
+    #[test]
+    fn print_items_matches_rich_mixed_rule_with_custom_end() {
+        let console = Console::builder().width(8).force_terminal(false).build();
+        let rule = Rule::new().character("-");
+        let options = PrintOptions::new().with_width(5).with_sep("|").with_end("!");
+        let mut output = Vec::new();
+        console
+            .print_items_to(
+                &mut output,
+                &["A".into(), PrintItem::Renderable(&rule), "B".into()],
+                &options,
+            )
+            .unwrap();
+        // Python Rich 13.9.4, Console(width=8).print("A", Rule(characters="-"), "B",
+        // width=5, sep="|", end="!").
+        assert_eq!(output, b"A!-----\nB!");
+    }
+
+    #[test]
+    fn print_items_empty_values_custom_separator_and_writer_failure() {
+        let console = Console::builder().force_terminal(false).build();
+        let mut out = Vec::new();
+        let options = PrintOptions::new().with_sep("[x]").with_no_newline(true);
+        console
+            .print_items_to(&mut out, &["".into(), "".into(), "x".into()], &options)
+            .unwrap();
+        assert_eq!(out, b"[x][x]x");
+        out.clear();
+        console.print_items_to(&mut out, &[], &options).unwrap();
+        assert_eq!(out, b"\n");
+        let err = console
+            .print_items_to(&mut io::Cursor::new([0_u8; 0]), &["x".into()], &options)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 
     #[test]

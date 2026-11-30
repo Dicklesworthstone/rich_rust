@@ -197,7 +197,7 @@ pub mod prelude {
     };
     pub use crate::console::{
         CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT, Console, ConsoleOptions, ExportHtmlOptions,
-        ExportSvgOptions, LogLevel, LogOptions,
+        ExportSvgOptions, LogLevel, LogOptions, PrintItem, PrintOptions,
     };
     pub use crate::emoji::EmojiVariant;
     pub use crate::filesize::{

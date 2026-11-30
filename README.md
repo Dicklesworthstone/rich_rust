@@ -341,6 +341,20 @@ terminator. `PrintOptions::with_soft_wrap(true)` lets the terminal wrap instead;
 explicit overflow and no-wrap options still take precedence. Capture and exports
 retain the formatted output.
 
+Use `print_items` to wrap adjacent strings and prepared text together. A
+renderable such as a panel or table can appear between text runs.
+
+```rust
+use rich_rust::prelude::*;
+
+let console = Console::new();
+let result = Text::styled("passed", Style::new().bold());
+console.print_items_with_options(
+    &["Build".into(), (&result).into()],
+    &PrintOptions::new().with_sep(" · "),
+);
+```
+
 ### 3. Create a Table
 
 ```rust

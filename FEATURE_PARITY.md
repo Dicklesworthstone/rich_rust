@@ -33,7 +33,7 @@ This document is the source of truth. If code or docs change, update this file, 
 
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
-| Console | Console print/render pipeline | Implemented | `src/console.rs` | String and prepared Text printing share width-aware rendering. Default wrapping, narrower per-print widths, tab settings, terminators, soft-wrap overrides, final cropping, and hooks/capture have regression cases in `tests/e2e_text.rs` and inline Console tests. |
+| Console | Console print/render pipeline | Implemented | `src/console.rs` | `print_items` joins adjacent strings and styled Text before wrapping, forwards per-call layout options to block renderables, and runs output hooks once per call. String and prepared Text printing share width-aware rendering. Default wrapping, narrower per-print widths, tab settings, terminators, soft-wrap overrides, final cropping, and hooks/capture have regression cases in `tests/e2e_text.rs` and inline Console tests. |
 | Console | Capture output segments | Implemented | `Console::begin_capture/end_capture` | `src/console.rs` tests |
 | Console | Plain text export | Implemented | `Console::export_text*` | `src/console.rs` tests |
 | Style | Style attributes, combine | Implemented | `src/style.rs` | Unit tests + regression tests |
@@ -166,6 +166,16 @@ guides, and partial wide-character padding. Direct natural-width Syntax renderin
 is unchanged. All seven viewport regression tests pass, covering extreme
 dimensions, wrapping, source ranges, and retained Markdown styles/hyperlinks.
 The combined Syntax/Markdown E2E and unchanged Python fixtures also pass.
+
+Inspect opts into whitespace-preserving folding for Debug field values. The JSON
+renderable also preserves whitespace within quoted keys and values, and uses JSON
+escapes for wide glyphs in a one-cell allocation. Explicit JSON height bounds
+clip physical rows. Markdown shares a parsed document across clones and retains
+the outer hyperlink on linked image badges.
+
+The pager waits for the child to exit, accepts a successful early quit, and
+replays the original text through the console after a failed exit. Its fallback
+preserves line endings and reports writer errors.
 
 ## Output / Export
 

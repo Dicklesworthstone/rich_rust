@@ -1247,6 +1247,13 @@ options take precedence. Outside soft-wrap mode, explicit cropping clips complet
 lines. Render hooks
 run after formatting, and capture records the segments that are written.
 
+`Console::print_items` collects adjacent strings and prepared Text into one
+run before wrapping. Each string is parsed and highlighted independently.
+The separator is literal, and each run receives one terminator. A renderable
+ends the current run, receives the per-call layout options, and supplies its
+own segments and line endings. Cropping and base style apply to the assembled
+output, which passes through the hooks and writer once.
+
 ## 8. Box Characters
 
 > Source: `rich/box.py` (474 lines)
