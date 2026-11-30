@@ -50,24 +50,17 @@ fn column_widths_from_top_border(line: &str, padding: usize) -> Vec<usize> {
 // Test Vector 1: expand_widths with ratios
 // =============================================================================
 //
-// SPEC (Section 14.4): "Distribute remaining space among edges based on ratio"
-//
-// Input: widths=[20,20,20], ratios=[1,2,1], available=100
-// Expected: [30,40,30] (extra 40 distributed 1:2:1)
-//
-// Expected: [30,40,30] (extra 40 distributed 1:2:1)
+// Python Rich 13.9.4 Table(expand=True, padding=0, box=box.SQUARE),
+// Console(width=104): natural widths=[20,20,20], ratios=[1,2,1].
+// The 100-cell content budget is divided as [25,50,25].
+// Primary oracle: Textualize/rich v13.9.4 rich/table.py:525-555.
 
 #[test]
 fn test_expand_widths_with_ratios() {
     init_test_logging();
     tracing::info!("Test Vector 1: expand_widths with ratios");
 
-    // Create a table with three columns having different ratios
-    // All columns have fixed width 20 initially (via content)
-    // Ratios are 1:2:1, so with 40 extra space:
-    // - Column 0 should get 10 extra (1/4 of 40)
-    // - Column 1 should get 20 extra (2/4 of 40)
-    // - Column 2 should get 10 extra (1/4 of 40)
+    // Natural content width does not add a base allocation to the ratio share.
     let mut table = Table::new()
         .expand(true)
         .box_style(&SQUARE)
@@ -85,7 +78,7 @@ fn test_expand_widths_with_ratios() {
     ]);
 
     // Calculate available width for column content
-    // Width 104: available=100 (3*20 base + 40 extra), overhead=4 with padding=0
+    // Width 104: available=100, overhead=4 with padding=0.
     let output = table.render_plain(104);
     tracing::debug!(output = %output, "Rendered table with ratios");
 
@@ -93,9 +86,87 @@ fn test_expand_widths_with_ratios() {
     let widths = column_widths_from_top_border(top_border, 0);
     assert_eq!(
         widths,
-        vec![30, 40, 30],
+        vec![25, 50, 25],
         "ratio expansion should follow 1:2:1"
     );
+}
+
+#[test]
+fn ratio_tables_reflow_measured_children_on_every_draw() {
+    use rich_rust::measure::RichMeasure;
+    use rich_rust::renderables::Renderable;
+    use std::sync::{Arc, Mutex};
+
+    struct MeasuredChild {
+        natural_width: usize,
+        text: &'static str,
+        rendered_widths: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl RichMeasure for MeasuredChild {
+        fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+            Measurement::new(1, self.natural_width)
+        }
+    }
+
+    impl Renderable for MeasuredChild {
+        fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            assert_eq!(options.size.width, options.max_width);
+            self.rendered_widths.lock().unwrap().push(options.max_width);
+            vec![Segment::styled(
+                self.text.repeat(options.max_width),
+                Style::new().bold().link("https://example.com/ratio-cell"),
+            )]
+        }
+    }
+
+    let left_widths = Arc::new(Mutex::new(Vec::new()));
+    let right_widths = Arc::new(Mutex::new(Vec::new()));
+    let table = Table::new()
+        .expand(true)
+        .box_style(&SQUARE)
+        .padding(0, 0)
+        .show_header(false)
+        .with_columns([Column::default().ratio(1), Column::default().ratio(1)])
+        .with_row_cells([
+            TableEntry::measurable(MeasuredChild {
+                natural_width: 80,
+                text: "L",
+                rendered_widths: Arc::clone(&left_widths),
+            }),
+            TableEntry::measurable(MeasuredChild {
+                natural_width: 4,
+                text: "R",
+                rendered_widths: Arc::clone(&right_widths),
+            }),
+        ]);
+    let console = Console::builder().width(80).force_terminal(false).build();
+    for (viewport, column_width) in [(63, 30), (23, 10), (63, 30)] {
+        let options = console.options().update_width(viewport);
+        let segments = Renderable::render(&table, &console, &options);
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(
+            column_widths_from_top_border(output.lines().next().unwrap(), 0),
+            [column_width, column_width]
+        );
+        assert!(
+            output
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == viewport)
+        );
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains('R')
+                && segment.style.as_ref().is_some_and(|style| {
+                    style.attributes.contains(Attributes::BOLD)
+                        && style.link.as_deref() == Some("https://example.com/ratio-cell")
+                })
+        }));
+    }
+    assert_eq!(*left_widths.lock().unwrap(), [30, 10, 30]);
+    assert_eq!(*right_widths.lock().unwrap(), [30, 10, 30]);
 }
 
 // =============================================================================
@@ -155,7 +226,7 @@ fn test_expand_widths_minimal_ratio_case() {
 
     // Create the simplest possible table to test ratio expansion
     // Two columns: ratio 1 and ratio 3
-    // If we have 40 extra space, column 1 should get 10, column 2 should get 30
+    // Python Rich 13.9.4 rounds a 42-cell 1:3 budget to [11,31].
 
     let mut table = Table::new()
         .expand(true)
@@ -193,16 +264,16 @@ fn test_column_ratio_field_exists() {
 }
 
 // =============================================================================
-// Test Vector 4: Zero ratios - no expansion
+// Test Vector 4: No positive ratios - content-weighted expansion
 // =============================================================================
 //
-// SPEC (Section 14.4): Columns with ratio=0 get no extra space.
-// Columns without explicit ratio default to None (treated as 0).
+// Python Rich 13.9.4 expands by existing content widths when no positive
+// ratios are present. A 47-cell budget for equally sized columns is [24,23].
 
 #[test]
 fn test_expand_widths_zero_ratios() {
     init_test_logging();
-    tracing::info!("Test Vector 4: Zero ratios - no expansion");
+    tracing::info!("Test Vector 4: No positive ratios - content-weighted expansion");
 
     // Create table with no ratios set (all columns default to ratio=None)
     let mut table = Table::new()
@@ -214,18 +285,18 @@ fn test_expand_widths_zero_ratios() {
 
     table.add_row_cells(["x", "y"]);
 
-    // With no ratios, columns should NOT expand even with expand=true
+    // Table(expand=True, padding=0, box=box.SQUARE), Console(width=50).
     let output = table.render_plain(50);
     tracing::debug!(output = %output, "Zero ratio table");
 
     let top_border = output.lines().next().expect("top border line");
     let widths = column_widths_from_top_border(top_border, 0);
 
-    // Both columns should stay at minimum width (1 char each for content)
+    // Actual Python Rich 13.9.4 border widths, with three border cells removed.
     assert_eq!(
         widths,
-        vec![1, 1],
-        "columns without ratio should not expand"
+        vec![24, 23],
+        "columns without ratios should fill the table by content width"
     );
 }
 
@@ -252,11 +323,8 @@ fn test_expand_widths_mixed_ratios() {
     table.add_row_cells(["x", "y", "z"]);
 
     // Total available content width = 50 - 4 (overhead) = 46
-    // Base widths: 1+1+1 = 3
-    // Extra: 46 - 3 = 43 to distribute among ratio columns
-    // Column 1 (no ratio): stays at 1
-    // Column 2 (ratio=1): gets 1/3 of 43 ≈ 14
-    // Column 3 (ratio=2): gets 2/3 of 43 ≈ 29
+    // Python Rich 13.9.4 reserves one cell for the nonratio column, then divides
+    // the remaining 45 cells in a 1:2 ratio, producing [1,15,30].
     let output = table.render_plain(50);
     tracing::debug!(output = %output, "Mixed ratio table");
 
@@ -395,7 +463,8 @@ fn test_width_algorithm_validation_summary() {
     tracing::info!("   Spec (Section 14.4): Distribute extra space by column ratio");
     tracing::info!("   Verified behaviors:");
     tracing::info!("   - Proportional distribution (1:2:1, 1:3, 7:13:23)");
-    tracing::info!("   - Zero/None ratios excluded from expansion");
+    tracing::info!("   - Positive ratios share the whole flexible budget");
+    tracing::info!("   - With no positive ratios, expansion follows content width");
     tracing::info!("   - Mixed ratios work correctly");
     tracing::info!("   - Single ratio column gets all extra space");
     tracing::info!("   - Sum exactness: no rounding loss (remainder to last column)");

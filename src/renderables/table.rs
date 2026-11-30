@@ -216,7 +216,12 @@ impl Column {
         self
     }
 
-    /// Set flex ratio.
+    /// Set the ratio used to share the space in an expanding table.
+    ///
+    /// Positive ratios divide the available width after content-sized columns.
+    /// When positive ratios are present, zero-ratio columns retain their content
+    /// widths. This deliberately avoids Python Rich's position-dependent sizing
+    /// of zero-ratio columns. With no positive ratios, expansion uses content widths.
     #[must_use]
     pub fn ratio(mut self, ratio: usize) -> Self {
         self.ratio = Some(ratio);
@@ -306,7 +311,9 @@ impl<T: Into<Text>> From<T> for Cell {
     }
 }
 
-/// A cell with a natural width that the table can query before laying out columns.
+/// A table child that can report its natural width before rendering.
+///
+/// Implementing both protocols automatically provides this combined trait.
 pub trait MeasurableTableCell: Renderable + RichMeasure {}
 impl<T: Renderable + RichMeasure> MeasurableTableCell for T {}
 
@@ -317,7 +324,7 @@ pub enum TableEntry {
     Text(Box<Cell>),
     /// An owned renderable shared when the table is cloned.
     Renderable(Arc<dyn Renderable + Send + Sync>),
-    /// A nested renderable whose natural size participates in column allocation.
+    /// A child whose natural width participates in column allocation.
     Measurable(Arc<dyn MeasurableTableCell + Send + Sync>),
 }
 
@@ -328,7 +335,10 @@ impl TableEntry {
         Self::Renderable(Arc::new(child))
     }
 
-    /// Fit the column to the child, using its measurement without rendering it.
+    /// Place a child in a naturally sized cell without speculative rendering.
+    ///
+    /// Both measurement and rendering receive the enclosing console. Use this
+    /// for nested tables, panels, and other children implementing `RichMeasure`.
     #[must_use]
     pub fn measurable(child: impl MeasurableTableCell + Send + Sync + 'static) -> Self {
         Self::Measurable(Arc::new(child))
@@ -872,7 +882,15 @@ impl Table {
         )
     }
 
-    /// Calculate column widths without rendering any child.
+    #[cfg(test)]
+    fn calculate_widths(&self, max_width: usize) -> Vec<usize> {
+        let console = Console::new();
+        let options = console.options();
+        self.calculate_widths_with(max_width, &|child, width| {
+            Self::measure_child(child, &console, &options, width)
+        })
+    }
+
     fn calculate_widths_with(
         &self,
         max_width: usize,
@@ -885,34 +903,37 @@ impl Table {
         let num_cols = self.columns.len();
         let base_max_width = self.width.unwrap_or(max_width).min(max_width);
 
-        // Calculate overhead (borders + padding)
         let overhead = self.width_overhead(num_cols);
         let available = base_max_width.saturating_sub(overhead);
 
-        // A renderable without a fixed width shares the space left by text and
-        // fixed columns. No child is rendered speculatively to measure it.
+        // Unknown children share leftover space. Measured children contribute
+        // natural widths without being rendered during allocation.
         let mut flexible_cells = Vec::new();
         let mut widths: Vec<usize> = self
             .columns
             .iter()
             .enumerate()
-            .map(|(i, col)| {
-                // Only the natural maximum is needed to allocate, so skip
-                // the word scan used when reporting a minimum to a parent.
-                let (measure, has_renderable) = self.measure_column(
-                    i,
+            .map(|(index, column)| {
+                // Only allocation needs the natural maximum; the parent-facing
+                // measurement also scans words to report a useful minimum.
+                let (measurement, unmeasured) = self.measure_column(
+                    index,
                     available,
                     &|text| Measurement::exact(text.natural_width()),
                     child_size,
                 );
-                let max_col_w = col.max_width.unwrap_or(usize::MAX);
-                let width = measure.maximum;
-                if has_renderable && width < max_col_w {
-                    flexible_cells.push((i, max_col_w - width));
+                let width = measurement.maximum;
+                let maximum = column.max_width.unwrap_or(usize::MAX);
+                if unmeasured && width < maximum {
+                    flexible_cells.push((index, maximum - width));
                 }
                 width
             })
             .collect();
+
+        if self.expand || self.width.is_some() {
+            self.allocate_ratio_widths(&mut widths, available);
+        }
 
         // Multiple fixed or minimum widths may exceed even usize::MAX in
         // aggregate. Fit them before computing a usize total or giving a child
@@ -947,7 +968,7 @@ impl Table {
 
         if should_expand && total < target_available {
             // Expand to fill target width
-            self.distribute_extra_width(&mut widths, target_available - total);
+            Self::distribute_extra_width(&mut widths, target_available - total);
         }
 
         widths
@@ -1037,17 +1058,71 @@ impl Table {
         result
     }
 
-    /// Share spare cells between ratio columns, or all columns if none has a ratio.
-    fn distribute_extra_width(&self, widths: &mut [usize], mut remaining: usize) {
-        let has_ratios = self.columns.iter().any(|col| col.ratio.unwrap_or(0) > 0);
-        let weights = self.columns.iter().zip(widths.iter()).map(|(col, &width)| {
-            if has_ratios {
-                col.ratio.unwrap_or(0)
+    /// Allocate the entire flexible budget before content-driven shrinking.
+    fn allocate_ratio_widths(&self, widths: &mut [usize], available: usize) {
+        let mut flexible = Vec::new();
+        let mut fixed_total = 0u128;
+        let mut minimum_total = 0u128;
+        let mut remaining_weight = 0u128;
+        for (index, (column, &width)) in self.columns.iter().zip(widths.iter()).enumerate() {
+            let ratio = column.ratio.unwrap_or(0);
+            if ratio == 0 {
+                fixed_total += width as u128;
             } else {
-                width.max(1)
+                let minimum = column
+                    .width
+                    .unwrap_or(column.min_width.unwrap_or(1))
+                    .min(width);
+                flexible.push((index, ratio, minimum));
+                minimum_total += minimum as u128;
+                remaining_weight += ratio as u128;
             }
-        });
-        let weights: Vec<usize> = weights.collect();
+        }
+        if flexible.is_empty() {
+            return;
+        }
+
+        if fixed_total + minimum_total > available as u128 {
+            // Let the existing collapse algorithm resolve infeasible constraints.
+            // Discard intrinsic widths only for columns that requested a ratio.
+            for (index, _, minimum) in flexible {
+                widths[index] = minimum;
+            }
+            return;
+        }
+
+        let mut remaining = available
+            - usize::try_from(fixed_total).expect("reserved columns fit in the available width");
+        // A binding width or minimum must be reserved before computing the other
+        // ratios. This preserves feasible minimums without favoring earlier columns.
+        while let Some(position) = flexible.iter().position(|&(_, ratio, minimum)| {
+            (ratio as u128 * remaining as u128) / remaining_weight < minimum as u128
+        }) {
+            let (index, ratio, minimum) = flexible.remove(position);
+            widths[index] = minimum;
+            remaining -= minimum;
+            remaining_weight -= ratio as u128;
+            minimum_total -= minimum as u128;
+        }
+
+        let mut remaining_minimum =
+            usize::try_from(minimum_total).expect("flexible minimums fit in the available width");
+        for (index, ratio, minimum) in flexible {
+            remaining_minimum -= minimum;
+            let share = (ratio as u128 * remaining as u128).div_ceil(remaining_weight);
+            let width = usize::try_from(share)
+                .expect("a ratio share fits in the available width")
+                .max(minimum)
+                .min(remaining - remaining_minimum);
+            widths[index] = width;
+            remaining -= width;
+            remaining_weight -= ratio as u128;
+        }
+    }
+
+    /// Share remaining cells by content width when no ratio allocation is active.
+    fn distribute_extra_width(widths: &mut [usize], mut remaining: usize) {
+        let weights: Vec<usize> = widths.iter().map(|&width| width.max(1)).collect();
         let mut remaining_weight: u128 = weights.iter().map(|&weight| weight as u128).sum();
 
         for (width, weight) in widths.iter_mut().zip(weights) {
@@ -1090,9 +1165,9 @@ impl Table {
         width: usize,
     ) -> Measurement {
         let mut options = options.clone();
+        options.min_width = 0;
         options.max_width = width;
         options.size.width = width;
-        options.min_width = 0;
         options.height = None;
         Measurement::get(console, &options, Some(child))
     }
@@ -1750,20 +1825,9 @@ impl Table {
     }
 }
 
-impl Renderable for Table {
-    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.render_with(
-            options.max_width,
-            self.safe_box.unwrap_or_else(|| console.safe_box()),
-            &|child, width| Self::measure_child(child, console, options, width),
-            |child, width| Self::render_child(child, console, options, width),
-        )
-    }
-}
-
 impl RichMeasure for Table {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
-        if self.columns.is_empty() || options.max_width == 0 {
+        if options.max_width == 0 || self.columns.is_empty() {
             return Measurement::zero();
         }
         let render_width = self
@@ -1808,6 +1872,17 @@ impl RichMeasure for Table {
     }
 }
 
+impl Renderable for Table {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        self.render_with(
+            options.max_width,
+            self.safe_box.unwrap_or_else(|| console.safe_box()),
+            &|child, width| Self::measure_child(child, console, options, width),
+            |child, width| Self::render_child(child, console, options, width),
+        )
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::similar_names)]
 mod tests {
@@ -1815,15 +1890,6 @@ mod tests {
     use crate::cells::cell_len;
     use crate::color::Color;
     use crate::style::Attributes;
-
-    impl Table {
-        fn calculate_widths(&self, max_width: usize) -> Vec<usize> {
-            let console = Console::new();
-            self.calculate_widths_with(max_width, &|child, width| {
-                Self::measure_child(child, &console, &console.options(), width)
-            })
-        }
-    }
 
     #[test]
     fn table_natural_measurements_match_python_rich_reference() {
@@ -2359,6 +2425,215 @@ mod tests {
     }
 
     #[test]
+    fn table_measurement_combines_natural_text_widths_and_tab_stops() {
+        let console = Console::builder().width(40).build();
+        let table = Table::grid().with_row_cells(["alpha beta", "xyz"]);
+        assert_eq!(console.measure(&table, None), Measurement::new(8, 13));
+
+        let mut tabbed = Text::new("界\tx");
+        tabbed.tab_size = 4;
+        let table = Table::grid()
+            .padding(1, 0)
+            .with_row_cells([tabbed, Text::new("a bb")]);
+        assert_eq!(console.measure(&table, None), Measurement::new(5, 10));
+        assert_eq!(table.render_plain(40), "界  x a bb\n");
+    }
+
+    #[test]
+    fn table_measurement_obeys_visibility_and_explicit_bounds() {
+        let console = Console::builder().width(40).build();
+        let table = Table::grid()
+            .with_column(Column::new("long title").footer("footer words"))
+            .with_row_cells(["ok"]);
+        assert_eq!(console.measure(&table, None), Measurement::exact(2));
+        let table = table.show_header(true).show_footer(true);
+        assert_eq!(console.measure(&table, None), Measurement::new(6, 12));
+
+        let bounded = Table::grid()
+            .with_column(Column::default().width(6))
+            .with_column(Column::default().min_width(3).max_width(4))
+            .with_row_cells(["a", "bb"]);
+        assert_eq!(console.measure(&bounded, None), Measurement::exact(9));
+        assert_eq!(
+            console.measure(&bounded.clone().min_width(20), None),
+            Measurement::exact(20)
+        );
+        // Python Rich 13.9.4 Measurement.get reports (9, 12) here: the
+        // content minimum is 6 + 3, while width=20 only fixes the maximum
+        // before the enclosing 12-cell budget is applied.
+        assert_eq!(
+            bounded
+                .width(20)
+                .rich_measure(&console, &console.options().update_width(12)),
+            Measurement::new(9, 12)
+        );
+        assert_eq!(console.measure(&Table::new(), None), Measurement::zero());
+
+        let extreme = Table::new()
+            .padding(usize::MAX, 0)
+            .with_column(Column::default().min_width(usize::MAX))
+            .with_row_cells(["x"]);
+        for width in [0, 1, 7, 40] {
+            let measured = extreme.rich_measure(&console, &console.options().update_width(width));
+            assert!(measured.minimum <= measured.maximum);
+            assert!(measured.maximum <= width);
+        }
+    }
+
+    #[test]
+    fn measured_table_cells_receive_active_options_without_speculative_rendering() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Probe {
+            renders: Arc<AtomicUsize>,
+            widths: Arc<Mutex<Vec<usize>>>,
+        }
+        impl RichMeasure for Probe {
+            fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+                assert_eq!(console.tab_size(), 3);
+                assert_eq!(options.min_width, 0);
+                assert_eq!(options.height, None);
+                assert!(options.max_width <= 19);
+                Measurement::new(2, 4)
+            }
+        }
+        impl Renderable for Probe {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert_eq!(console.tab_size(), 3);
+                assert_eq!(options.min_width, options.max_width);
+                assert_eq!(options.height, None);
+                self.renders.fetch_add(1, Ordering::SeqCst);
+                self.widths.lock().unwrap().push(options.max_width);
+                vec![Segment::styled(
+                    "link",
+                    Style::new().bold().link("https://example.com/table"),
+                )]
+            }
+        }
+
+        let renders = Arc::new(AtomicUsize::new(0));
+        let widths = Arc::new(Mutex::new(Vec::new()));
+        let table = Table::grid().padding(1, 0).with_row_cells([
+            TableEntry::measurable(Probe {
+                renders: Arc::clone(&renders),
+                widths: Arc::clone(&widths),
+            }),
+            TableEntry::from("OK"),
+        ]);
+        let console = Console::builder().width(20).tab_size(3).build();
+        let mut options = console.options();
+        options.height = Some(8);
+        assert_eq!(
+            table.rich_measure(&console, &options),
+            Measurement::new(5, 7)
+        );
+        assert_eq!(renders.load(Ordering::SeqCst), 0);
+
+        for width in [20, 6, 3, 20] {
+            let segments = Renderable::render(&table, &console, &options.update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(plain.lines().all(|line| cell_len(line) <= width));
+            assert!(segments.iter().any(|segment| {
+                segment.style.as_ref().is_some_and(|style| {
+                    style.link.as_deref() == Some("https://example.com/table")
+                        && style.attributes.contains(Attributes::BOLD)
+                })
+            }));
+            if width == 20 {
+                assert_eq!(plain, "link OK\n");
+            }
+        }
+        assert_eq!(renders.load(Ordering::SeqCst), 4);
+        let widths = widths.lock().unwrap();
+        assert_eq!(widths[0], 4);
+        assert_eq!(widths[3], 4);
+    }
+
+    #[test]
+    fn nested_measured_tables_keep_natural_widths_and_survive_cloning() {
+        fn assert_send_sync<T: Send + Sync>(_: &T) {}
+
+        let child = Table::grid().padding(1, 0).with_row_cells(["one", "two"]);
+        let table = Table::grid()
+            .padding(1, 0)
+            .with_row_cells([TableEntry::measurable(child), TableEntry::from("OK")]);
+        assert_send_sync(&table);
+        let console = Console::builder().width(80).build();
+        assert_eq!(console.measure(&table, None), Measurement::exact(10));
+        assert_eq!(table.render_plain(80), "one two OK\n");
+        assert_eq!(table.clone().render_plain(80), "one two OK\n");
+
+        let panels = Table::grid().padding(1, 0).with_row_cells([
+            TableEntry::measurable(crate::renderables::Panel::from_text("OK")),
+            TableEntry::from("status"),
+        ]);
+        let output = panels.render_plain(80);
+        assert_eq!(output, "╭────╮ status\n│ OK │       \n╰────╯       \n");
+        assert_eq!(console.measure(&panels, None), Measurement::exact(13));
+    }
+
+    #[test]
+    fn tables_compose_with_fitting_panels_groups_and_automatic_columns() {
+        use crate::renderables::{Columns, Group, Panel};
+
+        let console = Console::builder().width(40).build();
+        let table = Table::grid().expand(true).with_row_cells(["hello"]);
+        let panel = Panel::default().expand(false).with_measurable(&table);
+        let plain: String = Renderable::render(&panel, &console, &console.options())
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "╭───────╮\n│ hello │\n╰───────╯\n");
+
+        let group = Group::new().push_measurable(&table);
+        assert_eq!(console.measure(&group, None), Measurement::exact(5));
+        let columns = Columns::default()
+            .gutter(1)
+            .expand(false)
+            .push_measurable(Table::grid().with_row_cells(["one"]))
+            .push_measurable(Table::grid().with_row_cells(["two"]));
+        let segments = Renderable::render(&columns, &console, &console.options().update_width(7));
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(output.trim_end_matches('\n'), "one two");
+    }
+
+    #[test]
+    fn unmeasured_cells_keep_conservative_measurement_and_leftover_allocation() {
+        struct Unknown;
+        impl Renderable for Unknown {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                vec![Segment::new("x".repeat(options.max_width), None)]
+            }
+        }
+
+        let console = Console::builder().width(20).build();
+        let table = Table::grid().with_row_cells([
+            TableEntry::from("1234567890"),
+            TableEntry::renderable(Unknown),
+        ]);
+        assert_eq!(console.measure(&table, None), Measurement::new(11, 20));
+        assert_eq!(table.render_plain(20), "1234567890xxxxxxxxxx\n");
+
+        let capped = Table::grid()
+            .with_column(Column::default().max_width(7))
+            .with_column(Column::default())
+            .with_row_cells([TableEntry::renderable(Unknown), TableEntry::from("OK")]);
+        assert_eq!(console.measure(&capped, None), Measurement::new(3, 9));
+        assert_eq!(capped.render_plain(20), "xxxxxxxOK\n");
+    }
+
+    #[test]
     fn test_calculate_widths() {
         let mut table = Table::new()
             .with_column(Column::new("Name"))
@@ -2421,7 +2696,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_ratios_assign_spare_cells_only_to_flexible_columns() {
+    fn positive_ratios_reserve_content_sized_and_zero_ratio_columns() {
         let grid = Table::grid()
             .expand(true)
             .with_columns([
@@ -2432,6 +2707,140 @@ mod tests {
             ])
             .with_row_cells(["a", "b", "c", "d"]);
         assert_eq!(grid.calculate_widths(12), [1, 3, 1, 7]);
+
+        // Deliberate Rust behavior: a zero ratio keeps its content width even
+        // beside positive ratios, independently of the column's position.
+        let grid = Table::grid()
+            .expand(true)
+            .with_columns([
+                Column::default(),
+                Column::default().ratio(1),
+                Column::default().ratio(0),
+                Column::default().ratio(3),
+            ])
+            .with_row_cells(["a", "b", "zero", "d"]);
+        assert_eq!(grid.calculate_widths(24), [1, 5, 4, 14]);
+    }
+
+    #[test]
+    fn positive_ratios_share_the_entire_budget_before_content_collapse() {
+        // Executed against Python Rich 13.9.4 Table.grid(expand=True).
+        // Primary algorithm: Textualize/rich v13.9.4 rich/table.py:525-555.
+        for length in [40, 80] {
+            let content = "a".repeat(length);
+            let equal = Table::grid()
+                .expand(true)
+                .with_columns([Column::default().ratio(1), Column::default().ratio(1)])
+                .with_row_cells([content.as_str(), "bbbb"]);
+            assert_eq!(equal.calculate_widths(60), [30, 30]);
+        }
+        let weighted = Table::grid()
+            .expand(true)
+            .with_columns([Column::default().ratio(1), Column::default().ratio(3)])
+            .with_row_cells(["aaaaaaaaaaaa", "b"]);
+        assert_eq!(weighted.calculate_widths(24), [6, 18]);
+    }
+
+    #[test]
+    fn ratio_allocation_reserves_fixed_and_bounded_columns() {
+        // These exact allocations were generated with Python Rich 13.9.4.
+        let bounded = Table::grid()
+            .expand(true)
+            .with_columns([
+                Column::default().width(6),
+                Column::default().max_width(3),
+                Column::default().ratio(1),
+                Column::default().ratio(3),
+            ])
+            .with_row_cells(["fixed", "oversized", "left content", "r"]);
+        assert_eq!(bounded.calculate_widths(33), [6, 3, 6, 18]);
+
+        let minimum = Table::grid()
+            .expand(true)
+            .with_columns([
+                Column::default().min_width(8),
+                Column::default().ratio(1),
+                Column::default().ratio(3),
+            ])
+            .with_row_cells(["a", "left content", "r"]);
+        assert_eq!(minimum.calculate_widths(24), [8, 4, 12]);
+
+        let flexible_width = Table::grid()
+            .expand(true)
+            .with_columns([
+                Column::default().width(10).ratio(1),
+                Column::default().ratio(3),
+            ])
+            .with_row_cells(["a", "right content"]);
+        assert_eq!(flexible_width.calculate_widths(24), [10, 14]);
+    }
+
+    #[test]
+    fn explicit_table_width_activates_ratios_but_minimum_width_does_not() {
+        // Python Rich 13.9.4: width=20 produces [10,10]; min_width=20
+        // with expand=False pads the natural [6,1] to [18,2].
+        let fixed = Table::grid()
+            .expand(false)
+            .width(20)
+            .with_columns([Column::default().ratio(1), Column::default().ratio(1)])
+            .with_row_cells(["aaaaaaaaaaaa", "b"]);
+        assert_eq!(fixed.calculate_widths(40), [10, 10]);
+
+        let minimum = Table::grid()
+            .expand(false)
+            .min_width(20)
+            .with_columns([Column::default().ratio(1), Column::default().ratio(1)])
+            .with_row_cells(["abcdef", "b"]);
+        assert_eq!(minimum.calculate_widths(40), [18, 2]);
+    }
+
+    #[test]
+    fn ratio_rounding_preserves_the_budget_and_feasible_minimums() {
+        // Python Rich 13.9.4 allocates an 11-cell 1:1:1 grid as [4,4,3].
+        for ratio in [1, usize::MAX] {
+            let equal = Table::grid()
+                .expand(true)
+                .with_columns(vec![Column::default().ratio(ratio); 3])
+                .with_row_cells(["a", "b", "c"]);
+            assert_eq!(equal.calculate_widths(11), [4, 4, 3]);
+            let widths = equal.calculate_widths(usize::MAX);
+            assert_eq!(widths.iter().sum::<usize>(), usize::MAX);
+            assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+        }
+
+        // Preserve Rust's configured minimums even when Python's flex phase
+        // would override them, including a floor on the last rounded share.
+        let minimums = Table::grid()
+            .expand(true)
+            .with_columns([
+                Column::default().ratio(1),
+                Column::default().ratio(2).min_width(3),
+                Column::default().ratio(3).min_width(5),
+            ])
+            .with_row_cells(["a", "b", "c"]);
+        assert_eq!(minimums.calculate_widths(10), [2, 3, 5]);
+
+        let reserved = Table::grid()
+            .expand(true)
+            .with_columns([
+                Column::default(),
+                Column::default().ratio(1),
+                Column::default().ratio(3).min_width(16),
+            ])
+            .with_row_cells(["fixed", "a", "b"]);
+        assert_eq!(reserved.calculate_widths(24), [5, 3, 16]);
+
+        let infeasible = Table::grid().expand(true).with_columns(vec![
+            Column::default()
+                .width(usize::MAX)
+                .ratio(usize::MAX);
+            2
+        ]);
+        for available in [0, 1, 2, 10, usize::MAX] {
+            let widths = infeasible.calculate_widths(available);
+            assert_eq!(widths.iter().sum::<usize>(), available);
+            assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+        }
     }
 
     #[test]
