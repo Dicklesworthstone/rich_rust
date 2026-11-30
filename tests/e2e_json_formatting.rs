@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use rich_rust::color::ColorSystem;
 use rich_rust::prelude::*;
+use rich_rust::renderables::Renderable;
 use rich_rust::renderables::json::{Json, JsonTheme};
 use rich_rust::sync::lock_recover;
 
@@ -72,6 +73,96 @@ fn render_json_no_color(json: &Json) -> String {
     console.print_renderable(json);
     let guard = lock_recover(&buf);
     String::from_utf8_lossy(&guard).into_owned()
+}
+
+#[test]
+fn wrapped_json_preserves_keys_values_and_token_styles() {
+    let console = Console::builder().width(80).build();
+    let key = "  name  界  ";
+    let value = "  café  🦀  a\\b  \"quoted\"  ";
+    let theme = JsonTheme {
+        key: Style::new().link("https://example.org/key"),
+        string: Style::new().link("https://example.org/value"),
+        ..JsonTheme::default()
+    };
+    let data = serde_json::json!({(key): value});
+    let json = Json::new(data.clone()).theme(theme).compact();
+    for width in 1..=20 {
+        let segments = Renderable::render(&json, &console, &console.options().update_width(width));
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            output
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) <= width)
+        );
+        let joined = output.replace('\n', "");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&joined).unwrap(),
+            data,
+            "width {width}"
+        );
+        if width >= 2 {
+            assert_eq!(joined, json.to_plain_string(), "width {width}");
+        }
+        for (link, expected) in [
+            ("https://example.org/key", key),
+            ("https://example.org/value", value),
+        ] {
+            let quoted: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .and_then(|style| style.link.as_deref())
+                        == Some(link)
+                })
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<String>(&quoted).unwrap(),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn json_allocated_height_clips_wrapped_rows_and_leaves_scrolling_output_complete() {
+    let console = Console::builder().width(6).build();
+    let json = Json::from_str(r#"{"a": ["long   string", false], "b": null}"#).unwrap();
+    let mut options = console.options();
+    options.max_height = 2;
+    let plain = |options: &ConsoleOptions| -> String {
+        Renderable::render(&json, &console, options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect()
+    };
+    let full = plain(&options);
+    assert!(full.lines().count() > options.max_height);
+    assert!(full.ends_with('}'));
+    for height in [1, 2, 3] {
+        assert_eq!(
+            plain(&options.update_height(height)),
+            full.lines().take(height.min(2)).collect::<Vec<_>>().join("\n")
+        );
+    }
+    options.max_height = 0;
+    assert!(Renderable::render(&json, &console, &options.update_height(3)).is_empty());
+
+    // Empty viewports must be recognized before expanding the indentation.
+    let huge_indent = json.indent(usize::MAX);
+    for options in [
+        console.options().update_width(0),
+        console.options().update_height(0),
+    ] {
+        assert!(Renderable::render(&huge_indent, &console, &options).is_empty());
+    }
 }
 
 // ============================================================================
@@ -560,6 +651,31 @@ fn indent_str_tab_expands_using_console_tab_size() {
         "tab indent should expand to 4 spaces with tab_size=4: {:?}",
         lines[1]
     );
+}
+
+#[test]
+fn json_indent_respects_tab_stops_and_the_visible_space_budget() {
+    let console = Console::builder().width(4).tab_size(usize::MAX).build();
+    let options = console.options().update_height(3);
+    let data = serde_json::json!([1]);
+    for json in [
+        Json::new(data.clone()).indent(usize::MAX),
+        Json::new(data).indent_str(" \t"),
+    ] {
+        let text: String = Renderable::render(&json, &console, &options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(text, "[\n    \n    ");
+    }
+
+    let json = Json::new(serde_json::json!([[1]])).indent_str(" \t");
+    let text: String = json
+        .render_with_tab_size(4)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(text, "[\n    [\n        1\n    ]\n]");
 }
 
 #[test]

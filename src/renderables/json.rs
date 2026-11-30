@@ -242,6 +242,13 @@ pub struct Json {
     theme: JsonTheme,
 }
 
+#[derive(Clone, Copy)]
+struct JsonLayout {
+    tab_size: usize,
+    width: usize,
+    max_indent_spaces: usize,
+}
+
 impl Json {
     /// Create a new Json renderable from a `serde_json::Value`.
     #[must_use]
@@ -365,16 +372,20 @@ impl Json {
         matches!(self.indent, JsonIndent::None)
     }
 
-    fn indent_prefix(&self, depth: usize, tab_size: usize) -> String {
+    fn indent_prefix(&self, depth: usize, layout: JsonLayout) -> String {
         match &self.indent {
             JsonIndent::None => String::new(),
-            JsonIndent::Spaces(n) => " ".repeat(n.saturating_mul(depth)),
-            JsonIndent::String(unit) => expand_tabs_at_col0(&unit.repeat(depth), tab_size),
+            JsonIndent::Spaces(n) => {
+                " ".repeat(n.saturating_mul(depth).min(layout.max_indent_spaces))
+            }
+            JsonIndent::String(unit) => {
+                expand_tabs_at_col0(&unit.repeat(depth), layout.tab_size, layout.max_indent_spaces)
+            }
         }
     }
 
     /// Render a JSON value at the given depth.
-    fn render_value(&self, value: &Value, depth: usize, tab_size: usize) -> Vec<Segment<'_>> {
+    fn render_value(&self, value: &Value, depth: usize, layout: JsonLayout) -> Vec<Segment<'_>> {
         match value {
             Value::Null => vec![Segment::new("null", self.style(&self.theme.null))],
             Value::Bool(b) => {
@@ -391,19 +402,19 @@ impl Json {
             }
             Value::String(s) => {
                 // Escape and quote the string
-                let escaped = escape_json_string(s, self.ensure_ascii);
+                let escaped = escape_json_string(s, self.ensure_ascii, layout.width);
                 vec![Segment::new(
                     format!("\"{escaped}\""),
                     self.style(&self.theme.string),
                 )]
             }
-            Value::Array(arr) => self.render_array(arr, depth, tab_size),
-            Value::Object(obj) => self.render_object(obj, depth, tab_size),
+            Value::Array(arr) => self.render_array(arr, depth, layout),
+            Value::Object(obj) => self.render_object(obj, depth, layout),
         }
     }
 
     /// Render an array.
-    fn render_array(&self, arr: &[Value], depth: usize, tab_size: usize) -> Vec<Segment<'_>> {
+    fn render_array(&self, arr: &[Value], depth: usize, layout: JsonLayout) -> Vec<Segment<'_>> {
         const MAX_DEPTH: usize = 20;
         if depth > MAX_DEPTH {
             return vec![Segment::new("[...]", self.style(&self.theme.bracket))];
@@ -419,20 +430,20 @@ impl Json {
         segments.push(Segment::new("[", self.style(&self.theme.bracket)));
         if self.is_compact() {
             for (i, item) in arr.iter().enumerate() {
-                segments.extend(self.render_value(item, depth + 1, tab_size));
+                segments.extend(self.render_value(item, depth + 1, layout));
                 if i < arr.len() - 1 {
                     segments.push(Segment::new(", ", self.style(&self.theme.punctuation)));
                 }
             }
             segments.push(Segment::new("]", self.style(&self.theme.bracket)));
         } else {
-            let indent_str = self.indent_prefix(depth + 1, tab_size);
-            let close_indent = self.indent_prefix(depth, tab_size);
+            let indent_str = self.indent_prefix(depth + 1, layout);
+            let close_indent = self.indent_prefix(depth, layout);
 
             segments.push(Segment::new("\n", None));
             for (i, item) in arr.iter().enumerate() {
                 segments.push(Segment::new(indent_str.clone(), None));
-                segments.extend(self.render_value(item, depth + 1, tab_size));
+                segments.extend(self.render_value(item, depth + 1, layout));
                 if i < arr.len() - 1 {
                     segments.push(Segment::new(",", self.style(&self.theme.punctuation)));
                 }
@@ -450,7 +461,7 @@ impl Json {
         &self,
         obj: &serde_json::Map<String, Value>,
         depth: usize,
-        tab_size: usize,
+        layout: JsonLayout,
     ) -> Vec<Segment<'_>> {
         const MAX_DEPTH: usize = 20;
         if depth > MAX_DEPTH {
@@ -477,34 +488,34 @@ impl Json {
         if self.is_compact() {
             for (i, key) in keys.iter().enumerate() {
                 let value = &obj[*key];
-                let escaped_key = escape_json_string(key, self.ensure_ascii);
+                let escaped_key = escape_json_string(key, self.ensure_ascii, layout.width);
                 segments.push(Segment::new(
                     format!("\"{escaped_key}\""),
                     self.style(&self.theme.key),
                 ));
                 segments.push(Segment::new(": ", self.style(&self.theme.punctuation)));
-                segments.extend(self.render_value(value, depth + 1, tab_size));
+                segments.extend(self.render_value(value, depth + 1, layout));
                 if i < keys.len() - 1 {
                     segments.push(Segment::new(", ", self.style(&self.theme.punctuation)));
                 }
             }
             segments.push(Segment::new("}", self.style(&self.theme.bracket)));
         } else {
-            let indent_str = self.indent_prefix(depth + 1, tab_size);
-            let close_indent = self.indent_prefix(depth, tab_size);
+            let indent_str = self.indent_prefix(depth + 1, layout);
+            let close_indent = self.indent_prefix(depth, layout);
 
             segments.push(Segment::new("\n", None));
             for (i, key) in keys.iter().enumerate() {
                 let value = &obj[*key];
                 segments.push(Segment::new(indent_str.clone(), None));
 
-                let escaped_key = escape_json_string(key, self.ensure_ascii);
+                let escaped_key = escape_json_string(key, self.ensure_ascii, layout.width);
                 segments.push(Segment::new(
                     format!("\"{escaped_key}\""),
                     self.style(&self.theme.key),
                 ));
                 segments.push(Segment::new(": ", self.style(&self.theme.punctuation)));
-                segments.extend(self.render_value(value, depth + 1, tab_size));
+                segments.extend(self.render_value(value, depth + 1, layout));
                 if i < keys.len() - 1 {
                     segments.push(Segment::new(",", self.style(&self.theme.punctuation)));
                 }
@@ -520,7 +531,27 @@ impl Json {
     /// Render the JSON to segments, using the given tab size for indentation expansion.
     #[must_use]
     pub fn render_with_tab_size(&self, tab_size: usize) -> Vec<Segment<'_>> {
-        self.render_value(&self.value, 0, tab_size)
+        self.render_for_viewport(tab_size, usize::MAX, usize::MAX)
+    }
+
+    pub(super) fn render_for_viewport(
+        &self,
+        tab_size: usize,
+        width: usize,
+        height: usize,
+    ) -> Vec<Segment<'_>> {
+        // A longer run of spaces cannot affect the visible rows. Keep one
+        // additional space so folding sees the continuation at the boundary.
+        let max_indent_spaces = width.saturating_mul(height).saturating_add(1);
+        self.render_value(
+            &self.value,
+            0,
+            JsonLayout {
+                tab_size,
+                width,
+                max_indent_spaces,
+            },
+        )
     }
 
     /// Render the JSON to segments using the default tab size (8).
@@ -537,7 +568,7 @@ impl Json {
 }
 
 /// Escape special characters in a JSON string.
-fn escape_json_string(s: &str, ensure_ascii: bool) -> String {
+fn escape_json_string(s: &str, ensure_ascii: bool, width: usize) -> String {
     let mut result = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -548,7 +579,11 @@ fn escape_json_string(s: &str, ensure_ascii: bool) -> String {
             '\n' => result.push_str("\\n"),
             '\r' => result.push_str("\\r"),
             '\t' => result.push_str("\\t"),
-            c if ensure_ascii && !c.is_ascii() => {
+            // A double-width glyph cannot fit in a one-cell layout. Its JSON
+            // escape preserves the value across several display rows.
+            c if (ensure_ascii && !c.is_ascii())
+                || (width == 1 && crate::cells::get_character_cell_size(c) > 1) =>
+            {
                 let code = c as u32;
                 if code <= 0xFFFF {
                     let _ = write!(result, "\\u{code:04x}");
@@ -571,16 +606,27 @@ fn escape_json_string(s: &str, ensure_ascii: bool) -> String {
     result
 }
 
-fn expand_tabs_at_col0(s: &str, tab_size: usize) -> String {
+fn expand_tabs_at_col0(s: &str, tab_size: usize, max_spaces: usize) -> String {
     if tab_size == 0 || !s.contains('\t') {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
+    let mut column = 0usize;
     for ch in s.chars() {
         if ch == '\t' {
-            out.push_str(&" ".repeat(tab_size));
+            let spaces = tab_size - column % tab_size;
+            out.extend(std::iter::repeat_n(' ', spaces.min(max_spaces)));
+            if spaces > max_spaces {
+                break;
+            }
+            column = column.saturating_add(spaces);
         } else {
             out.push(ch);
+            column = if ch == '\n' {
+                0
+            } else {
+                column.saturating_add(crate::cells::get_character_cell_size(ch))
+            };
         }
     }
     out
@@ -846,13 +892,14 @@ mod tests {
 
     #[test]
     fn test_escape_json_string() {
-        assert_eq!(escape_json_string("hello", false), "hello");
-        assert_eq!(escape_json_string("say \"hi\"", false), "say \\\"hi\\\"");
-        assert_eq!(escape_json_string("a\\b", false), "a\\\\b");
-        assert_eq!(escape_json_string("line1\nline2", false), "line1\\nline2");
-        assert_eq!(escape_json_string("tab\there", false), "tab\\there");
-        assert_eq!(escape_json_string("\u{0008}", false), "\\b");
-        assert_eq!(escape_json_string("\u{000c}", false), "\\f");
+        let escape = |text: &str| escape_json_string(text, false, usize::MAX);
+        assert_eq!(escape("hello"), "hello");
+        assert_eq!(escape("say \"hi\""), "say \\\"hi\\\"");
+        assert_eq!(escape("a\\b"), "a\\\\b");
+        assert_eq!(escape("line1\nline2"), "line1\\nline2");
+        assert_eq!(escape("tab\there"), "tab\\there");
+        assert_eq!(escape("\u{0008}"), "\\b");
+        assert_eq!(escape("\u{000c}"), "\\f");
     }
 
     #[test]

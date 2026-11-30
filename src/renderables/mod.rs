@@ -259,35 +259,42 @@ pub use json::{Json, JsonError, JsonTheme};
 #[cfg(feature = "json")]
 impl Renderable for Json {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        // Python Rich's JSON output wraps at console width, including cases where `": "` becomes
-        // a line break. We render JSON to styled segments, then run it through `Text::wrap` so the
-        // wrapping behavior stays consistent with the rest of the library.
         let width = options.max_width;
-        let segments = self.render_with_tab_size(console.tab_size());
-
-        let mut text = Text::new("");
-        text.tab_size = console.tab_size();
-        for segment in &segments {
-            if segment.is_control() {
-                continue;
-            }
-            if let Some(style) = segment.style.as_ref() {
-                text.append_styled(segment.text.as_ref(), style.clone());
-            } else {
-                text.append(segment.text.as_ref());
-            }
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if width == 0 || height == 0 {
+            return Vec::new();
         }
 
-        let lines = text.wrap(width);
-        let mut wrapped: Vec<Segment<'static>> = Vec::new();
-        for (idx, line) in lines.iter().enumerate() {
-            wrapped.extend(line.render("").into_iter().map(Segment::into_owned));
-            if idx + 1 < lines.len() {
-                wrapped.push(Segment::new("\n", None));
+        let tokens = self.render_for_viewport(console.tab_size(), width, height);
+        let mut output = Vec::new();
+        let mut rows = 0;
+        for tokens in crate::segment::split_lines(tokens.into_iter()) {
+            // Only spans from this logical line participate in folding. Keep
+            // significant spaces inside quoted keys and values in their styles.
+            let mut text = Text::new("");
+            text.tab_size = console.tab_size();
+            text.preserve_whitespace = true;
+            for token in tokens {
+                if let Some(style) = token.style {
+                    text.append_styled(&token.text, style);
+                } else {
+                    text.append(&token.text);
+                }
+            }
+            for line in text.wrap(width) {
+                if rows != 0 {
+                    output.push(Segment::line());
+                }
+                output.extend(line.render("").into_iter().map(Segment::into_owned));
+                rows += 1;
+                if rows == height {
+                    return output;
+                }
             }
         }
-
-        wrapped.into_iter().map(Segment::into_owned).collect()
+        output
     }
 }
 
