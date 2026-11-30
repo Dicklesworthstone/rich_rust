@@ -101,6 +101,12 @@ exposed through `tracking_error()` without discarding items or replacing
 successful I/O results. These semantics are exercised in
 `src/renderables/progress/tracking.rs`, separately from Python output conformance.
 
+When printed through `Console`, Markdown resolves paragraph, heading, emphasis,
+link, blockquote, marker, rule, and plain code styles against the active theme.
+Explicit style builders override the corresponding theme entry. The standalone
+`Markdown::render(width)` API retains its own palette. Syntax-highlighted fences
+continue to use the syntax theme with an optional explicit block-style overlay.
+
 Markdown exposes fenced-code themes through `code_theme`, opt-in inline
 highlighting through `inline_code_lexer`, and a separate `inline_code_theme`
 override. Explicit `code_block_style` also applies to syntax-highlighted blocks

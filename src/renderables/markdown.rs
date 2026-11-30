@@ -116,9 +116,10 @@
 
 use crate::r#box::{HEAVY, SQUARE};
 use crate::cells;
+use crate::console::Console;
 use crate::renderables::{Column, Panel, Table};
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
-use crate::style::Style;
+use crate::style::{Style, StyleStack};
 use crate::text::{JustifyMethod, Text};
 use std::collections::BTreeMap;
 
@@ -133,21 +134,19 @@ pub struct Markdown {
     /// The markdown source text.
     source: String,
     /// Style for H1 headings.
-    h1_style: Style,
+    h1_style: Option<Style>,
     /// Style for H2 headings.
-    h2_style: Style,
+    h2_style: Option<Style>,
     /// Style for H3 headings.
-    h3_style: Style,
+    h3_style: Option<Style>,
     /// Style for H4-H6 headings.
-    h4_style: Style,
+    h4_style: Option<Style>,
     /// Style for emphasis (italic).
-    emphasis_style: Style,
+    emphasis_style: Option<Style>,
     /// Style for strong emphasis (bold).
-    strong_style: Style,
-    /// Style for strikethrough text.
-    strikethrough_style: Style,
+    strong_style: Option<Style>,
     /// Style for inline code.
-    code_style: Style,
+    code_style: Option<Style>,
     /// Explicit style applied over code-block token styles, when supplied.
     code_block_style: Option<Style>,
     /// Syntax theme for code blocks; None retains the default block rendering.
@@ -159,13 +158,11 @@ pub struct Markdown {
     #[cfg(feature = "syntax")]
     inline_code_theme: Option<String>,
     /// Style for links.
-    link_style: Style,
-    /// Style for link text when OSC8 hyperlinks are disabled (`hyperlinks=false`).
-    link_text_style: Style,
+    link_style: Option<Style>,
     /// Style for blockquotes.
-    quote_style: Style,
+    quote_style: Option<Style>,
     /// Style for table headers.
-    table_header_style: Style,
+    table_header_style: Option<Style>,
     /// Style for table borders.
     table_border_style: Style,
     /// Character for bullet points.
@@ -182,44 +179,22 @@ impl Default for Markdown {
     fn default() -> Self {
         Self {
             source: String::new(),
-            h1_style: Style::new()
-                .bold()
-                .underline()
-                .color_str("bright_cyan")
-                .unwrap_or_default(),
-            h2_style: Style::new().bold().color_str("cyan").unwrap_or_default(),
-            h3_style: Style::new().bold().color_str("blue").unwrap_or_default(),
-            h4_style: Style::new()
-                .bold()
-                .color_str("bright_blue")
-                .unwrap_or_default(),
-            emphasis_style: Style::new().italic(),
-            strong_style: Style::new().bold(),
-            strikethrough_style: Style::new().strike(),
-            code_style: Style::new()
-                .color_str("bright_magenta")
-                .unwrap_or_default()
-                .bgcolor_str("bright_black")
-                .unwrap_or_default(),
+            h1_style: None,
+            h2_style: None,
+            h3_style: None,
+            h4_style: None,
+            emphasis_style: None,
+            strong_style: None,
+            code_style: None,
             code_block_style: None,
             code_theme: None,
             #[cfg(feature = "syntax")]
             inline_code_lexer: None,
             #[cfg(feature = "syntax")]
             inline_code_theme: None,
-            link_style: Style::new()
-                .color_str("blue")
-                .unwrap_or_default()
-                .underline(),
-            link_text_style: Style::new().color_str("bright_blue").unwrap_or_default(),
-            quote_style: Style::new()
-                .italic()
-                .color_str("bright_black")
-                .unwrap_or_default(),
-            table_header_style: Style::new()
-                .bold()
-                .color_str("bright_white")
-                .unwrap_or_default(),
+            link_style: None,
+            quote_style: None,
+            table_header_style: None,
             table_border_style: Style::new().color_str("bright_black").unwrap_or_default(),
             bullet_char: '•',
             list_indent: 2,
@@ -242,42 +217,42 @@ impl Markdown {
     /// Set the style for H1 headings.
     #[must_use]
     pub fn h1_style(mut self, style: Style) -> Self {
-        self.h1_style = style;
+        self.h1_style = Some(style);
         self
     }
 
     /// Set the style for H2 headings.
     #[must_use]
     pub fn h2_style(mut self, style: Style) -> Self {
-        self.h2_style = style;
+        self.h2_style = Some(style);
         self
     }
 
     /// Set the style for H3 headings.
     #[must_use]
     pub fn h3_style(mut self, style: Style) -> Self {
-        self.h3_style = style;
+        self.h3_style = Some(style);
         self
     }
 
     /// Set the style for H4-H6 headings.
     #[must_use]
     pub fn h4_style(mut self, style: Style) -> Self {
-        self.h4_style = style;
+        self.h4_style = Some(style);
         self
     }
 
     /// Set the style for emphasis (italic).
     #[must_use]
     pub fn emphasis_style(mut self, style: Style) -> Self {
-        self.emphasis_style = style;
+        self.emphasis_style = Some(style);
         self
     }
 
     /// Set the style for strong emphasis (bold).
     #[must_use]
     pub fn strong_style(mut self, style: Style) -> Self {
-        self.strong_style = style;
+        self.strong_style = Some(style);
         self
     }
 
@@ -288,7 +263,7 @@ impl Markdown {
     /// styles and surrounding emphasis or hyperlinks.
     #[must_use]
     pub fn code_style(mut self, style: Style) -> Self {
-        self.code_style = style;
+        self.code_style = Some(style);
         self
     }
 
@@ -358,21 +333,21 @@ impl Markdown {
     /// Set the style for links.
     #[must_use]
     pub fn link_style(mut self, style: Style) -> Self {
-        self.link_style = style;
+        self.link_style = Some(style);
         self
     }
 
     /// Set the style for blockquotes.
     #[must_use]
     pub fn quote_style(mut self, style: Style) -> Self {
-        self.quote_style = style;
+        self.quote_style = Some(style);
         self
     }
 
     /// Set the style for table headers.
     #[must_use]
     pub fn table_header_style(mut self, style: Style) -> Self {
-        self.table_header_style = style;
+        self.table_header_style = Some(style);
         self
     }
 
@@ -428,12 +403,37 @@ impl Markdown {
         self
     }
 
-    /// Render the markdown to segments.
+    /// Render with the standalone palette. Printing through a console uses
+    /// its active theme. Explicit style builders take precedence in both cases.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'_>> {
+        self.render_with_theme(max_width, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn render_with_theme(
+        &self,
+        max_width: usize,
+        console: Option<&Console>,
+    ) -> Vec<Segment<'_>> {
+        let resolve = |name: &str, explicit: Option<&Style>, fallback: &str| {
+            explicit
+                .cloned()
+                .or_else(|| console.and_then(|console| console.try_get_style(name).ok()))
+                .unwrap_or_else(|| Style::parse(fallback).expect("valid built-in Markdown style"))
+        };
+        let quote_style = resolve(
+            "markdown.block_quote",
+            self.quote_style.as_ref(),
+            "italic bright_black",
+        );
+        let link_style = resolve(
+            "markdown.link_url",
+            self.link_style.as_ref(),
+            "underline blue",
+        );
         let mut segments = Vec::new();
-        let mut style_stack: Vec<Style> = Vec::new();
+        let mut style_stack = StyleStack::default();
         let mut list_stack: Vec<(bool, usize)> = Vec::new(); // (is_ordered, item_number)
         let mut containers: Vec<MarkdownContainer> = Vec::new();
         let mut in_code_block = false;
@@ -475,15 +475,8 @@ impl Markdown {
         }
         let parser = Parser::new_ext(&self.source, options);
 
-        let combined_style = |stack: &[Style]| -> Option<Style> {
-            if stack.is_empty() {
-                return None;
-            }
-            let mut combined = Style::new();
-            for style in stack {
-                combined = combined.combine(style);
-            }
-            Some(combined)
+        let combined_style = |stack: &StyleStack| -> Option<Style> {
+            (!stack.current().is_null()).then(|| stack.current().clone())
         };
 
         let parse_fence_language = |info: &str| -> String {
@@ -497,12 +490,7 @@ impl Markdown {
         macro_rules! ensure_prefix {
             ($segs:expr) => {
                 if table.is_none() && heading_start.is_none() {
-                    ensure_container_prefix(
-                        &mut $segs,
-                        &mut containers,
-                        &self.quote_style,
-                        max_width,
-                    );
+                    ensure_container_prefix(&mut $segs, &mut containers, &quote_style, max_width);
                 }
             };
         }
@@ -521,7 +509,7 @@ impl Markdown {
                         &mut segments,
                         start,
                         max_width,
-                        &container_prefix(&containers, &self.quote_style, false),
+                        &container_prefix(&containers, &quote_style, false),
                         self.justify,
                     );
                 }
@@ -538,6 +526,7 @@ impl Markdown {
                             let number = footnotes.get(label.as_ref()).copied().unwrap_or(0);
                             containers.push(MarkdownContainer::Item {
                                 marker: format!("[{number}] "),
+                                marker_style: None,
                                 marker_pending: true,
                                 first_paragraph: true,
                             });
@@ -549,14 +538,37 @@ impl Markdown {
                             }
                             heading_start = Some(segments.len());
                             let style = match level {
-                                HeadingLevel::H1 => self.h1_style.clone(),
-                                HeadingLevel::H2 => self.h2_style.clone(),
-                                HeadingLevel::H3 => self.h3_style.clone(),
-                                _ => self.h4_style.clone(),
+                                HeadingLevel::H1 => resolve(
+                                    "markdown.h1",
+                                    self.h1_style.as_ref(),
+                                    "bold underline bright_cyan",
+                                ),
+                                HeadingLevel::H2 => {
+                                    resolve("markdown.h2", self.h2_style.as_ref(), "bold cyan")
+                                }
+                                HeadingLevel::H3 => {
+                                    resolve("markdown.h3", self.h3_style.as_ref(), "bold blue")
+                                }
+                                HeadingLevel::H4 => resolve(
+                                    "markdown.h4",
+                                    self.h4_style.as_ref(),
+                                    "bold bright_blue",
+                                ),
+                                HeadingLevel::H5 => resolve(
+                                    "markdown.h5",
+                                    self.h4_style.as_ref(),
+                                    "bold bright_blue",
+                                ),
+                                HeadingLevel::H6 => resolve(
+                                    "markdown.h6",
+                                    self.h4_style.as_ref(),
+                                    "bold bright_blue",
+                                ),
                             };
                             style_stack.push(style);
                         }
                         Tag::Paragraph => {
+                            style_stack.push(resolve("markdown.paragraph", None, "none"));
                             if let Some(container) = containers.last() {
                                 if !container.first_paragraph() {
                                     finish_line(&mut segments);
@@ -572,13 +584,21 @@ impl Markdown {
                             }
                         }
                         Tag::Emphasis => {
-                            style_stack.push(self.emphasis_style.clone());
+                            style_stack.push(resolve(
+                                "markdown.em",
+                                self.emphasis_style.as_ref(),
+                                "italic",
+                            ));
                         }
                         Tag::Strong => {
-                            style_stack.push(self.strong_style.clone());
+                            style_stack.push(resolve(
+                                "markdown.strong",
+                                self.strong_style.as_ref(),
+                                "bold",
+                            ));
                         }
                         Tag::Strikethrough => {
-                            style_stack.push(self.strikethrough_style.clone());
+                            style_stack.push(resolve("markdown.s", None, "strike"));
                         }
                         Tag::CodeBlock(kind) => {
                             in_code_block = true;
@@ -600,17 +620,20 @@ impl Markdown {
                                 && (!code_block_language.is_empty() || self.code_theme.is_some());
 
                             if !code_block_use_syntax {
-                                style_stack.push(self.plain_code_block_style());
+                                style_stack.push(resolve(
+                                    "markdown.code_block",
+                                    self.code_block_style.as_ref(),
+                                    "white on bright_black",
+                                ));
                                 code_block_style_pushed = true;
                             }
                         }
                         Tag::Link { dest_url, .. } => {
                             current_link_url = dest_url.to_string();
                             if self.hyperlinks {
-                                style_stack
-                                    .push(self.link_style.clone().link(current_link_url.clone()));
+                                style_stack.push(link_style.clone().link(current_link_url.clone()));
                             } else {
-                                style_stack.push(self.link_text_style.clone());
+                                style_stack.push(resolve("markdown.link", None, "bright_blue"));
                             }
                         }
                         Tag::Image { dest_url, .. } => {
@@ -630,7 +653,7 @@ impl Markdown {
                             containers.push(MarkdownContainer::Quote {
                                 first_paragraph: true,
                             });
-                            style_stack.push(self.quote_style.clone());
+                            style_stack.push(quote_style.clone());
                         }
                         Tag::List(start_num) => {
                             if containers
@@ -648,6 +671,7 @@ impl Markdown {
                             list_stack.push((is_ordered, start));
                         }
                         Tag::Item => {
+                            style_stack.push(resolve("markdown.item", None, "none"));
                             if let Some((is_ordered, num)) = list_stack.last_mut() {
                                 let marker = if *is_ordered {
                                     let marker = format!("{}{num}. ", " ".repeat(self.list_indent));
@@ -658,6 +682,15 @@ impl Markdown {
                                 };
                                 containers.push(MarkdownContainer::Item {
                                     marker,
+                                    marker_style: console.and_then(|console| {
+                                        console
+                                            .try_get_style(if *is_ordered {
+                                                "markdown.item.number"
+                                            } else {
+                                                "markdown.item.bullet"
+                                            })
+                                            .ok()
+                                    }),
                                     marker_pending: true,
                                     first_paragraph: true,
                                 });
@@ -668,7 +701,11 @@ impl Markdown {
                                 Table::new()
                                     .box_style(&SQUARE)
                                     .border_style(self.table_border_style.clone())
-                                    .header_style(self.table_header_style.clone()),
+                                    .header_style(resolve(
+                                        "table.header",
+                                        self.table_header_style.as_ref(),
+                                        "bold bright_white",
+                                    )),
                             );
                             table_alignments = alignments;
                             if !segments.is_empty() {
@@ -702,15 +739,17 @@ impl Markdown {
                                 let width = container_content_width(max_width, &containers);
                                 append_container_block(
                                     &mut segments,
-                                    render_heading(heading, level, width),
+                                    render_heading(heading, level, width, console),
                                     &mut containers,
-                                    &self.quote_style,
+                                    &quote_style,
                                     max_width,
                                 );
                             }
                         }
-                        TagEnd::Paragraph => {}
-                        TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
+                        TagEnd::Paragraph
+                        | TagEnd::Emphasis
+                        | TagEnd::Strong
+                        | TagEnd::Strikethrough => {
                             style_stack.pop();
                         }
                         TagEnd::CodeBlock => {
@@ -767,7 +806,7 @@ impl Markdown {
                                         &mut segments,
                                         syntax_segments,
                                         &mut containers,
-                                        &self.quote_style,
+                                        &quote_style,
                                         max_width,
                                     );
                                 }
@@ -786,7 +825,7 @@ impl Markdown {
                                             content_width,
                                         ),
                                         &mut containers,
-                                        &self.quote_style,
+                                        &quote_style,
                                         max_width,
                                     );
                                 }
@@ -799,12 +838,13 @@ impl Markdown {
                         TagEnd::Link => {
                             style_stack.pop();
                             if !self.hyperlinks && !current_link_url.is_empty() {
-                                segments.push(Segment::new(" (", None));
+                                let outer_style = combined_style(&style_stack);
+                                segments.push(Segment::new(" (", outer_style.clone()));
                                 segments.push(Segment::new(
                                     current_link_url.clone(),
-                                    Some(self.link_style.clone()),
+                                    Some(style_stack.current().combine(&link_style)),
                                 ));
-                                segments.push(Segment::new(")", None));
+                                segments.push(Segment::new(")", outer_style));
                             }
                             current_link_url.clear();
                         }
@@ -822,6 +862,7 @@ impl Markdown {
                             list_stack.pop();
                         }
                         TagEnd::Item => {
+                            style_stack.pop();
                             if containers
                                 .last()
                                 .is_some_and(MarkdownContainer::marker_pending)
@@ -844,7 +885,7 @@ impl Markdown {
                                     &mut segments,
                                     table.render(width),
                                     &mut containers,
-                                    &self.quote_style,
+                                    &quote_style,
                                     max_width,
                                 );
                             }
@@ -877,9 +918,7 @@ impl Markdown {
                 Event::FootnoteReference(label) => {
                     ensure_prefix!(segments);
                     let number = footnotes.get(label.as_ref()).copied().unwrap_or(0);
-                    let style = combined_style(&style_stack)
-                        .unwrap_or_default()
-                        .combine(&self.link_style);
+                    let style = style_stack.current().combine(&link_style);
                     segments.push(Segment::new(format!("[{number}]"), Some(style)));
                 }
                 Event::Text(text) => {
@@ -894,7 +933,11 @@ impl Markdown {
                     ensure_prefix!(segments);
                     segments.extend(self.render_inline_code(
                         &code,
-                        combined_style(&style_stack),
+                        style_stack.current().combine(&resolve(
+                            "markdown.code",
+                            self.code_style.as_ref(),
+                            "bright_magenta on bright_black",
+                        )),
                         table.is_none(),
                     ));
                 }
@@ -919,7 +962,7 @@ impl Markdown {
                     ensure_prefix!(segments);
                     segments.push(Segment::new(
                         "─".repeat(rule_width),
-                        Some(Style::new().color_str("bright_black").unwrap_or_default()),
+                        Some(resolve("markdown.hr", None, "bright_black")),
                     ));
                     segments.push(Segment::new("\n", None));
                 }
@@ -946,23 +989,7 @@ impl Markdown {
         }
     }
 
-    fn plain_code_block_style(&self) -> Style {
-        self.code_block_style.clone().unwrap_or_else(|| {
-            Style::new()
-                .color_str("white")
-                .unwrap_or_default()
-                .bgcolor_str("bright_black")
-                .unwrap_or_default()
-        })
-    }
-
-    fn render_inline_code(
-        &self,
-        code: &str,
-        parent_style: Option<Style>,
-        padded: bool,
-    ) -> Vec<Segment<'static>> {
-        let style = parent_style.unwrap_or_default().combine(&self.code_style);
+    fn render_inline_code(&self, code: &str, style: Style, padded: bool) -> Vec<Segment<'static>> {
         #[cfg(feature = "syntax")]
         if let Some(language) = &self.inline_code_lexer {
             let mut syntax = Syntax::new(code, language);
@@ -1019,6 +1046,7 @@ enum MarkdownContainer {
     },
     Item {
         marker: String,
+        marker_style: Option<Style>,
         marker_pending: bool,
         first_paragraph: bool,
     },
@@ -1083,12 +1111,16 @@ fn container_prefix(
             MarkdownContainer::Item {
                 marker,
                 marker_pending,
+                marker_style,
                 ..
-            } => Segment::plain(if include_markers && *marker_pending {
-                marker.clone()
-            } else {
-                " ".repeat(cells::cell_len(marker))
-            }),
+            } => Segment::new(
+                if include_markers && *marker_pending {
+                    marker.clone()
+                } else {
+                    " ".repeat(cells::cell_len(marker))
+                },
+                marker_style.clone(),
+            ),
         })
         .collect()
 }
@@ -1165,6 +1197,7 @@ fn render_heading(
     mut heading: Vec<Segment<'_>>,
     level: HeadingLevel,
     width: usize,
+    console: Option<&Console>,
 ) -> Vec<Segment<'_>> {
     // A frame needs two borders, two padding cells, and room for a wide
     // character. On smaller viewports keep the heading text readable.
@@ -1177,7 +1210,12 @@ fn render_heading(
     };
     wrap_prose(&mut heading, 0, inner_width, &[], JustifyMethod::Center);
     if framed {
-        let panel = Panel::new(split_lines(heading.into_iter())).box_style(&HEAVY);
+        let mut panel = Panel::new(split_lines(heading.into_iter())).box_style(&HEAVY);
+        if let Some(style) =
+            console.and_then(|console| console.try_get_style("markdown.h1.border").ok())
+        {
+            panel = panel.border_style(style);
+        }
         let mut block = panel.render(inner_width + frame_width);
         // Markdown owns the separator before the following block.
         block.pop();

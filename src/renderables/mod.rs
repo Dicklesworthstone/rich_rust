@@ -211,14 +211,17 @@ pub use markdown::Markdown;
 
 #[cfg(feature = "markdown")]
 impl Renderable for Markdown {
-    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let height = options
             .height
             .map_or(usize::MAX, |height| height.min(options.max_height));
         if options.max_width == 0 || height == 0 {
             return Vec::new();
         }
-        truncate_rendered_height(self.render(options.max_width), height)
+        truncate_rendered_height(
+            self.render_with_theme(options.max_width, Some(console)),
+            height,
+        )
     }
 }
 

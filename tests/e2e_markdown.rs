@@ -1332,6 +1332,140 @@ fn test_md_blockquote_with_content() {
 // 10. Console Integration
 // =============================================================================
 
+#[test]
+fn console_theme_composes_paragraph_inline_and_link_styles() {
+    use rich_rust::theme::Theme;
+
+    let theme = Theme::from_style_definitions(
+        [
+            ("markdown.paragraph", "on red"),
+            ("markdown.strong", "italic"),
+            ("markdown.link_url", "green"),
+            ("markdown.code", "underline cyan"),
+        ],
+        true,
+    )
+    .unwrap();
+    let console = Console::builder().width(19).theme(theme).build();
+    let md = Markdown::new("before **[wrap these words](https://example.org) and `code`** after");
+    let segments = Renderable::render(&md, &console, &console.options());
+    for word in ["wrap", "these", "words", "code", "after"] {
+        let style = segments
+            .iter()
+            .find(|s| s.text.contains(word))
+            .unwrap()
+            .style
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            style.bgcolor,
+            console.get_style("markdown.paragraph").bgcolor
+        );
+        assert_eq!(
+            style.attributes.contains(Attributes::ITALIC),
+            word != "after"
+        );
+        match word {
+            "code" => {
+                assert!(style.attributes.contains(Attributes::UNDERLINE));
+                assert_eq!(style.color, console.get_style("markdown.code").color);
+                assert!(style.link.is_none());
+            }
+            "after" => assert!(style.link.is_none()),
+            _ => {
+                assert_eq!(style.link.as_deref(), Some("https://example.org"));
+                assert_eq!(style.color, console.get_style("markdown.link_url").color);
+            }
+        }
+    }
+}
+
+#[test]
+fn same_markdown_observes_scoped_themes_and_explicit_style_overrides() {
+    use rich_rust::theme::Theme;
+
+    let console = Console::builder().width(30).build();
+    let explicit = Style::new().reverse();
+    let md = Markdown::new("##### fifth\n\n###### sixth\n\n*em* **strong**")
+        .emphasis_style(explicit.clone());
+    let styles = || {
+        let segments = Renderable::render(&md, &console, &console.options());
+        ["fifth", "sixth", "em", "strong"].map(|word| {
+            segments
+                .iter()
+                .find(|s| s.text.contains(word))
+                .unwrap()
+                .style
+                .clone()
+                .unwrap()
+        })
+    };
+    let initial = styles();
+    assert_eq!(initial[0], console.get_style("markdown.h5"));
+    assert_eq!(initial[1], console.get_style("markdown.h6"));
+    {
+        let theme = Theme::from_style_definitions(
+            [
+                ("markdown.h5", "red"),
+                ("markdown.h6", "yellow"),
+                ("markdown.em", "green"),
+                ("markdown.strong", "cyan"),
+            ],
+            false,
+        )
+        .unwrap();
+        let _guard = console.use_theme(theme, true);
+        assert_eq!(
+            styles(),
+            [
+                console.get_style("red"),
+                console.get_style("yellow"),
+                explicit,
+                console.get_style("cyan")
+            ]
+        );
+    }
+    assert_eq!(styles(), initial);
+}
+
+#[test]
+fn console_theme_styles_nested_markers_quotes_rules_frames_and_table_headers() {
+    use rich_rust::theme::Theme;
+
+    let theme = Theme::from_style_definitions(
+        [
+            ("markdown.h1.border", "red"),
+            ("markdown.item.bullet", "blue"),
+            ("markdown.item.number", "green"),
+            ("markdown.block_quote", "cyan"),
+            ("markdown.hr", "yellow"),
+            ("table.header", "magenta"),
+        ],
+        true,
+    )
+    .unwrap();
+    let console = Console::builder().width(30).theme(theme).build();
+    let md =
+        Markdown::new("# header\n\n> - outer\n>   1. nested\n\n---\n\n| key |\n| --- |\n| val |");
+    let segments = Renderable::render(&md, &console, &console.options());
+    for (needle, name) in [
+        ("━", "markdown.h1.border"),
+        ("•", "markdown.item.bullet"),
+        ("1.", "markdown.item.number"),
+        ("│ ", "markdown.block_quote"),
+        ("nested", "markdown.block_quote"),
+        ("───", "markdown.hr"),
+        ("key", "table.header"),
+    ] {
+        let segment = segments.iter().find(|s| s.text.contains(needle)).unwrap();
+        assert_eq!(
+            segment.style.as_ref().and_then(|s| s.color.clone()),
+            console.get_style(name).color,
+            "{needle}"
+        );
+    }
+}
+
 /// Test: Markdown renders via Console print_renderable.
 #[test]
 fn test_md_console_print() {
