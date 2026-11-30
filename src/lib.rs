@@ -205,7 +205,10 @@ pub mod prelude {
         decimal_with_precision, format_size, format_speed,
     };
     pub use crate::highlighter::{Highlighter, NullHighlighter, RegexHighlighter, ReprHighlighter};
-    pub use crate::interactive::{Pager, Prompt, PromptError, Status};
+    pub use crate::interactive::{
+        Choice, Confirm, FloatPrompt, IntPrompt, Pager, Prompt, PromptError, Select, Status,
+        TypedPrompt,
+    };
     pub use crate::live::{Live, LiveOptions, VerticalOverflowMethod};
     pub use crate::logging::RichLogger;
     #[cfg(feature = "tracing")]

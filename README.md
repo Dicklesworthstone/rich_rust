@@ -820,6 +820,40 @@ remains active.
 `ask_from` accepts a caller-provided buffered reader without changing terminal
 settings, so the caller owns that reader's echo behavior.
 
+Use `IntPrompt` for `i64`, `FloatPrompt` for `f64`, or `TypedPrompt<T>` for any
+type that implements `FromStr`:
+
+```rust
+use rich_rust::prelude::*;
+
+fn read_port(console: &Console) -> Result<u16, PromptError> {
+    TypedPrompt::<u16>::new("Port")
+        .default(8080)
+        .validate(|port| {
+            if *port == 0 {
+                Err("Choose a port between 1 and 65535.".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+        .ask(console)
+}
+```
+
+Typed prompts retry parsing and validation failures, while EOF, read errors, and
+input-limit errors return immediately. Ordinary typed input is trimmed at both
+ends; password input retains its exact whitespace. Parser errors use a generic
+message that does not expose the input or the parser's error text. Float parsing
+accepts Rust's `f64` syntax, including infinities and NaN; use a validator when
+only finite values or a particular range are meaningful.
+
+Typed defaults are cloned directly and validated when selected, without parsing
+their display text. Only `.default(value)` requires `Clone + Display`; prompts
+without defaults need only `FromStr`. Noninteractive prompts require a default
+and validate it without reading or printing. Ordinary string defaults also pass
+through normalization and validation. Displayed defaults remain literal when
+prompt-label markup is enabled, and password defaults are always hidden.
+
 `Select` resolves default values and display labels case-insensitively and always
 returns the selected `Choice::value`. An unknown configured default is a validation
 error before any input or output. Choice labels and displayed defaults remain

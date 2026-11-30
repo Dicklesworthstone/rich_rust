@@ -2868,6 +2868,7 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Logging handler integration | Implemented (`RichLogger` for `log` crate; optional Rich-style tracebacks for error logs) |
 | Console export (HTML/SVG) | Implemented (Rich-style templates + optional window chrome; `export_html_with_options` / `export_svg_with_options` for advanced knobs) |
 | Password prompts | Implemented (`Prompt::password(true)`; terminal echo suppression, bounded input, exact password whitespace, hidden defaults, and release of owned raw mode). `ask_from` accepts caller-controlled buffered input and does not manage its terminal echo. |
+| Typed prompts | Implemented (`TypedPrompt<T: FromStr>`, `IntPrompt` for `i64`, and `FloatPrompt` for `f64`). Each entered value parses once; typed validation also checks exact cloned defaults. Parsing failures retry without exposing input or parser errors. Noninteractive defaults are validated without I/O; only setting a default requires `Clone + Display`. |
 | Choice prompts | Implemented (`Select`, `Choice`; defaults resolve to canonical values, unknown defaults fail before input/output, and displayed choice/default text remains literal) |
 
 ### 15.3 Implemented (No Longer Excluded)

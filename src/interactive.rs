@@ -198,6 +198,7 @@
 use std::io::Write as _;
 use std::io::{self, IsTerminal};
 use std::process::{Command, Stdio};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -207,7 +208,6 @@ use crossterm::terminal;
 use crate::console::Console;
 use crate::console::PrintOptions;
 use crate::live::{Live, LiveOptions};
-use crate::markup;
 use crate::segment::Segment;
 use crate::style::Style;
 use crate::text::Text;
@@ -546,6 +546,7 @@ impl Prompt {
     }
 
     /// Add validation for user input. Returning `Err(message)` prints the message and re-prompts.
+    /// Noninteractive defaults are also validated, returning the error without printing.
     #[must_use]
     pub fn validate<F>(mut self, validator: F) -> Self
     where
@@ -569,29 +570,41 @@ impl Prompt {
 
     /// Ask for input using stdin.
     pub fn ask(&self, console: &Console) -> Result<String, PromptError> {
+        self.ask_processed(console, |value, _| Ok(value.to_owned()))
+    }
+
+    fn ask_processed<T>(
+        &self,
+        console: &Console,
+        process: impl FnMut(&str, bool) -> Result<T, String>,
+    ) -> Result<T, PromptError> {
         let stdin = io::stdin();
         if self.password {
-            return self.ask_with(console, || {
-                // Keep another password read from borrowing our temporary raw
-                // mode and then continuing after we have restored echo. The
-                // lock is released before invoking any validation callback.
-                let _input_lock = stdin.lock();
-                if !stdin.is_terminal() {
-                    return Err(PromptError::NotInteractive);
-                }
-                // Disable echo before the prompt becomes visible: a user may
-                // start typing as soon as they see it.
-                let mut raw_mode = PasswordRawMode::enter()?;
-                let newline = if raw_mode.owned { "\n" } else { "\r\n" };
-                self.print_prompt(console, true);
-                let result = read_password_events(self.max_length, event::read);
-                raw_mode.restore()?;
-                console.write_rendered_segments(vec![Segment::plain(newline)])?;
-                result
-            });
+            return self.ask_with(
+                console,
+                || {
+                    // Keep another password read from borrowing our temporary raw
+                    // mode and then continuing after we have restored echo. The
+                    // lock is released before invoking any validation callback.
+                    let _input_lock = stdin.lock();
+                    if !stdin.is_terminal() {
+                        return Err(PromptError::NotInteractive);
+                    }
+                    // Disable echo before the prompt becomes visible: a user may
+                    // start typing as soon as they see it.
+                    let mut raw_mode = PasswordRawMode::enter()?;
+                    let newline = if raw_mode.owned { "\n" } else { "\r\n" };
+                    self.print_prompt(console, true);
+                    let result = read_password_events(self.max_length, event::read);
+                    raw_mode.restore()?;
+                    console.write_rendered_segments(vec![Segment::plain(newline)])?;
+                    result
+                },
+                process,
+            );
         }
         let mut reader = stdin.lock();
-        self.ask_from(console, &mut reader)
+        self.ask_from_processed(console, &mut reader, process)
     }
 
     /// Ask for input from a provided reader (useful for tests).
@@ -604,41 +617,59 @@ impl Prompt {
         console: &Console,
         reader: &mut R,
     ) -> Result<String, PromptError> {
-        self.ask_with(console, || {
-            self.print_prompt(console, false);
-            if self.password {
-                // Allow one CRLF terminator without charging it to the secret's
-                // byte budget. Storage remains bounded to at most limit + 2.
-                let line = read_line_limited(reader, self.max_length.saturating_add(2)).map_err(
-                    |error| match error {
-                        PromptError::InputTooLong { received, .. } => PromptError::InputTooLong {
-                            limit: self.max_length,
-                            received: received.saturating_sub(2),
-                        },
-                        error => error,
-                    },
-                )?;
-                let received = trim_password_newline(&line).len();
-                if received > self.max_length {
-                    return Err(PromptError::InputTooLong {
-                        limit: self.max_length,
-                        received,
-                    });
-                }
-                Ok(line)
-            } else {
-                read_line_limited(reader, self.max_length)
-            }
-        })
+        self.ask_from_processed(console, reader, |value, _| Ok(value.to_owned()))
     }
 
-    fn ask_with(
+    fn ask_from_processed<R: io::BufRead, T>(
+        &self,
+        console: &Console,
+        reader: &mut R,
+        process: impl FnMut(&str, bool) -> Result<T, String>,
+    ) -> Result<T, PromptError> {
+        self.ask_with(
+            console,
+            || {
+                self.print_prompt(console, false);
+                if self.password {
+                    // Allow one CRLF terminator without charging it to the secret's
+                    // byte budget. Storage remains bounded to at most limit + 2.
+                    let line = read_line_limited(reader, self.max_length.saturating_add(2))
+                        .map_err(|error| match error {
+                            PromptError::InputTooLong { received, .. } => {
+                                PromptError::InputTooLong {
+                                    limit: self.max_length,
+                                    received: received.saturating_sub(2),
+                                }
+                            }
+                            error => error,
+                        })?;
+                    let received = trim_password_newline(&line).len();
+                    if received > self.max_length {
+                        return Err(PromptError::InputTooLong {
+                            limit: self.max_length,
+                            received,
+                        });
+                    }
+                    Ok(line)
+                } else {
+                    read_line_limited(reader, self.max_length)
+                }
+            },
+            process,
+        )
+    }
+
+    fn ask_with<T>(
         &self,
         console: &Console,
         mut read_line: impl FnMut() -> Result<String, PromptError>,
-    ) -> Result<String, PromptError> {
+        mut process: impl FnMut(&str, bool) -> Result<T, String>,
+    ) -> Result<T, PromptError> {
         if !console.is_terminal() {
-            return self.default.clone().ok_or(PromptError::NotInteractive);
+            let default = self.default.as_deref().ok_or(PromptError::NotInteractive)?;
+            return self
+                .process_response(default, true, &mut process)
+                .map_err(PromptError::Validation);
         }
 
         loop {
@@ -648,60 +679,65 @@ impl Prompt {
             } else {
                 trim_newline(&line)
             };
-            let mut value = if input.is_empty() {
-                self.default.clone().unwrap_or_default()
+            let uses_default = input.is_empty() && self.default.is_some();
+            let value = if uses_default {
+                self.default.as_deref().unwrap_or_default()
             } else {
-                input.to_string()
+                input
             };
 
-            // Validation must inspect the same value the caller receives.
-            // Ordinary prompts historically trim trailing whitespace; secret
-            // input is literal and must retain every entered space.
-            if !self.password {
-                value.truncate(value.trim_end().len());
+            match self.process_response(value, uses_default, &mut process) {
+                Ok(value) => return Ok(value),
+                Err(message) => self.print_error(console, &message),
             }
-
-            if value.is_empty() && !self.allow_empty && self.default.is_none() {
-                self.print_error(console, "Input required.");
-                continue;
-            }
-
-            if let Some(validator) = &self.validator
-                && let Err(message) = validator(&value)
-            {
-                self.print_error(console, &message);
-                continue;
-            }
-
-            return Ok(value);
         }
     }
 
+    fn process_response<T>(
+        &self,
+        value: &str,
+        uses_default: bool,
+        process: &mut impl FnMut(&str, bool) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // Validate exactly the value that is returned. Secret input is literal;
+        // ordinary text retains its historical trailing-whitespace trimming.
+        let value = if self.password {
+            value
+        } else {
+            value.trim_end()
+        };
+        if value.is_empty() && !self.allow_empty && !uses_default {
+            return Err("Input required.".to_string());
+        }
+        if let Some(validator) = &self.validator {
+            validator(value)?;
+        }
+        process(value, uses_default)
+    }
+
     fn print_prompt(&self, console: &Console, raw_mode: bool) {
-        let mut prompt = self.label.clone();
+        let mut suffix = Text::new("");
         if self.show_default
             && !self.password
             && let Some(default) = &self.default
         {
-            let default = if self.markup {
-                markup::escape(default)
-            } else {
-                default.clone()
-            };
-            prompt.push_str(" [");
-            prompt.push_str(&default);
-            prompt.push(']');
+            suffix.append(" [");
+            suffix.append(default);
+            suffix.append("]");
         }
-        prompt.push_str(": ");
+        suffix.append(": ");
 
         // Raw mode disables newline translation. Let the terminal perform soft
         // wrapping and explicitly return to column zero at label newlines.
-        if raw_mode {
-            prompt = prompt.replace("\r\n", "\n").replace('\n', "\r\n");
-        }
-        console.print_with_options(
-            &prompt,
+        let label = if raw_mode {
+            self.label.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            self.label.clone()
+        };
+        console.print_items_with_options(
+            &[label.as_str().into(), (&suffix).into()],
             &PrintOptions::new()
+                .with_sep("")
                 .with_markup(self.markup)
                 .with_no_newline(true)
                 .with_highlight(self.markup)
@@ -727,6 +763,197 @@ impl Prompt {
         );
     }
 }
+
+type TypedPromptValidator<T> = Arc<dyn Fn(&T) -> Result<(), String> + Send + Sync>;
+
+struct TypedDefault<T> {
+    value: T,
+    clone_value: fn(&T) -> T,
+}
+
+impl<T> Clone for TypedDefault<T> {
+    fn clone(&self) -> Self {
+        Self {
+            value: (self.clone_value)(&self.value),
+            clone_value: self.clone_value,
+        }
+    }
+}
+
+/// A prompt that parses input once and returns a value of type T.
+///
+/// Uses the same bounded readers, retry loop, and password handling as [`Prompt`].
+/// Ordinary responses are trimmed at both ends before [`FromStr`] parsing.
+/// Password responses retain their exact whitespace. Parser errors produce a
+/// generic validation message without displaying the input or parser error.
+///
+/// Defaults are stored as typed values and cloned directly, without parsing their
+/// display text. Only setting a default requires `Clone` and `Display`; asking for
+/// input requires only `FromStr`. Use [`IntPrompt`] and [`FloatPrompt`] for common
+/// numeric types, or choose another type such as u16 for a port number.
+pub struct TypedPrompt<T> {
+    prompt: Prompt,
+    default: Option<TypedDefault<T>>,
+    validator: Option<TypedPromptValidator<T>>,
+}
+
+impl<T> Clone for TypedPrompt<T> {
+    fn clone(&self) -> Self {
+        Self {
+            prompt: self.prompt.clone(),
+            default: self.default.clone(),
+            validator: self.validator.clone(),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for TypedPrompt<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedPrompt")
+            .field("type", &std::any::type_name::<T>())
+            .field("prompt", &self.prompt)
+            .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> TypedPrompt<T> {
+    /// Create a typed prompt.
+    #[must_use]
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            prompt: Prompt::new(label),
+            default: None,
+            validator: None,
+        }
+    }
+
+    /// Store a typed default for empty input and noninteractive output.
+    ///
+    /// The value is cloned and validated when selected. Its display text is used
+    /// only in the prompt, and is hidden in password mode.
+    #[must_use]
+    pub fn default(mut self, value: T) -> Self
+    where
+        T: Clone + std::fmt::Display,
+    {
+        self.prompt.default = Some(value.to_string());
+        self.default = Some(TypedDefault {
+            value,
+            clone_value: T::clone,
+        });
+        self
+    }
+
+    /// Allow an empty response to reach the parser when no default is set.
+    #[must_use]
+    pub const fn allow_empty(mut self, allow_empty: bool) -> Self {
+        self.prompt.allow_empty = allow_empty;
+        self
+    }
+
+    /// Show or hide a configured default. Password defaults are always hidden.
+    #[must_use]
+    pub const fn show_default(mut self, show_default: bool) -> Self {
+        self.prompt.show_default = show_default;
+        self
+    }
+
+    /// Enable markup in the prompt label. Displayed defaults remain literal.
+    #[must_use]
+    pub const fn markup(mut self, markup: bool) -> Self {
+        self.prompt.markup = markup;
+        self
+    }
+
+    /// Enable the protected terminal input mode described by [`Prompt::password`].
+    ///
+    /// Password input reaches the parser without whitespace trimming. Parser
+    /// errors never display the input; custom validators control their messages.
+    #[must_use]
+    pub const fn password(mut self, password: bool) -> Self {
+        self.prompt.password = password;
+        self
+    }
+
+    /// Set the same byte limit as [`Prompt::max_length`].
+    #[must_use]
+    pub const fn max_length(mut self, max_bytes: usize) -> Self {
+        self.prompt.max_length = if max_bytes == 0 { 1 } else { max_bytes };
+        self
+    }
+
+    /// Validate the parsed value or the selected typed default.
+    ///
+    /// Returning an error prints its message and re-prompts. Noninteractive
+    /// defaults return the error without printing or reading. Messages are literal
+    /// text controlled by the callback, including for password prompts.
+    #[must_use]
+    pub fn validate<F>(mut self, validator: F) -> Self
+    where
+        F: Fn(&T) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.validator = Some(Arc::new(validator));
+        self
+    }
+}
+
+impl<T: FromStr> TypedPrompt<T> {
+    /// Ask for a typed value using stdin.
+    ///
+    /// Invalid parsed values and validator failures re-prompt. EOF, read errors,
+    /// and byte-limit failures are returned immediately.
+    pub fn ask(&self, console: &Console) -> Result<T, PromptError> {
+        self.prompt.ask_processed(console, |value, uses_default| {
+            self.process_response(value, uses_default)
+        })
+    }
+
+    /// Ask for a typed value from a provided reader.
+    ///
+    /// Like [`Prompt::ask_from`], this never changes the reader's terminal mode.
+    /// Use [`Self::ask`] for protected password input from the terminal.
+    pub fn ask_from<R: io::BufRead>(
+        &self,
+        console: &Console,
+        reader: &mut R,
+    ) -> Result<T, PromptError> {
+        self.prompt
+            .ask_from_processed(console, reader, |value, uses_default| {
+                self.process_response(value, uses_default)
+            })
+    }
+
+    fn process_response(&self, input: &str, uses_default: bool) -> Result<T, String> {
+        let value = if uses_default {
+            let default = self.default.as_ref().expect("typed default is configured");
+            (default.clone_value)(&default.value)
+        } else {
+            let input = if self.prompt.password {
+                input
+            } else {
+                input.trim()
+            };
+            input
+                .parse::<T>()
+                .map_err(|_| "Please enter a valid value.".to_string())?
+        };
+        if let Some(validator) = &self.validator {
+            validator(&value)?;
+        }
+        Ok(value)
+    }
+}
+
+/// A signed 64-bit integer prompt. Out-of-range input re-prompts.
+///
+/// Use [`TypedPrompt`] with another integer type for a different numeric range.
+pub type IntPrompt = TypedPrompt<i64>;
+
+/// A floating-point prompt using Rust's f64 parsing, including nonfinite values.
+///
+/// Use [`TypedPrompt::validate`] to require finite values or a numeric range.
+pub type FloatPrompt = TypedPrompt<f64>;
 
 /// Remove one LF or CRLF terminator, retaining all other secret whitespace.
 fn trim_password_newline(line: &str) -> &str {
@@ -1918,8 +2145,10 @@ mod tests {
         // The default should be escaped so it displays literally
         let out = buffer.0.lock().unwrap();
         let text = String::from_utf8_lossy(&out);
-        // The escaped version should appear (markup::escape converts [ to \[)
-        assert!(text.contains("Name"), "Expected 'Name' in output: {text:?}");
+        assert!(
+            text.contains("Name [[bold]text[/]]: "),
+            "Expected a literal default in output: {text:?}"
+        );
     }
 
     #[test]

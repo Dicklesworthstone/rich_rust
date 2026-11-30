@@ -6,7 +6,7 @@
 mod common;
 
 use common::init_test_logging;
-use rich_rust::interactive::{Choice, Confirm, Select};
+use rich_rust::interactive::{Choice, Confirm, FloatPrompt, IntPrompt, Select, TypedPrompt};
 use rich_rust::prelude::*;
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -32,6 +32,14 @@ fn non_interactive_console() -> Console {
 /// Helper: create a BufRead reader from a string.
 fn input(s: &str) -> Cursor<Vec<u8>> {
     Cursor::new(s.as_bytes().to_vec())
+}
+
+fn finish_recording(console: &Console) -> String {
+    console
+        .end_capture()
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect()
 }
 
 // =============================================================================
@@ -495,6 +503,428 @@ fn test_float_prompt_retry() {
 
     let result = prompt.ask_from(&console, &mut reader).unwrap();
     assert_eq!(result, "72.5");
+}
+
+// =============================================================================
+// Typed Prompts
+// =============================================================================
+
+#[test]
+fn test_typed_integer_prompt_retries_invalid_and_overflowing_input() {
+    let console = interactive_console();
+    let prompt = IntPrompt::new("Count").default(7);
+    let mut reader = input("not a number\n9223372036854775808\n-9223372036854775809\n  -42 \t\r\n");
+    console.begin_capture();
+    let value: i64 = prompt.ask_from(&console, &mut reader).unwrap();
+    assert_eq!(value, -42);
+    let output = finish_recording(&console);
+    assert_eq!(output.matches("Please enter a valid value.").count(), 3);
+
+    let mut reader = input("-1\n65536\n65535\n");
+    let port: u16 = TypedPrompt::new("Port")
+        .ask_from(&console, &mut reader)
+        .unwrap();
+    assert_eq!(port, u16::MAX);
+}
+
+#[test]
+fn test_typed_float_prompt_handles_scientific_values_and_signed_zero() {
+    let console = interactive_console();
+    let prompt = FloatPrompt::new("Value");
+    for (response, expected) in [
+        (" +6.25e1 \n", 62.5_f64),
+        ("-2.5E-2\r\n", -0.025),
+        ("\u{2003}-0.0 \t\n", -0.0),
+    ] {
+        let mut reader = input(response);
+        let value = prompt.ask_from(&console, &mut reader).unwrap();
+        assert_eq!(value.to_bits(), expected.to_bits());
+    }
+    let mut reader = input("NaN\n");
+    assert!(prompt.ask_from(&console, &mut reader).unwrap().is_nan());
+    let mut reader = input("inf\n");
+    assert_eq!(
+        prompt.ask_from(&console, &mut reader).unwrap().to_bits(),
+        f64::INFINITY.to_bits()
+    );
+}
+
+#[test]
+fn test_typed_float_validator_controls_finite_values_and_numeric_range() {
+    let console = interactive_console();
+    let prompt = FloatPrompt::new("Ratio").validate(|value| {
+        if value.is_finite() && (0.0..=1.0).contains(value) {
+            Ok(())
+        } else {
+            Err("Choose a finite ratio between zero and one.".to_string())
+        }
+    });
+    let mut reader = input("NaN\ninf\n-0.5\n0.25\n");
+    console.begin_capture();
+    let value = prompt.ask_from(&console, &mut reader).unwrap();
+    assert_eq!(value.to_bits(), 0.25_f64.to_bits());
+    assert_eq!(
+        finish_recording(&console)
+            .matches("Choose a finite ratio between zero and one.")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn test_typed_prompt_parses_each_attempt_once_without_extra_trait_bounds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PARSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    struct ParsedOnce {
+        value: i64,
+        attempt: usize,
+    }
+    struct ParseFailure;
+    impl std::str::FromStr for ParsedOnce {
+        type Err = ParseFailure;
+
+        fn from_str(value: &str) -> Result<Self, Self::Err> {
+            let attempt = PARSE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            value
+                .parse::<i64>()
+                .map(|value| Self { value, attempt })
+                .map_err(|_| ParseFailure)
+        }
+    }
+
+    PARSE_CALLS.store(0, Ordering::Relaxed);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let validated = Arc::clone(&seen);
+    // ParsedOnce has no Clone, Debug, or Display implementation. Its parser
+    // error has neither Debug nor Display, and is never formatted.
+    let prompt = TypedPrompt::<ParsedOnce>::new("Count")
+        .clone()
+        .validate(move |value| {
+            validated.lock().unwrap().push((value.attempt, value.value));
+            if value.value >= 10 {
+                Ok(())
+            } else {
+                Err("Choose at least ten.".to_string())
+            }
+        });
+    let console = interactive_console();
+    let mut reader = input("bad\n2\n42\n");
+    let value = prompt.ask_from(&console, &mut reader).unwrap();
+    assert_eq!((value.attempt, value.value), (3, 42));
+    assert_eq!(PARSE_CALLS.load(Ordering::Relaxed), 3);
+    assert_eq!(&*seen.lock().unwrap(), &[(2, 2), (3, 42)]);
+}
+
+#[test]
+fn test_typed_defaults_do_not_round_trip_through_display_and_stay_literal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PARSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Clone)]
+    struct OpaqueDefault(u32);
+    impl std::fmt::Display for OpaqueDefault {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(r"[red]opaque[/] :warning:\")
+        }
+    }
+    impl std::str::FromStr for OpaqueDefault {
+        type Err = ();
+
+        fn from_str(_: &str) -> Result<Self, Self::Err> {
+            PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+            Err(())
+        }
+    }
+
+    PARSE_CALLS.store(0, Ordering::Relaxed);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let validated = Arc::clone(&seen);
+    let prompt = TypedPrompt::new("[bold]Value[/]\\")
+        .default(OpaqueDefault(42))
+        .validate(move |value| {
+            validated.lock().unwrap().push(value.0);
+            Ok(())
+        });
+    for (terminal, markup) in [(true, true), (true, false), (false, true)] {
+        let console = Console::builder()
+            .force_terminal(terminal)
+            .width(120)
+            .file(Box::new(io::sink()))
+            .build();
+        let mut reader = input("\nunused\n");
+        console.begin_capture();
+        let value = prompt
+            .clone()
+            .markup(markup)
+            .ask_from(&console, &mut reader)
+            .unwrap();
+        assert_eq!(value.0, 42);
+        let output = finish_recording(&console);
+        if terminal {
+            let label = if markup {
+                "Value\\"
+            } else {
+                "[bold]Value[/]\\"
+            };
+            assert_eq!(output, format!(r"{label} [[red]opaque[/] :warning:\]: "));
+            assert_eq!(reader.position(), 1);
+        } else {
+            assert!(output.is_empty());
+            assert_eq!(reader.position(), 0);
+        }
+    }
+    assert_eq!(PARSE_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(&*seen.lock().unwrap(), &[42, 42, 42]);
+}
+
+#[test]
+fn test_typed_prompt_validates_defaults_and_retries_rejected_values() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let validated = Arc::clone(&seen);
+    let prompt = IntPrompt::new("Count").default(0).validate(move |value| {
+        validated.lock().unwrap().push(*value);
+        if (1..=10).contains(value) {
+            Ok(())
+        } else {
+            Err("Choose one through ten.".to_string())
+        }
+    });
+    let console = interactive_console();
+    let mut reader = input("\n11\n5\n");
+    console.begin_capture();
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), 5);
+    assert_eq!(
+        finish_recording(&console)
+            .matches("Choose one through ten.")
+            .count(),
+        2
+    );
+
+    let console = non_interactive_console();
+    let mut reader = input("unused\n");
+    console.begin_capture();
+    assert!(matches!(prompt.ask_from(&console, &mut reader),
+            Err(PromptError::Validation(message)) if message == "Choose one through ten."));
+    assert_eq!(reader.position(), 0);
+    assert!(finish_recording(&console).is_empty());
+    assert_eq!(&*seen.lock().unwrap(), &[0, 11, 5, 0]);
+}
+
+#[test]
+fn test_typed_prompt_noninteractive_requires_a_default_without_io() {
+    let console = non_interactive_console();
+    let mut reader = input("42\n");
+    console.begin_capture();
+    assert!(matches!(
+        IntPrompt::new("Count").ask_from(&console, &mut reader),
+        Err(PromptError::NotInteractive)
+    ));
+    assert_eq!(reader.position(), 0);
+    assert!(finish_recording(&console).is_empty());
+
+    let value: i64 = IntPrompt::new("Count").default(-9).ask(&console).unwrap();
+    assert_eq!(value, -9);
+}
+
+#[test]
+fn test_typed_prompt_propagates_eof_and_io_failures() {
+    struct ReadFailure;
+    impl io::Read for ReadFailure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "reader failed"))
+        }
+    }
+
+    let console = interactive_console();
+    let prompt = IntPrompt::new("Count").default(10);
+    for response in ["", "invalid\n"] {
+        let mut reader = input(response);
+        assert!(matches!(
+            prompt.ask_from(&console, &mut reader),
+            Err(PromptError::Eof)
+        ));
+    }
+    let mut reader = io::BufReader::new(ReadFailure);
+    assert!(matches!(prompt.ask_from(&console, &mut reader),
+            Err(PromptError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
+}
+
+#[test]
+fn test_typed_prompt_keeps_bounded_utf8_reads_and_password_byte_limits() {
+    let console = interactive_console();
+    let prompt = IntPrompt::new("Count").max_length(3);
+    let mut reader = input("12\n");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), 12);
+    let mut reader = input("123\n");
+    assert!(matches!(
+        prompt.ask_from(&console, &mut reader),
+        Err(PromptError::InputTooLong {
+            limit: 3,
+            received: 4
+        })
+    ));
+    let mut reader = input("\n");
+    assert_eq!(
+        IntPrompt::new("Count")
+            .max_length(0)
+            .default(42)
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        42
+    );
+
+    let mut reader = input("界\n");
+    assert_eq!(
+        TypedPrompt::<String>::new("Text")
+            .max_length(4)
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        "界"
+    );
+    let mut reader = input("界\n");
+    assert!(matches!(
+        TypedPrompt::<String>::new("Text")
+            .max_length(3)
+            .ask_from(&console, &mut reader),
+        Err(PromptError::InputTooLong { limit: 3, .. })
+    ));
+    let mut reader = input("界😀\r\n");
+    assert_eq!(
+        TypedPrompt::<String>::new("Secret")
+            .password(true)
+            .max_length(7)
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        "界😀"
+    );
+    let mut reader = input("界😀\r\n");
+    assert!(matches!(
+        TypedPrompt::<String>::new("Secret")
+            .password(true)
+            .max_length(6)
+            .ask_from(&console, &mut reader),
+        Err(PromptError::InputTooLong { limit: 6, .. })
+    ));
+}
+
+#[test]
+fn test_typed_password_values_defaults_and_debug_keep_secrets_literal_and_hidden() {
+    let default = "  typed-default-secret-731 \t";
+    let entered = "  typed-entered-secret-731 \t\u{2003}  ";
+    let entered_line = format!("{entered}\r\n");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let validated = Arc::clone(&seen);
+    let prompt = TypedPrompt::<String>::new("Password")
+        .password(true)
+        .default(default.to_string())
+        .show_default(true)
+        .validate(move |value| {
+            validated.lock().unwrap().push(value.clone());
+            Ok(())
+        });
+    let debug = format!("{prompt:?}");
+    assert!(!debug.contains("typed-default-secret-731"));
+    assert!(debug.contains("<redacted>"));
+
+    for (terminal, response, expected) in [
+        (true, "\n", default),
+        (true, entered_line.as_str(), entered),
+        (false, "unused\n", default),
+    ] {
+        let console = Console::builder().force_terminal(terminal).build();
+        let mut reader = input(response);
+        console.begin_capture();
+        let value = prompt.ask_from(&console, &mut reader).unwrap();
+        assert!(value == expected, "password whitespace changed");
+        let output = finish_recording(&console);
+        assert!(!output.contains("typed-default-secret-731"));
+        assert!(!output.contains("typed-entered-secret-731"));
+        if !terminal {
+            assert!(output.is_empty());
+            assert_eq!(reader.position(), 0);
+        }
+    }
+    assert!(
+        *seen.lock().unwrap() == [default, entered, default],
+        "typed validator did not receive exact password values"
+    );
+}
+
+#[test]
+fn test_typed_password_parse_failures_never_display_input_or_parser_errors() {
+    struct SecretNumber(u8);
+    impl std::str::FromStr for SecretNumber {
+        type Err = String;
+
+        fn from_str(value: &str) -> Result<Self, Self::Err> {
+            value
+                .parse()
+                .map(Self)
+                .map_err(|_| format!("parser included secret: {value}"))
+        }
+    }
+
+    let console = interactive_console();
+    let prompt = TypedPrompt::<SecretNumber>::new("Secret").password(true);
+    let mut reader = input("typed-invalid-secret-731\n 42 \n42\n");
+    console.begin_capture();
+    let value = prompt.ask_from(&console, &mut reader).unwrap();
+    assert_eq!(value.0, 42);
+    let output = finish_recording(&console);
+    assert_eq!(output.matches("Please enter a valid value.").count(), 2);
+    assert!(!output.contains("typed-invalid-secret-731"));
+    assert!(!output.contains("parser included secret"));
+    assert!(!output.contains("42"));
+}
+
+#[test]
+fn test_prompt_noninteractive_defaults_are_normalized_and_validated_without_io() {
+    for password in [false, true] {
+        let expected = if password { "  value \t" } else { "  value" };
+        let console = non_interactive_console();
+        let prompt = Prompt::new("Value")
+            .password(password)
+            .default("  value \t")
+            .validate(move |value| {
+                if value == expected {
+                    Ok(())
+                } else {
+                    Err("Unexpected normalization.".to_string())
+                }
+            });
+        let mut reader = input("unused\n");
+        console.begin_capture();
+        assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), expected);
+        assert_eq!(reader.position(), 0);
+        assert!(finish_recording(&console).is_empty());
+    }
+
+    let console = non_interactive_console();
+    let mut reader = input("unused\n");
+    let prompt = Prompt::new("Count")
+        .default("invalid")
+        .validate(|_| Err("Invalid configured default.".to_string()));
+    console.begin_capture();
+    assert!(matches!(prompt.ask_from(&console, &mut reader),
+            Err(PromptError::Validation(message)) if message == "Invalid configured default."));
+    assert_eq!(reader.position(), 0);
+    assert!(finish_recording(&console).is_empty());
+}
+
+#[test]
+fn test_prompt_whitespace_does_not_bypass_required_input_when_default_exists() {
+    let console = interactive_console();
+    let prompt = Prompt::new("Required").default("fallback");
+    let mut reader = input(" \t\naccepted\n");
+    console.begin_capture();
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), "accepted");
+    assert_eq!(
+        finish_recording(&console)
+            .matches("Input required.")
+            .count(),
+        1
+    );
 }
 
 // =============================================================================
