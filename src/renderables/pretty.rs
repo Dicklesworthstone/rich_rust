@@ -120,8 +120,14 @@ impl<T: Debug + ?Sized> Renderable for Pretty<'_, T> {
             format!("{:#?}", self.value)
         };
 
+        self.render_repr(&repr, width, height)
+    }
+}
+
+impl<T: Debug + ?Sized> Pretty<'_, T> {
+    fn render_repr(&self, repr: &str, width: usize, height: usize) -> Vec<Segment<'static>> {
         let logical_lines = if self.adaptive {
-            fit_debug_groups(&repr, width)
+            fit_debug_groups(repr, width)
         } else {
             repr.lines().map(str::to_string).collect()
         };
@@ -174,6 +180,7 @@ impl Default for InspectOptions {
 pub struct Inspect<'a, T: Debug + ?Sized> {
     value: &'a T,
     options: InspectOptions,
+    expand_fields: bool,
 }
 
 impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
@@ -183,6 +190,7 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
         Self {
             value,
             options: InspectOptions::default(),
+            expand_fields: false,
         }
     }
 
@@ -206,45 +214,69 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
         self.options.show_fields = show;
         self
     }
+
+    /// Show complete nested Debug values in field rows. The default view
+    /// summarizes nonempty nested groups, for example `[...]` for a vector.
+    #[must_use]
+    pub fn expand_fields(mut self, expand: bool) -> Self {
+        self.expand_fields = expand;
+        self
+    }
 }
 
 impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let width = self.options.max_width.unwrap_or(options.max_width).max(1);
+        let options = options.update_width(self.options.max_width.unwrap_or(options.max_width));
+        let width = options.max_width;
+        let height = options
+            .height
+            .map_or(usize::MAX, |h| h.min(options.max_height));
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
 
         let mut output: Vec<Segment<'static>> = Vec::new();
+        let mut remaining = height;
 
         if self.options.show_type {
             let type_name = any::type_name_of_val(self.value);
             let header =
                 Text::assemble(&[("Type: ", Some(Style::new().bold())), (type_name, None)]);
-            output.extend(header.render("").into_iter().map(Segment::into_owned));
-            output.push(Segment::line());
+            for line in header.wrap(width) {
+                output.extend(line.render("").into_iter().map(Segment::into_owned));
+                remaining -= 1;
+                if remaining == 0 {
+                    return output;
+                }
+                output.push(Segment::line());
+            }
         }
 
+        let repr = format!("{:?}", self.value);
         if self.options.show_fields {
-            let repr = format!("{:#?}", self.value);
-            if let Some(fields) = extract_simple_struct_fields(&repr) {
+            if let Some(fields) = struct_fields(&repr, self.expand_fields) {
                 let mut table = Table::new()
                     .with_column(Column::new("Field").style(Style::new().bold()))
                     .with_column(Column::new("Value"));
                 for (name, value) in fields {
                     table.add_row_cells([name, value]);
                 }
-                let mut rendered: Vec<Segment<'static>> = table.render(width);
-                output.append(&mut rendered);
-                return output.into_iter().collect();
+                let segments = Renderable::render(&table, console, &options);
+                for segment in segments {
+                    if segment.text == "\n" {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    output.push(segment.into_owned());
+                }
+                return output;
             }
         }
 
-        let pretty = Pretty::new(self.value).max_width(width);
-        output.extend(
-            pretty
-                .render(console, options)
-                .into_iter()
-                .map(Segment::into_owned),
-        );
-        output.into_iter().collect()
+        output.extend(Pretty::new(self.value).render_repr(&repr, width, remaining));
+        output
     }
 }
 
@@ -397,103 +429,64 @@ fn wrap_line_preserving_indent(line: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-fn extract_simple_struct_fields(repr: &str) -> Option<Vec<(String, String)>> {
-    let mut lines = repr.lines().peekable();
-    let first = lines.next()?.trim_end();
-    if !first.ends_with('{') {
+// Debug builders have no reflection API. Only treat a complete named record
+// with identifier fields as a field table. Any ambiguity keeps the full repr.
+fn debug_identifier(value: &str) -> bool {
+    let mut chars = value.strip_prefix("r#").unwrap_or(value).chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+}
+
+fn struct_fields(repr: &str, expand: bool) -> Option<Vec<(String, String)>> {
+    let tokens = debug_punctuation(repr)?;
+    let record = tokens.first()?;
+    if record.ch != '{'
+        || record.close + 1 != tokens.len()
+        || !repr[..record.byte].trim().split("::").all(debug_identifier)
+        || !repr[tokens[record.close].byte + 1..].trim().is_empty()
+    {
         return None;
     }
-
     let mut fields = Vec::new();
-    let mut current_field: Option<(String, String)> = None;
-    let mut nesting_depth = 0;
-
-    for line in lines {
-        let trimmed = line.trim_end();
-        if trimmed == "}" && nesting_depth == 0 {
-            // End of top-level struct, save any pending field
-            if let Some((name, value)) = current_field.take() {
-                fields.push((name, value));
-            }
+    let mut start = record.byte + 1;
+    let mut index = 1;
+    let mut group = None;
+    while index <= record.close {
+        let token = &tokens[index];
+        if matches!(token.ch, '[' | '(' | '{') {
+            group.get_or_insert((token, &tokens[token.close]));
+            index = token.close + 1;
+            continue;
+        }
+        let field = repr[start..token.byte].trim();
+        if field.is_empty() && index == record.close {
             break;
         }
-
-        // Only consider lines indented exactly 4 spaces (top-level fields)
-        let Some(stripped) = trimmed.strip_prefix("    ") else {
-            // Handle continuation of multi-line values
-            if nesting_depth > 0 || current_field.is_some() {
-                // Track nesting for multi-line values
-                nesting_depth += trimmed.chars().filter(|&c| c == '[' || c == '{').count();
-                nesting_depth = nesting_depth
-                    .saturating_sub(trimmed.chars().filter(|&c| c == ']' || c == '}').count());
+        let (name, value) = field.split_once(':')?;
+        let name = name.trim();
+        let value = value.trim();
+        if !debug_identifier(name) || value.is_empty() {
+            return None;
+        }
+        let mut displayed = value.to_owned();
+        if let Some((open, close)) = group.take() {
+            // Collapse a single complete group only. Punctuation inside
+            // quoted keys or strings was excluded by the token scan.
+            if !expand
+                && repr[close.byte + 1..token.byte].trim().is_empty()
+                && !repr[open.byte + 1..close.byte].trim().is_empty()
+            {
+                let (_, prefix) = repr[start..open.byte].split_once(':')?;
+                displayed = format!("{}{}...{}", prefix.trim_start(), open.ch, close.ch);
             }
-            continue;
-        };
-
-        // Check if this line is further indented (part of a nested structure)
-        if stripped.starts_with(' ') || stripped.starts_with('\t') {
-            // This is a nested field, not a top-level one - track nesting
-            nesting_depth += stripped.chars().filter(|&c| c == '[' || c == '{').count();
-            nesting_depth = nesting_depth
-                .saturating_sub(stripped.chars().filter(|&c| c == ']' || c == '}').count());
-            continue;
         }
-
-        // Save any pending field before starting a new one
-        if let Some((name, value)) = current_field.take() {
-            fields.push((name, value));
-        }
-
-        // Parse field name and value
-        let Some((name, value)) = stripped.split_once(':') else {
-            continue;
-        };
-        let name = name.to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let mut value = value.trim().to_string();
-        if value.ends_with(',') {
-            value.pop();
-            value = value.trim_end().to_string();
-        }
-        if value.is_empty() {
-            continue;
-        }
-
-        // Track nesting for multi-line values
-        nesting_depth = value.chars().filter(|&c| c == '[' || c == '{').count();
-        nesting_depth =
-            nesting_depth.saturating_sub(value.chars().filter(|&c| c == ']' || c == '}').count());
-
-        // Simplify nested structures for display
-        if (value.starts_with('[') && !value.ends_with(']'))
-            || (value.starts_with('{') && !value.ends_with('}'))
-        {
-            // Multi-line array or struct - show as collapsed
-            let opener = value.chars().next().unwrap();
-            let closer = if opener == '[' { ']' } else { '}' };
-            value = format!("{opener}...{closer}");
-            nesting_depth = 0; // We're collapsing, so reset depth
-        } else if value.ends_with('{') && nesting_depth > 0 {
-            // Named struct like "Inner {" -> "Inner {...}"
-            value = format!("{value}...}}");
-            nesting_depth = 0;
-        }
-
-        current_field = Some((name, value));
+        fields.push((name.to_owned(), displayed));
+        start = token.byte + 1;
+        index += 1;
     }
-
-    // Handle any remaining field
-    if let Some((name, value)) = current_field {
-        fields.push((name, value));
-    }
-
-    if fields.is_empty() {
-        None
-    } else {
-        Some(fields)
-    }
+    (!fields.is_empty()).then_some(fields)
 }
 
 #[cfg(test)]
@@ -784,6 +777,61 @@ mod tests {
     }
 
     #[test]
+    fn inspect_can_expand_complete_nested_field_values() {
+        let value = Outer {
+            id: 9,
+            inner: Inner {
+                name: "a, b: closing }".into(),
+                values: vec![21, 34],
+            },
+        };
+        let console = test_console(110);
+        let summary = console.export_renderable_text(&Inspect::new(&value).show_type(false));
+        assert!(summary.contains("Inner {...}"));
+        let full = Inspect::new(&value).show_type(false).expand_fields(true);
+        let displayed = console.export_renderable_text(&full);
+        assert!(displayed.contains(r#"Inner { name: "a, b: closing }", values: [21, 34] }"#));
+        let options = console.options().update_dimensions(30, 3);
+        let lines: String = full
+            .render(&console, &options)
+            .iter()
+            .map(|s| s.text.as_ref())
+            .collect();
+        assert_eq!(lines.lines().count(), 3);
+        assert!(lines.lines().all(|line| cell_len(line) <= 30));
+    }
+
+    #[test]
+    fn inspection_preserves_maps_and_custom_debug_on_field_detection_failure() {
+        use std::collections::BTreeMap;
+        let console = test_console(80);
+        let map = BTreeMap::from([("key: ]", vec![1, 2])]);
+        assert_eq!(
+            console.export_renderable_text(&Inspect::new(&map).show_type(false)),
+            format!("{map:?}")
+        );
+
+        for ambiguous in [
+            "A { ok: 1, unnamed }",
+            "{\"key\": 1}",
+            "A { a: 1 } suffix",
+            "A { a: [oops }",
+        ] {
+            assert!(struct_fields(ambiguous, false).is_none());
+        }
+        let repr = "Message { detail: Some((1, 2)), empty: [], r#type: ',' }";
+        assert_eq!(
+            struct_fields(repr, false).unwrap(),
+            [
+                ("detail".into(), "Some(...)".into()),
+                ("empty".into(), "[]".into()),
+                ("r#type".into(), "','".into())
+            ]
+        );
+        assert_eq!(struct_fields(repr, true).unwrap()[0].1, "Some((1, 2))");
+    }
+
+    #[test]
     fn test_inspect_render_without_fields() {
         let value = Simple {
             field1: "hello".to_string(),
@@ -926,7 +974,7 @@ mod tests {
     #[test]
     fn test_extract_simple_struct_fields_valid() {
         let repr = "MyStruct {\n    field1: \"value\",\n    field2: 42,\n}";
-        let fields = extract_simple_struct_fields(repr);
+        let fields = struct_fields(repr, false);
         assert!(fields.is_some());
         let fields = fields.unwrap();
         assert_eq!(fields.len(), 2);
@@ -939,14 +987,14 @@ mod tests {
     #[test]
     fn test_extract_simple_struct_fields_no_brace() {
         let repr = "NotAStruct";
-        let fields = extract_simple_struct_fields(repr);
+        let fields = struct_fields(repr, false);
         assert!(fields.is_none());
     }
 
     #[test]
     fn test_extract_simple_struct_fields_empty() {
         let repr = "EmptyStruct {\n}";
-        let fields = extract_simple_struct_fields(repr);
+        let fields = struct_fields(repr, false);
         assert!(fields.is_none()); // No fields extracted
     }
 
@@ -954,7 +1002,7 @@ mod tests {
     fn test_extract_simple_struct_fields_nested() {
         // Nested structs have deeper indentation
         let repr = "Outer {\n    inner: Inner {\n        field: 1,\n    },\n}";
-        let fields = extract_simple_struct_fields(repr);
+        let fields = struct_fields(repr, false);
         // Should only extract top-level fields
         assert!(fields.is_some());
         let fields = fields.unwrap();
@@ -984,7 +1032,7 @@ mod tests {
     ],
     count: 2,
 }"#;
-        let fields = extract_simple_struct_fields(repr);
+        let fields = struct_fields(repr, false);
         assert!(fields.is_some());
         let fields = fields.unwrap();
 
@@ -1015,7 +1063,7 @@ mod tests {
     #[test]
     fn test_extract_simple_struct_fields_no_colon() {
         let repr = "TupleStruct {\n    element1\n}";
-        let fields = extract_simple_struct_fields(repr);
+        let fields = struct_fields(repr, false);
         assert!(fields.is_none()); // No colon means no key-value
     }
 
