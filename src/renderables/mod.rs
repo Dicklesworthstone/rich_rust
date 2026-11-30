@@ -335,7 +335,7 @@ mod viewport_tests {
                 console.options().update_height(0),
                 console.options().update_dimensions(0, 0),
             ] {
-                assert!(Renderable::render(&syntax, &console, &options).is_empty());
+                assert_eq!(Renderable::render(&syntax, &console, &options).len(), 0);
             }
 
             // The direct API still supports natural-width output for inline code.
@@ -527,7 +527,7 @@ mod viewport_tests {
                 console.options().update_width(0),
                 console.options().update_height(0),
             ] {
-                assert!(Renderable::render(&markdown, &console, &options).is_empty());
+                assert_eq!(Renderable::render(&markdown, &console, &options).len(), 0);
             }
 
             let rendered = Renderable::render(

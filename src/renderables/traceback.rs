@@ -421,7 +421,7 @@ impl Traceback {
     fn source_rows(
         &self,
         frame: &TracebackFrame,
-        source: String,
+        source: &str,
         first_line: usize,
         start: usize,
         end: usize,
@@ -508,7 +508,7 @@ impl Traceback {
 
                 if line_count != 0 && start <= end && (first_line..=last_line).contains(&frame.line)
                 {
-                    let rows = self.source_rows(frame, source, first_line, start, end);
+                    let rows = self.source_rows(frame, &source, first_line, start, end);
                     let line_number_width = end.to_string().len() + 5;
                     for (line_no, code) in (start..=end).zip(rows) {
                         let is_error_line = line_no == frame.line;

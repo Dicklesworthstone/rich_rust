@@ -1929,7 +1929,7 @@ mod tests {
             Measurement::exact(8)
         );
         let rendered = table.render_plain(9);
-        assert!(!rendered.is_empty());
+        assert_ne!(rendered, "");
         assert!(rendered.lines().all(|line| cell_len(line) == 8));
         for width in [0, 1, 2, 3, 8, 20] {
             let size = table.rich_measure(&console, &console.options().update_width(width));

@@ -368,6 +368,17 @@ pub trait RenderHook: Send + Sync {
     fn process(&self, console: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>>;
 }
 
+#[derive(Default)]
+struct LiveState {
+    entries: Vec<Weak<LiveInner>>,
+    driver: Option<Weak<LiveInner>>,
+}
+
+struct PreparedRenderHooks {
+    hooks: Vec<Arc<dyn RenderHook>>,
+    driver: Option<(Arc<LiveInner>, usize)>,
+}
+
 /// The main Console for rendering styled output.
 ///
 /// `Console` is the central entry point for all terminal output operations.
@@ -439,8 +450,8 @@ pub struct Console {
     detected_color_system: Option<ColorSystem>,
     /// Render hooks (Live uses this).
     render_hooks: Mutex<Vec<Arc<dyn RenderHook>>>,
-    /// Active Live stack for nested Live handling.
-    live_stack: Mutex<Vec<Weak<LiveInner>>>,
+    /// Active registrations and the owner of the shared Live terminal session.
+    live_state: Mutex<LiveState>,
 }
 
 impl std::fmt::Debug for Console {
@@ -499,7 +510,7 @@ impl Console {
             is_terminal,
             detected_color_system,
             render_hooks: Mutex::new(Vec::new()),
-            live_stack: Mutex::new(Vec::new()),
+            live_state: Mutex::new(LiveState::default()),
         }
     }
 
@@ -675,33 +686,85 @@ impl Console {
         lock_recover(&self.render_hooks).push(hook);
     }
 
-    pub(crate) fn pop_render_hook(&self) -> Option<Arc<dyn RenderHook>> {
-        lock_recover(&self.render_hooks).pop()
+    pub(crate) fn remove_render_hook(&self, hook: &Arc<dyn RenderHook>) {
+        lock_recover(&self.render_hooks).retain(|entry| !Arc::ptr_eq(entry, hook));
     }
 
     pub(crate) fn set_live(&self, live: &Arc<LiveInner>) -> bool {
-        let mut stack = lock_recover(&self.live_stack);
-        stack.push(Arc::downgrade(live));
-        stack.len() == 1
+        let mut state = lock_recover(&self.live_state);
+        state.entries.retain(|entry| entry.strong_count() > 0);
+        let first = state.driver.as_ref().and_then(Weak::upgrade).is_none();
+        if first {
+            state.driver = Some(Arc::downgrade(live));
+        }
+        state.entries.push(Arc::downgrade(live));
+        if let Some(driver) = state.driver.as_ref().and_then(Weak::upgrade) {
+            driver.invalidate_render();
+        }
+        first
     }
 
-    pub(crate) fn clear_live(&self) {
-        let mut stack = lock_recover(&self.live_stack);
-        if !stack.is_empty() {
-            stack.pop();
+    pub(crate) fn clear_live(&self, live: &Arc<LiveInner>) -> Option<Arc<LiveInner>> {
+        let mut state = lock_recover(&self.live_state);
+        let removed = Arc::downgrade(live);
+        state
+            .entries
+            .retain(|entry| entry.strong_count() > 0 && !entry.ptr_eq(&removed));
+        let driver = state.driver.as_ref().and_then(Weak::upgrade);
+        if let Some(driver) = &driver {
+            driver.invalidate_render();
         }
+        if state.entries.is_empty() {
+            driver
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn finish_live(
+        &self,
+        live: &Arc<LiveInner>,
+        final_segments: impl FnOnce() -> Vec<Segment<'static>>,
+    ) -> io::Result<bool> {
+        let mut file = lock_recover(&self.file);
+        {
+            let mut state = lock_recover(&self.live_state);
+            let expected = Arc::downgrade(live);
+            if state
+                .driver
+                .as_ref()
+                .is_none_or(|driver| !driver.ptr_eq(&expected))
+            {
+                return Ok(true);
+            }
+            if !state.entries.is_empty() {
+                // A display joined while the final renderable was prepared.
+                return Ok(false);
+            }
+            state.driver = None;
+        }
+        let hook = Arc::clone(live) as Arc<dyn RenderHook>;
+        self.remove_render_hook(&hook);
+        // All user rendering is complete. Only cursor placement and terminal
+        // cleanup are computed here, atomically with the final output.
+        let segments = final_segments();
+        let hooks = lock_recover(&self.render_hooks).clone();
+        let segments = self.apply_render_hooks(segments, &hooks);
+        self.write_segments_raw(&mut *file, &segments)?;
+        Ok(true)
+    }
+
+    pub(crate) fn live_driver(&self) -> Option<Arc<LiveInner>> {
+        lock_recover(&self.live_state)
+            .driver
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub(crate) fn live_stack_snapshot(&self) -> Vec<Arc<LiveInner>> {
-        let mut stack = lock_recover(&self.live_stack);
-        stack.retain(|entry| entry.strong_count() > 0);
-        let mut result = Vec::new();
-        for entry in stack.iter() {
-            if let Some(live) = entry.upgrade() {
-                result.push(live);
-            }
-        }
-        result
+        let mut state = lock_recover(&self.live_state);
+        state.entries.retain(|entry| entry.strong_count() > 0);
+        state.entries.iter().filter_map(Weak::upgrade).collect()
     }
 
     pub(crate) fn write_control_codes(&self, control_codes: Vec<ControlCode>) -> io::Result<()> {
@@ -771,21 +834,24 @@ impl Console {
 
     /// Print a prepared Text object.
     pub fn print_text(&self, text: &Text) {
-        let mut file = lock_recover(&self.file);
-        let _ = self.print_text_to(&mut *file, text);
+        let segments = self.render_text_segments(text, &self.options(), &text.end);
+        let _ = self.write_rendered_segments(segments);
     }
 
     /// Print a prepared Text object to a specific writer.
     pub fn print_text_to<W: Write>(&self, writer: &mut W, text: &Text) -> io::Result<()> {
         let segments = self.render_text_segments(text, &self.options(), &text.end);
-        let segments = self.apply_render_hooks(segments);
-        self.write_segments_raw(writer, &segments)
+        self.write_rendered_segments_to(writer, segments)
     }
 
     /// Print prepared segments.
     pub fn print_segments(&self, segments: &[Segment<'_>]) {
-        let mut file = lock_recover(&self.file);
-        let _ = self.print_segments_to(&mut *file, segments);
+        let owned = segments.iter().cloned().map(Segment::into_owned).collect();
+        let _ = self.write_rendered_segments(owned);
+    }
+
+    pub(crate) fn refresh_live(&self) -> io::Result<()> {
+        self.write_rendered_segments(Vec::new())
     }
 
     /// Print prepared segments to a specific writer.
@@ -796,8 +862,7 @@ impl Console {
     ) -> io::Result<()> {
         let owned: Vec<Segment<'static>> =
             segments.iter().cloned().map(Segment::into_owned).collect();
-        let processed = self.apply_render_hooks(owned);
-        self.write_segments_raw(writer, &processed)
+        self.write_rendered_segments_to(writer, owned)
     }
 
     /// Print any object implementing the Renderable trait.
@@ -840,8 +905,8 @@ impl Console {
 
     /// Print a castable value with custom options (string options apply when the cast yields a string).
     pub fn print_cast_with_options(&self, value: &dyn RichCast, options: &PrintOptions) {
-        let mut file = lock_recover(&self.file);
-        let _ = self.print_cast_to(&mut *file, value, options);
+        let segments = self.render_rich_cast_segments(value, options);
+        let _ = self.write_rendered_segments(segments);
     }
 
     /// Print a castable value to a specific writer.
@@ -852,8 +917,7 @@ impl Console {
         options: &PrintOptions,
     ) -> io::Result<()> {
         let segments = self.render_rich_cast_segments(value, options);
-        let segments = self.apply_render_hooks(segments);
-        self.write_segments_raw(writer, &segments)
+        self.write_rendered_segments_to(writer, segments)
     }
 
     /// Print an exception / traceback renderable.
@@ -873,10 +937,10 @@ impl Console {
 
     /// Print with custom options.
     pub fn print_with_options(&self, content: &str, options: &PrintOptions) {
-        let mut file = lock_recover(&self.file);
+        let segments = self.render_str_segments(content, options);
         // Keep `Console::print_*` infallible (matches Rich's ergonomics). If callers need
         // I/O error handling they can use `Console::print_to(...)` directly.
-        let _ = self.print_to(&mut *file, content, options);
+        let _ = self.write_rendered_segments(segments);
     }
 
     /// Export rendered text (no ANSI) using default print options.
@@ -969,8 +1033,7 @@ impl Console {
         options: &PrintOptions,
     ) -> io::Result<()> {
         let segments = self.render_str_segments(content, options);
-        let segments = self.apply_render_hooks(segments);
-        self.write_segments_raw(writer, &segments)
+        self.write_rendered_segments_to(writer, segments)
     }
 
     fn prepare_text(&self, content: &str, options: &PrintOptions) -> Text {
@@ -1100,16 +1163,85 @@ impl Console {
         segments
     }
 
-    fn apply_render_hooks(&self, segments: Vec<Segment<'static>>) -> Vec<Segment<'static>> {
+    fn prepare_render_hooks(&self) -> PreparedRenderHooks {
         let hooks = lock_recover(&self.render_hooks).clone();
-        if hooks.is_empty() {
-            return segments;
+        let Some(driver) = self.live_driver() else {
+            return PreparedRenderHooks {
+                hooks,
+                driver: None,
+            };
+        };
+        let generation = driver.render_generation();
+        let live_hook = Arc::clone(&driver) as Arc<dyn RenderHook>;
+        let hooks = hooks
+            .into_iter()
+            .map(|hook| {
+                if Arc::ptr_eq(&hook, &live_hook) {
+                    driver.prepare_render_hook(self)
+                } else {
+                    hook
+                }
+            })
+            .collect();
+        PreparedRenderHooks {
+            hooks,
+            driver: Some((driver, generation)),
         }
+    }
+
+    fn render_hooks_are_current(&self, prepared: &PreparedRenderHooks) -> bool {
+        match (&prepared.driver, self.live_driver()) {
+            (None, None) => true,
+            (Some((expected, generation)), Some(current)) => {
+                Arc::ptr_eq(expected, &current) && current.render_generation() == *generation
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_render_hooks(
+        &self,
+        segments: Vec<Segment<'static>>,
+        hooks: &[Arc<dyn RenderHook>],
+    ) -> Vec<Segment<'static>> {
         let mut current = segments;
         for hook in hooks {
             current = hook.process(self, &current);
         }
         current
+    }
+
+    fn write_rendered_segments(&self, segments: Vec<Segment<'static>>) -> io::Result<()> {
+        // Live factories may stop or restart a display. Prepare them before
+        // locking the writer, then finalize cursor controls under that lock
+        // so frame placement and output remain one serialized operation.
+        loop {
+            let prepared = self.prepare_render_hooks();
+            let mut file = lock_recover(&self.file);
+            if !self.render_hooks_are_current(&prepared) {
+                // A callback changed the active displays. Prepare their current
+                // content without holding the writer, keeping this record once.
+                drop(file);
+                continue;
+            }
+            let segments = self.apply_render_hooks(segments, &prepared.hooks);
+            return self.write_segments_raw(&mut *file, &segments);
+        }
+    }
+
+    fn write_rendered_segments_to<W: Write>(
+        &self,
+        writer: &mut W,
+        segments: Vec<Segment<'static>>,
+    ) -> io::Result<()> {
+        loop {
+            let prepared = self.prepare_render_hooks();
+            if !self.render_hooks_are_current(&prepared) {
+                continue;
+            }
+            let segments = self.apply_render_hooks(segments, &prepared.hooks);
+            return self.write_segments_raw(writer, &segments);
+        }
     }
 
     /// Write segments to a writer without invoking render hooks.

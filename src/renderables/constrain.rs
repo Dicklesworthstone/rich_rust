@@ -350,7 +350,7 @@ mod tests {
         );
         let zero = Constrain::new_measurable(&probe, Some(0));
         assert_eq!(zero.rich_measure(&console, &options), Measurement::zero());
-        assert!(zero.render(&console, &options).is_empty());
+        assert_eq!(zero.render(&console, &options).len(), 0);
         assert_eq!(probe.measures.load(Ordering::SeqCst), 1);
         assert_eq!(probe.renders.load(Ordering::SeqCst), 1);
     }

@@ -56,18 +56,18 @@ This document is the source of truth. If code or docs change, update this file, 
 
 | Renderable | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
-| Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | `RichMeasure` and `TableEntry::measurable` provide natural widths for fitting panels/groups, nested tables, and automatic Columns packing without rendering children. Measurement includes visible headers/footers, tabs, constraints, borders, and the same bounded padding used for rendering. Four additional regressions cover independent Python Rich 13.9.4 measurements, padding budgets, fitting/reflow, and capped unmeasured children; their execution is pending. Existing E2E/golden tests cover grids, ragged rows, styles, alignment, no-wrap overflow, and resizing. Nested renderables receive the allocated width and active console; infeasible widths and padding are bounded before constructing child output. Full Python column-collapse parity is not claimed. |
+| Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | Grid and row tests cover implicit columns, ragged rows, styled cells, collapsed gutters, expansion, multiline alignment, and no-wrap overflow. Nested renderables receive the column width and the active console. Infeasible fixed/minimum widths and padding are bounded before rendering. `RichMeasure` and `TableEntry::measurable` retain natural widths without speculative child rendering, including fitting Panel/Group/Columns composition. Expanded or explicitly sized tables allocate the whole positive-ratio budget, reserving nonratio columns and feasible explicit floors. Minimum-width-only expansion remains content weighted; zero-ratio columns retain Rust's content-sized behavior. All 73 Table unit tests, 107 table E2E tests, 71 width-algorithm tests, and 51 unchanged Python fixtures pass. |
 | Panel | Panels with titles, subtitles, and nested renderables | Implemented | `src/renderables/panel.rs` | E2E coverage exercises allocated interior width/height and the active console. Natural measurements include content, padding and captions. `with_measurable` sizes expanding children before rendering fitting panels; regressions verify repeated narrow/wide reflow and that measurement never renders children. `with_renderable` still accepts unmeasured children. |
 | Rule | Horizontal rules | Implemented | `src/renderables/rule.rs` | E2E + golden tests |
 | Tree | Hierarchical trees | Implemented | `src/renderables/tree.rs` | `TreeNode::from_renderable` and `Tree::from_renderable` accept owned or borrowed labels and forward the active console and allocated width. `RichMeasure` and `from_measurable` retain natural widths without speculative rendering. Inline regressions exercise multiline guides, styles, links, icons, collapse/depth limits, empty labels, height bounds, and Columns reflow. `test_tree_nested_renderables_match_python_reference_on_resize` includes Python Rich 13.9.4 expectations at widths 14, 18, and 24. Complete upstream Tree API parity is not claimed. |
 | Progress | Progress bars + spinners | Implemented | `src/renderables/progress.rs` | E2E + golden tests |
 | Progress | Multi-task progress manager | Implemented | `src/renderables/progress.rs`, `src/renderables/progress/{column,tracking}.rs` | Shared task state, atomic counts, timing, visibility, Live lifecycle, configurable `ProgressColumn` cells, styled `Text` fields, iterator tracking, and Read/Write adapters. Inline regressions exercise frozen snapshots, unlocked callbacks, shared widths, partial/error I/O, early iterator exits, unknown totals, task removal, counter overflow, and concurrent accounting. E2E/thread-safety tests cover lifecycle, custom-column reconfiguration, and final pipe output. These Rust APIs do not establish complete Python Progress API/output parity. |
 | Columns | Multi-column layout | Implemented | `src/renderables/columns.rs` | Owned/borrowed renderables and measured children receive the active console and allocated widths. Multiline cells, styles, blank lines, alignment, column-first order, and right-to-left order are supported. Reference cases include Python Rich 13.9.4 multiline text, incomplete rows, and panels at widths 18 and 22. Packing regressions include regrouping unequal-width entries into a valid two-column fit. `push_measurable` uses `RichMeasure`; unmeasured entries use the available width, so set `column_count` for side-by-side placement. Equal-width expanded spacing retains Rust behavior and is not full Python layout parity. |
-| Group | Vertical render groups and fitting measurement | Implemented | `src/renderables/group.rs` | `fit` controls measurement, and children retain vertical boundaries in both modes. `push_measurable` supports natural widths without speculative rendering; owned groups are Send + Sync for Live/Layout. New inline tests cover Python Rich 13.9.4 fitting-panel reference output, composition, links, active-console options, and combined height bounds. The executed Group unit run passed 40 of 41 tests and exposed a fitting-panel width bug. The panel frame now preserves a measured allocation even when the child emits short or empty content; that fix and its regression await execution after a second host outage. |
+| Group | Vertical render groups and fitting measurement | Implemented | `src/renderables/group.rs` | `fit` controls measurement, and children retain vertical boundaries in both modes. `push_measurable` supports natural widths without speculative rendering; owned groups are Send + Sync for Live/Layout. New inline tests cover Python Rich 13.9.4 fitting-panel reference output, composition, links, active-console options, and combined height bounds. All 41 Group unit tests and 22 Panel unit tests pass, including Python fitting-panel expectations and the fix preserving measured width for short or empty output. |
 | Emoji | Emoji renderable | Implemented | `src/renderables/emoji.rs` | Unit tests |
 | Padding | Padding | Implemented | `src/renderables/padding.rs` | Golden tests and inline responsive-composition tests. `Padding::from_renderable` accepts owned/borrowed children, forwards the active console and reduced dimensions, and preserves styles and explicit blank rows. |
 | Align | Alignment | Implemented | `src/renderables/align.rs` | Golden and inline tests cover responsive child rendering, multiline block alignment, vertical placement, optional fill, and explicit size bounds. |
-| Constrain | Constrain renderable width (`rich.constrain`) | Implemented | `src/renderables/constrain.rs` | Python fixture conformance: `constrain/rule_width_10`, `constrain/none_passthrough`. |
+| Constrain | Constrain renderable width (`rich.constrain`) | Implemented | `src/renderables/constrain.rs` | `Constrain<R>` accepts owned or borrowed children and retains their Send + Sync bounds. `new_measurable` preserves natural measurement; boxed local trait objects remain supported. All six inline tests pass, including styled borrowed composition, Live/Layout/Table use, exact passthrough, and consistent width options. Existing Python fixtures cover `constrain/rule_width_10` and `constrain/none_passthrough`. |
 | Control | Terminal control renderable + control-code helpers (`rich.control`) | Implemented | `src/renderables/control.rs`, `src/segment.rs`, `src/console.rs` | Python fixture conformance: `control/clear`, `control/move_to_column_offset`, `control/title`. Includes `strip_control_codes` and `escape_control_codes`. |
 | Pretty / Inspect | Debug-based pretty printing + type inspection | Implemented | `src/renderables/pretty.rs` | Unit tests + snapshots in `src/renderables/snapshots/` |
 | Traceback | Traceback rendering + Rust error sources | Implemented | `src/renderables/traceback.rs`, `Console::print_error` | Explicit frames and Python `traceback/basic` fixtures remain supported. `Traceback::from_error` snapshots Rust Error source chains with cycle/depth bounds and visible omission notices. Messages, causes, and frame locations wrap within the allocated width; missing source files retain their locations. Inline regressions cover borrowed errors, distinct/recursive sources, nested panels, styling, height bounds, and extreme source indices. Automatic current-stack capture remains optional (`backtrace`); locals and origin frames require caller-supplied information. |
@@ -107,10 +107,10 @@ override. Explicit `code_block_style` also applies to syntax-highlighted blocks
 and padding. Configurations retain plain styled-code behavior without the
 `syntax` feature. Seven new E2E regressions cover theme inheritance, independent
 fallbacks, explicit styles, wrapped links/emphasis, table reflow, and the
-Markdown-only build. The all-feature run passed all 33 Markdown unit tests,
+Markdown-only build. The all-feature run passed all 35 Markdown unit tests,
 150 Markdown E2E tests, and the unchanged Python fixture harness (51 cases,
-including seven Markdown cases). The Markdown-only and all-target lint/check
-runs still await execution after the host disconnected again. Full Pygments
+including seven Markdown cases). Markdown-only validation also passed all
+35 unit tests and 145 E2E tests. Python fixtures were not changed; full Pygments
 parity is not claimed.
 
 Markdown exposes paragraph justification through `Markdown::justify`. Paragraphs,
@@ -135,26 +135,23 @@ grammars before expanding styled tabs and adding indentation guides.
 `Syntax::dedent(true)` removes common indentation while retaining source numbers
 and the original `plain_text()` input. New unit and E2E regressions cover custom
 whitespace-sensitive grammars, Unicode cell stops, guide styles, dedented
-excerpts, and panel resizing. All 45 Syntax unit tests, 102 Syntax E2E tests,
+excerpts, and panel resizing. All 48 Syntax unit tests, 102 Syntax E2E tests,
 and the unchanged Python fixture harness (51 cases, including three Syntax
-cases) passed on the pinned nightly. All-target check/clippy still await
-execution after the host disconnected again.
+cases) passed on the pinned nightly.
 
 `Syntax::stylize_range` and `stylize_range_before` apply source-coordinate styles
 after dedenting and tab expansion, before wrapping or cropping. Physical line
 numbers and Unicode character columns remain stable across excerpts; visible
 overlays retain styles and links within bounded output.
 
-Syntax and Markdown now honor zero-sized viewports and explicit heights through
+Syntax and Markdown honor zero-sized viewports and explicit heights through
 `Renderable`, with height capped by `ConsoleOptions::max_height`. Viewport height
 alone still allows scrolling output. Syntax bounds padding and tab expansion
 before building visible output while preserving lexer context, indentation
 guides, and partial wide-character padding. Direct natural-width Syntax rendering
-is unchanged. Seven new regression tests cover extreme dimensions, wrapping, source
-ranges, and retained Markdown styles/hyperlinks. Initial
-`cargo check --lib --all-features --locked` passed. The all-feature test build
-was killed in a dependency before tests ran; focused runtime tests and final
-combined validation gates remain pending.
+is unchanged. All seven viewport regression tests pass, covering extreme
+dimensions, wrapping, source ranges, and retained Markdown styles/hyperlinks.
+The combined Syntax/Markdown E2E and unchanged Python fixtures also pass.
 
 ## Output / Export
 
@@ -170,9 +167,9 @@ combined validation gates remain pending.
 
 | Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
-| Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs` | Nested Live supported; stdout/stderr can be redirected process-wide in interactive terminals (see `LiveOptions.redirect_stdout` / `redirect_stderr`). E2E tests cover nested-to-root restart cleanup and interruptible shutdown at long refresh intervals. |
+| Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs`, `src/console.rs` | Clones share public-handle ownership; only the last handle stops its registration. Nested displays can stop out of order while the original driver retains terminal settings until the last display finishes. Render factories run outside the writer lock, obsolete prepared frames are rejected, and final output/cleanup is serialized with ordinary printing. All 49 unit tests and 103 E2E tests pass, covering callback shutdown/restart, concurrent final-frame preparation, retained workers, exact hook removal, redirected-pump self-join prevention, and dumb terminals. Process-wide stdout/stderr redirection remains interactive-terminal-only. |
 | Layout | Layout engine | Implemented | `src/renderables/layout.rs` | Ratio-based row/column splits with named lookups. Integer allocation freezes binding minimums and carries fractional remainders without exceeding the viewport. Regression tests exercise four-pane narrow resizes, fixed sizes, and extreme ratios/minimums. Infeasible minimums are clipped to the available region. |
-| Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` renders time, level, message, and linked source columns through the active console. Wrapped messages retain their column; narrow consoles stack fields when needed. Semantic themes and configurable message highlighters apply per record. Eight new regressions include independent Python Rich 13.9.4 output at three widths, Unicode timestamps, links, hooks, and optional tracing. New tests await execution after host resource failures; existing fixtures are unchanged. |
+| Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` renders time, level, message, and linked source columns through the active console. Wrapped messages retain their column; narrow consoles stack fields when needed. Semantic themes and configurable message highlighters apply per record. Reference regressions include Python Rich 13.9.4 output at three widths, Unicode timestamps, links, hooks, and optional tracing. `RichTracingLayer` includes root-to-leaf span context, updated fields, and explicit parents. Eleven new integration cases exercise cross-thread spans, multiple layers, literal fields/quotes, and one highlighter invocation per event. All-feature validation passes 46 unit tests and 78 integration tests. |
 
 ---
 

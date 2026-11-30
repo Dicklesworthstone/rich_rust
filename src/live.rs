@@ -6,7 +6,7 @@ use std::io;
 use std::io::{Read, Write};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -68,6 +68,14 @@ impl Default for LiveOptions {
 /// [`update`](Live::update) and [`refresh`](Live::refresh) methods are safe
 /// to call concurrently.
 ///
+/// Dropping a clone leaves the other handles running. The final handle stops
+/// its display automatically; calling [`stop`](Live::stop) explicitly stops
+/// the display shared by all its clones.
+///
+/// Nested displays share one terminal session. They may stop in any order;
+/// the first display's screen, refresh, and transient settings remain in effect
+/// until the last active display stops.
+///
 /// When using auto-refresh, an internal thread handles periodic updates.
 /// All internal state is protected by mutexes with poison recovery.
 ///
@@ -95,9 +103,17 @@ impl Default for LiveOptions {
 /// for h in handles { h.join().unwrap(); }
 /// live.stop().unwrap();
 /// ```
-#[derive(Clone)]
 pub struct Live {
     inner: Arc<LiveInner>,
+}
+
+impl Clone for Live {
+    fn clone(&self) -> Self {
+        self.inner.user_handles.fetch_add(1, Ordering::Relaxed);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 /// Write-only proxy that routes output through the Console during Live.
@@ -167,16 +183,21 @@ impl io::Write for LiveWriter {
 
 type RenderableFactory = Arc<dyn Fn() -> Box<dyn Renderable + Send + Sync> + Send + Sync>;
 
+struct RefreshWorker {
+    handle: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
 pub(crate) struct LiveInner {
     console: Arc<Console>,
     options: Mutex<LiveOptions>,
     renderable: RwLock<Option<Box<dyn Renderable + Send + Sync>>>,
     get_renderable: Mutex<Option<RenderableFactory>>,
+    user_handles: AtomicUsize,
+    session_generation: AtomicUsize,
     started: AtomicBool,
-    nested: AtomicBool,
     alt_screen_active: AtomicBool,
-    refresh_stop: Arc<AtomicBool>,
-    refresh_thread: Mutex<Option<JoinHandle<()>>>,
+    refresh_thread: Mutex<Option<RefreshWorker>>,
     live_render: Mutex<LiveRender>,
     stdio_redirect: Mutex<Option<StdioRedirect>>,
 }
@@ -205,10 +226,10 @@ impl Live {
                 options: Mutex::new(options),
                 renderable: RwLock::new(None),
                 get_renderable: Mutex::new(None),
+                user_handles: AtomicUsize::new(1),
+                session_generation: AtomicUsize::new(0),
                 started: AtomicBool::new(false),
-                nested: AtomicBool::new(false),
                 alt_screen_active: AtomicBool::new(false),
-                refresh_stop: Arc::new(AtomicBool::new(false)),
                 refresh_thread: Mutex::new(None),
                 live_render: Mutex::new(LiveRender::default()),
                 stdio_redirect: Mutex::new(None),
@@ -242,12 +263,11 @@ impl Live {
             return Ok(());
         }
 
-        let nested = !self.inner.console.set_live(&self.inner);
-        self.inner.nested.store(nested, Ordering::SeqCst);
-        if nested {
+        if !self.inner.console.set_live(&self.inner) {
             return Ok(());
         }
 
+        *lock_recover(&self.inner.live_render) = LiveRender::default();
         let options = self.inner.options();
         if options.screen {
             self.inner.console.set_alt_screen(true)?;
@@ -283,36 +303,8 @@ impl Live {
             return Ok(());
         }
 
-        self.inner.stop_refresh_thread();
-        self.inner.console.clear_live();
-
-        if self.inner.nested.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-
-        {
-            let mut options = self.inner.options_mut();
-            options.vertical_overflow = VerticalOverflowMethod::Visible;
-        }
-
-        if !self.inner.alt_screen_active.load(Ordering::SeqCst) && self.inner.console.is_terminal()
-        {
-            let _ = self.refresh();
-            self.inner.console.line();
-        }
-
-        self.inner.console.pop_render_hook();
-        let _ = self.inner.console.show_cursor(true);
-
-        self.inner.stop_stdio_redirect();
-
-        if self.inner.alt_screen_active.swap(false, Ordering::SeqCst) {
-            let _ = self.inner.console.set_alt_screen(false);
-        }
-
-        if self.inner.options().transient && !self.inner.alt_screen_active.load(Ordering::SeqCst) {
-            let controls = self.inner.live_render_controls_restore();
-            let _ = self.inner.console.write_control_codes(controls);
+        if let Some(driver) = self.inner.console.clear_live(&self.inner) {
+            driver.stop_root(&self.inner);
         }
 
         Ok(())
@@ -349,7 +341,9 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if self.inner.user_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.stop();
+        }
     }
 }
 
@@ -358,8 +352,83 @@ impl LiveInner {
         lock_recover(&self.options).clone()
     }
 
-    fn options_mut(&self) -> std::sync::MutexGuard<'_, LiveOptions> {
-        lock_recover(&self.options)
+    pub(crate) fn invalidate_render(&self) {
+        self.session_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn render_generation(&self) -> usize {
+        self.session_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn prepare_render_hook(self: &Arc<Self>, console: &Console) -> Arc<dyn RenderHook> {
+        let options = console.options();
+        let live_options = self.options();
+        let interactive = console.is_interactive();
+        let generation = self.session_generation.load(Ordering::Acquire);
+        let raw = if interactive || !live_options.transient {
+            Some(self.render_stack_segments(console, &options))
+        } else {
+            None
+        };
+        Arc::new(PreparedLiveRender {
+            driver: Arc::clone(self),
+            generation,
+            options,
+            overflow: live_options.vertical_overflow,
+            interactive,
+            raw,
+        })
+    }
+
+    fn stop_root(self: &Arc<Self>, final_live: &Self) {
+        self.stop_refresh_thread();
+        let options = self.options();
+        let alt_screen = self.alt_screen_active.load(Ordering::SeqCst);
+        let console_options = self.console.options();
+        let raw = if !alt_screen
+            && self.console.is_terminal()
+            && (self.console.is_interactive() || !options.transient)
+        {
+            // The session driver may have stopped before its children. Render
+            // the last active display, never the driver's retired content.
+            Some(final_live.current_renderable(&self.console, &console_options))
+        } else {
+            None
+        };
+        let finished = self.console.finish_live(self, || {
+            let mut render = lock_recover(&self.live_render);
+            let mut segments = Vec::new();
+            if let Some(raw) = raw {
+                if self.console.is_interactive() {
+                    let controls = render.position_cursor_controls();
+                    if !controls.is_empty() {
+                        segments.push(Segment::control(controls));
+                    }
+                }
+                segments.extend(Self::render_live_segments(
+                    &mut render,
+                    &console_options,
+                    VerticalOverflowMethod::Visible,
+                    raw,
+                ));
+                segments.push(Segment::line());
+            }
+            let mut controls = vec![ControlCode::new(ControlType::ShowCursor)];
+            if self.alt_screen_active.swap(false, Ordering::SeqCst) {
+                controls.push(ControlCode::new(ControlType::DisableAltScreen));
+            } else if options.transient && !alt_screen {
+                controls.extend(render.restore_cursor_controls());
+            }
+            segments.push(Segment::control(controls));
+            segments
+        });
+        if matches!(finished, Ok(false)) {
+            if options.auto_refresh {
+                self.start_refresh_thread();
+            }
+        } else {
+            self.stop_stdio_redirect();
+        }
     }
 
     fn maybe_start_stdio_redirect(&self) -> io::Result<()> {
@@ -446,10 +515,6 @@ impl LiveInner {
         options: &ConsoleOptions,
     ) -> Vec<Segment<'static>> {
         let lives = console.live_stack_snapshot();
-        if lives.is_empty() {
-            return self.current_renderable(console, options);
-        }
-
         let mut output = Vec::new();
         for (idx, live) in lives.iter().enumerate() {
             let segments = live.current_renderable(console, options);
@@ -461,18 +526,12 @@ impl LiveInner {
         output
     }
 
-    fn live_render_controls_restore(&self) -> Vec<ControlCode> {
-        lock_recover(&self.live_render).restore_cursor_controls()
-    }
-
     fn render_live_segments(
-        &self,
         render: &mut LiveRender,
-        console: &Console,
         options: &ConsoleOptions,
         vertical_overflow: VerticalOverflowMethod,
+        raw_segments: Vec<Segment<'static>>,
     ) -> Vec<Segment<'static>> {
-        let raw_segments = self.render_stack_segments(console, options);
         let mut lines = split_lines(raw_segments.into_iter());
 
         let max_height = options.size.height;
@@ -528,56 +587,55 @@ impl LiveInner {
 
     fn start_refresh_thread(self: &Arc<Self>) {
         // Publish the thread handle before a stop can try to wake/join it.
-        // Keeping this lock through shutdown also prevents a restart from
-        // clearing the old worker's stop flag before that worker exits.
         let mut refresh_thread = lock_recover(&self.refresh_thread);
         if refresh_thread.is_some() {
             return;
         }
-        self.refresh_stop.store(false, Ordering::Relaxed);
 
         let inner = Arc::clone(self);
         let interval = {
             let options = self.options();
             Duration::from_secs_f64(1.0 / options.refresh_per_second)
         };
-        let stop = Arc::clone(&self.refresh_stop);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while !worker_stop.load(Ordering::Relaxed) {
                 // An unpark token is retained if stop runs immediately before
                 // this wait, so shutdown cannot lose its wakeup.
                 thread::park_timeout(interval);
-                if !stop.load(Ordering::Relaxed) {
+                if !worker_stop.load(Ordering::Relaxed) {
                     let _ = inner.refresh_display();
                 }
             }
         });
 
-        *refresh_thread = Some(handle);
+        *refresh_thread = Some(RefreshWorker { handle, stop });
     }
 
     fn stop_refresh_thread(&self) {
-        let mut refresh_thread = lock_recover(&self.refresh_thread);
-        self.refresh_stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = refresh_thread.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
+        let worker = lock_recover(&self.refresh_thread).take();
+        if let Some(worker) = worker {
+            worker.stop.store(true, Ordering::Relaxed);
+            worker.handle.thread().unpark();
+            if worker.handle.thread().id() != thread::current().id() {
+                let _ = worker.handle.join();
+            }
         }
     }
 
     fn refresh_display(&self) -> io::Result<()> {
-        if self.nested.load(Ordering::SeqCst) {
-            if let Some(parent) = self.console.live_stack_snapshot().first() {
-                return parent.refresh_display();
-            }
-            return Ok(());
+        if let Some(driver) = self.console.live_driver()
+            && !std::ptr::eq(self, driver.as_ref())
+        {
+            return driver.refresh_display();
         }
 
         if (self.console.is_terminal() && !self.console.is_dumb_terminal())
             || !self.options().transient
         {
-            self.console.print_segments(&[]);
+            return self.console.refresh_live();
         }
         Ok(())
     }
@@ -730,30 +788,65 @@ impl StdioRedirect {
         self.stderr_override.take();
         self.stdout_override.take();
 
-        if let Some(h) = self.stdout_reader.take() {
+        // A render callback reached from redirected output may stop the final
+        // Live display on the pump itself. Let that thread finish after this
+        // cleanup returns rather than attempting to join itself.
+        let current_thread = thread::current().id();
+        if let Some(h) = self.stdout_reader.take()
+            && h.thread().id() != current_thread
+        {
             let _ = h.join();
         }
-        if let Some(h) = self.stderr_reader.take() {
+        if let Some(h) = self.stderr_reader.take()
+            && h.thread().id() != current_thread
+        {
             let _ = h.join();
         }
 
         // Close the channel so the pump exits.
-        if let Some(h) = self.pump.take() {
+        if let Some(h) = self.pump.take()
+            && h.thread().id() != current_thread
+        {
             let _ = h.join();
         }
     }
 }
 
 impl RenderHook for LiveInner {
+    fn process(&self, _console: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+        // Console replaces the current driver with a prepared hook before
+        // locking its writer. A retired driver is an inert hook.
+        segments.to_vec()
+    }
+}
+
+struct PreparedLiveRender {
+    driver: Arc<LiveInner>,
+    generation: usize,
+    options: ConsoleOptions,
+    overflow: VerticalOverflowMethod,
+    interactive: bool,
+    raw: Option<Vec<Segment<'static>>>,
+}
+
+impl RenderHook for PreparedLiveRender {
     fn process(&self, console: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
-        let options = console.options();
-        let overflow = self.options().vertical_overflow;
-
-        let mut render = lock_recover(&self.live_render);
-
+        let Some(raw) = self.raw.as_ref() else {
+            return segments.to_vec();
+        };
+        if self.driver.session_generation.load(Ordering::Acquire) != self.generation
+            || console
+                .live_driver()
+                .is_none_or(|driver| !Arc::ptr_eq(&self.driver, &driver))
+        {
+            // Check again under Console's writer lock, immediately before
+            // calculating cursor movement and writing this prepared frame.
+            return segments.to_vec();
+        }
+        let mut render = lock_recover(&self.driver.live_render);
         let mut output = Vec::new();
-        if console.is_interactive() {
-            if self.alt_screen_active.load(Ordering::SeqCst) {
+        if self.interactive {
+            if self.driver.alt_screen_active.load(Ordering::SeqCst) {
                 output.push(Segment::control(vec![ControlCode::new(ControlType::Home)]));
             } else {
                 let controls = render.position_cursor_controls();
@@ -761,18 +854,15 @@ impl RenderHook for LiveInner {
                     output.push(Segment::control(controls));
                 }
             }
-            output.extend_from_slice(segments);
-            let live_segments = self.render_live_segments(&mut render, console, &options, overflow);
-            output.extend(live_segments);
-            output
-        } else if !self.options().transient {
-            output.extend_from_slice(segments);
-            let live_segments = self.render_live_segments(&mut render, console, &options, overflow);
-            output.extend(live_segments);
-            output
-        } else {
-            segments.to_vec()
         }
+        output.extend_from_slice(segments);
+        output.extend(LiveInner::render_live_segments(
+            &mut render,
+            &self.options,
+            self.overflow,
+            raw.clone(),
+        ));
+        output
     }
 }
 
@@ -1499,6 +1589,35 @@ mod tests {
     // =========================================================================
 
     #[test]
+    fn test_stdio_redirect_can_stop_from_its_own_pump() {
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let pump = thread::spawn(move || {
+            let mut redirect = StdioRedirect {
+                stop: Arc::new(AtomicBool::new(false)),
+                stdout_override: None,
+                stderr_override: None,
+                stdout_reader: Some(thread::spawn(|| {})),
+                stderr_reader: Some(thread::spawn(|| {})),
+                pump: Some(handle_rx.recv().unwrap()),
+                console_original_writer: None,
+            };
+
+            redirect.stop();
+
+            assert!(redirect.stop.load(Ordering::Relaxed));
+            assert!(redirect.stdout_reader.is_none());
+            assert!(redirect.stderr_reader.is_none());
+            assert!(redirect.pump.is_none());
+            done_tx.send(()).unwrap();
+        });
+        handle_tx.send(pump).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stdio redirect cleanup must not join its own pump");
+    }
+
+    #[test]
     fn test_live_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Live>();
@@ -1511,6 +1630,124 @@ mod tests {
         let live = Live::new(console);
         let _cloned = live.clone();
         // Should not panic, clones share inner state
+    }
+
+    #[test]
+    fn test_last_user_handle_stops_despite_internal_arc_owners() {
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        let options = LiveOptions {
+            auto_refresh: true,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        };
+        let live = Live::with_options(console.clone(), options);
+        let inner = Arc::clone(&live.inner);
+        live.start(false).unwrap();
+        let worker = live.clone();
+        drop(worker);
+        assert!(inner.started.load(Ordering::SeqCst));
+        assert!(lock_recover(&inner.refresh_thread).is_some());
+
+        drop(live);
+        assert_eq!(inner.user_handles.load(Ordering::SeqCst), 0);
+        assert!(!inner.started.load(Ordering::SeqCst));
+        assert!(lock_recover(&inner.refresh_thread).is_none());
+        assert!(console.live_driver().is_none());
+        assert_eq!(console.live_stack_snapshot().len(), 0);
+        assert_eq!(buffer.text().matches("\x1b[?25h").count(), 1);
+    }
+
+    #[test]
+    fn test_root_worker_remains_until_last_nested_display_stops() {
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer);
+        let options = LiveOptions {
+            auto_refresh: true,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        };
+        let root = Live::with_options(console.clone(), options.clone());
+        let child = Live::with_options(console.clone(), options);
+        let driver = Arc::clone(&root.inner);
+        root.start(false).unwrap();
+        child.start(false).unwrap();
+        drop(root);
+
+        assert_eq!(driver.user_handles.load(Ordering::SeqCst), 0);
+        assert!(Arc::ptr_eq(&console.live_driver().unwrap(), &driver));
+        assert!(lock_recover(&driver.refresh_thread).is_some());
+        child.refresh().unwrap();
+        child.stop().unwrap();
+        assert!(lock_recover(&driver.refresh_thread).is_none());
+        assert!(console.live_driver().is_none());
+    }
+
+    #[test]
+    fn test_refresh_restart_uses_an_independent_stop_token() {
+        let console = make_test_console(SharedBuffer::new());
+        let options = LiveOptions {
+            auto_refresh: true,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        };
+        let live = Live::with_options(console, options);
+        live.start(false).unwrap();
+        let old_stop = Arc::clone(
+            &lock_recover(&live.inner.refresh_thread)
+                .as_ref()
+                .unwrap()
+                .stop,
+        );
+        live.stop().unwrap();
+        live.start(false).unwrap();
+        let new_stop = Arc::clone(
+            &lock_recover(&live.inner.refresh_thread)
+                .as_ref()
+                .unwrap()
+                .stop,
+        );
+        assert!(!Arc::ptr_eq(&old_stop, &new_stop));
+        assert!(old_stop.load(Ordering::Relaxed));
+        assert!(!new_stop.load(Ordering::Relaxed));
+        live.stop().unwrap();
+    }
+
+    #[test]
+    fn test_live_stop_preserves_other_render_hooks() {
+        struct SuffixHook;
+
+        impl RenderHook for SuffixHook {
+            fn process(
+                &self,
+                _console: &Console,
+                segments: &[Segment<'static>],
+            ) -> Vec<Segment<'static>> {
+                let mut output = segments.to_vec();
+                output.push(Segment::plain("<other hook>"));
+                output
+            }
+        }
+
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        let options = LiveOptions {
+            auto_refresh: false,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        };
+        let live =
+            Live::with_options(console.clone(), options).renderable(Text::new("live content"));
+        live.start(false).unwrap();
+        console.push_render_hook(Arc::new(SuffixHook));
+        live.stop().unwrap();
+        buffer.clear();
+        console.print_plain("ordinary");
+        assert_eq!(buffer.text(), "ordinary\n<other hook>");
     }
 
     #[test]

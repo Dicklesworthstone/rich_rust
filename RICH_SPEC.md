@@ -661,8 +661,8 @@ fn measure_renderables(console: &Console, options: &ConsoleOptions, renderables:
 
 ---
 
-Rust provides built-in RichMeasure implementations for Text, str/String, Panel,
-and responsive panels with measurable children. Text reports longest-word and
+Rust provides built-in RichMeasure implementations for Text, str/String, Table,
+Panel, and responsive panels with measurable children. Text reports longest-word and
 natural-line widths using terminal cell positions, including tabs. String
 measurement follows the active markup and emoji settings without invoking
 highlighters. Panel measurements account for padding, border captions, explicit
@@ -670,6 +670,14 @@ widths, and the parent allocation. `Panel::with_measurable` also uses the child
 measurement before drawing a nonexpanding panel, allowing nested expanding
 widgets to fit naturally without speculative rendering. Existing measured
 Padding, Align, Constrain, Tree, and Columns paths can consume these built-ins.
+
+`Constrain<R>` keeps its concrete or borrowed child type and is Send + Sync
+whenever that child is. `new_measurable` retains natural width measurements;
+`new_boxed` preserves trait-object lifetime and thread-safety bounds. Narrowed
+render and measurement options agree on maximum width, clamp the minimum, and
+update the reported region width. A `None` limit passes rendering options
+through unchanged. Regression coverage includes borrowed styled text, local
+non-Send objects, Panels/Columns/Groups/Trees, and owned Live/Layout/Table use.
 
 ## 6. Text Object
 
@@ -1554,15 +1562,18 @@ empty cells. `Table::grid()` starts with no box, header, footer, or padding.
 With symmetric horizontal padding, a grid leaves one gutter between adjacent
 columns and no space at either outer edge by default.
 
-**Implementation note (Rust):** `Table` implements `RichMeasure`, and
-`TableEntry::measurable` retains a nested child's measurement protocol. Natural
-widths include visible text, tabs, headers, footers, borders, and column bounds.
-Both measurement and rendering normalize excessive horizontal padding to the
-viewport before allocation. An explicit table width sets its maximum while
-preserving its content minimum. Fitting panels/groups and automatic Columns can
-measure tables without rendering any child. Unmeasured entries still share spare
-space and respect column maximums. Natural sizing does not claim complete parity
-with Python's column-collapse algorithm.
+The Rust `Table` implements `RichMeasure`, combining column minima and maxima
+with borders and bounded horizontal padding. Text, headers, and footers retain
+their own tab stops. `TableEntry::measurable` retains a nested child's width
+protocol; measurement uses the active console and never renders the child.
+`TableEntry::renderable` keeps the existing unmeasured path, sharing remaining
+space during rendering and reporting a conservative maximum during measurement.
+Unmeasured children respect column maximums. An explicit table width sets its
+maximum while preserving its content minimum. Table and column bounds yield to
+the available viewport, and measurement uses the same bounded padding as
+rendering. Fitting Panels, Groups, and automatic Columns layouts can measure a
+Table directly. Natural sizing does not claim complete parity with Python's
+column-collapse algorithm.
 
 ### 9.1 Table Data Structures
 
@@ -1639,6 +1650,16 @@ struct Table {
 
 This is the most complex algorithm in Rich. It determines how to distribute available width among columns.
 
+The Rust implementation allocates positive-ratio columns before content-driven
+collapse whenever the table expands or has an explicit width. It reserves
+nonratio columns, freezes binding explicit width/minimum constraints, and
+distributes the entire remaining budget with bounded integer arithmetic.
+Independent Python Rich 13.9.4 cases include intrinsic widths 40 and 4 with
+equal ratios at width 60 producing 30 and 30; ratios 1:2:1 at width 100 produce
+25, 50, and 25. A table minimum width alone uses content-weighted padding.
+Rust deliberately keeps zero-ratio columns content-sized, preserving its
+existing behavior rather than Python's order-sensitive zero-weight behavior.
+
 ```rust
 fn calculate_column_widths(&self, console: &Console, max_width: usize) -> Vec<usize> {
     // Step 1: Get measurement for each column
@@ -1670,7 +1691,10 @@ fn calculate_column_widths(&self, console: &Console, max_width: usize) -> Vec<us
         }
     }
 
-    // Step 5: If total exceeds available, collapse
+    // Step 5: Allocate the full flexible budget, then collapse if necessary.
+    if self.expand || self.width.is_some() {
+        self.allocate_ratio_widths(&mut widths, available);
+    }
     let total: usize = widths.iter().sum();
     if total > available {
         widths = self.collapse_widths(
@@ -1680,11 +1704,11 @@ fn calculate_column_widths(&self, console: &Console, max_width: usize) -> Vec<us
         );
     }
 
-    // Step 6: If expand=true and total < available, expand ratio columns
+    // Step 6: Fill any remaining space in proportion to content widths.
     if self.expand {
         let total: usize = widths.iter().sum();
         if total < available {
-            widths = self.expand_widths(&widths, available);
+            Self::distribute_extra_width(&mut widths, available - total);
         }
     }
 
@@ -2827,7 +2851,7 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Multi-task progress (`Progress`) | Implemented (shared task state, atomic counts, timing snapshots, configurable `ProgressColumn` cells, styled fields, iterator and Read/Write adapters, and Live lifecycle); complete Python API/output parity is not established |
 | Responsive padding/alignment | Implemented (`Padding::from_renderable`, `Align::from_renderable`; owned/borrowed child rendering using the active console and allocated dimensions) |
 | Tree label layout | Implemented (text and owned/borrowed renderable labels, active-console rendering, multiline guides, styles, links, icons, collapse/depth limits, width/height bounds, and natural measurement through `from_measurable`) |
-| Group composition | Implemented (`Group::push_measurable`, natural-width union, vertical boundaries, combined height clipping, and Send + Sync children); `fit(true)` now controls measurement rather than inline concatenation; new regression tests await execution after an environment outage |
+| Group composition | Implemented (`Group::push_measurable`, natural-width union, vertical boundaries, combined height clipping, and Send + Sync children); `fit(true)` controls measurement; Group and fitting-Panel regressions pass, including measured short/empty child output |
 | Columns composition | Implemented (responsive renderables, multiline cells, measured children, automatic packing, column-first ordering, and right-to-left layouts); unmeasured entries need an explicit column count for side-by-side placement, and equal-width expanded spacing retains Rust conventions |
 | Logging handler integration | Implemented (`RichLogger` for `log` crate; optional Rich-style tracebacks for error logs) |
 | Console export (HTML/SVG) | Implemented (Rich-style templates + optional window chrome; `export_html_with_options` / `export_svg_with_options` for advanced knobs) |
@@ -2839,8 +2863,8 @@ in `rich_rust` (some behind feature flags):
 
 - Progress bars & spinners (`renderables::progress`)
 - Emoji code replacement (`:name:`) and `Emoji` renderable (`emoji`, `renderables::emoji`)
-- Syntax highlighting (feature `syntax`, `renderables::syntax`): source tabs/newlines reach the lexer before display formatting; common indentation can be removed with `dedent(true)` without renumbering excerpts. New regressions await execution after an environment outage.
-- Markdown rendering (feature `markdown`, `renderables::markdown`): configurable block/inline code themes and an inline lexer when `syntax` is also enabled; explicit block styles overlay highlighted code and padding. Markdown-only builds retain styled-text fallback. New regression tests await execution after an environment outage.
+- Syntax highlighting (feature `syntax`, `renderables::syntax`): source tabs/newlines reach the lexer before display formatting; common indentation can be removed with `dedent(true)` without renumbering excerpts. Unit, E2E, and unchanged Python reference cases cover these behaviors.
+- Markdown rendering (feature `markdown`, `renderables::markdown`): configurable block/inline code themes and an inline lexer when `syntax` is also enabled; explicit block styles overlay highlighted code and padding. Markdown-only builds retain styled-text fallback. Both all-feature and Markdown-only unit/E2E suites pass.
 - JSON pretty-printing (feature `json`, `renderables::json`)
 - Traceback rendering (`renderables::traceback`)
 
@@ -2966,6 +2990,28 @@ decoration itself. Custom Progress rows use the renderable-entry table API.
 The `Live` class provides auto-updating display of renderables with cursor manipulation
 and screen refresh. It's the foundation for progress bars, status spinners, and any
 dynamic terminal UI.
+
+Rust `Live` counts public handles separately from internal hook and worker
+references. Dropping a clone only stops its registration when it is the last
+public handle. Console registrations are removed by identity, so nested lives
+can stop out of order. The original session driver retains its cursor, alternate
+screen, redirection and refresh settings until all registrations stop; it no
+longer contributes content once its own registration ends. Final output comes
+from the last active display, and cleanup removes only the session's own hook.
+
+Console prepares Live content outside the writer lock, including user render
+factories. Before writing, it checks the driver and registration generation;
+obsolete frames are prepared again without duplicating the pending ordinary
+record. Stopping from a render callback therefore does not reenter the writer
+mutex. Each refresh worker has its own stop token, and cleanup never joins the
+calling refresh or redirected-output thread.
+
+The final registration keeps the session hook and cursor state until its final
+content has been prepared. Console then checks the registration list and writes
+the final frame and terminal cleanup under the writer lock. Concurrent ordinary
+output remains above the display during preparation. If another display joins
+before teardown completes, the session and its refresh driver remain active.
+Stdio overrides are released after unlocking the writer.
 
 **Implementation note (Rust):** `src/live.rs` implements Live with nested Live stacking,
 alternate screen support, overflow handling, and an auto-refresh thread. Stdout/stderr
@@ -4043,7 +4089,11 @@ by independent keyword highlighting. Source labels use basenames while links
 retain the recorded path and optional line number; repeated timestamp padding
 uses terminal cells. Optional Rich-style tracebacks remain available for `ERROR`
 logs. `RichTracingLayer`, behind the `tracing` feature, shares this formatting
-and traceback behavior; span names and fields are not yet included.
+and traceback behavior. Parent spans appear from root to leaf with their latest
+recorded fields; explicit event parents and root events are respected. Span
+names and structured fields remain literal while event-message markup uses the
+active theme. Prepared messages pass through the configured highlighter once.
+The subscriber must implement span lookup, as the standard tracing registry does.
 
 > Source: `rich/logging.py` (298 lines), `rich/_log_render.py` (95 lines)
 

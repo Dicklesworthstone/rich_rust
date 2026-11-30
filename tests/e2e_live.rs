@@ -63,6 +63,445 @@ impl Write for SharedBuffer {
 // Multi-task progress lifecycle and output routing
 // =============================================================================
 
+fn lifecycle_console(buffer: &SharedBuffer) -> Arc<Console> {
+    Console::builder()
+        .force_terminal(true)
+        .width(60)
+        .markup(false)
+        .highlight(false)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared()
+}
+
+fn lifecycle_options() -> LiveOptions {
+    LiveOptions {
+        auto_refresh: false,
+        redirect_stdout: false,
+        redirect_stderr: false,
+        ..LiveOptions::default()
+    }
+}
+
+#[test]
+fn test_live_worker_clone_drop_preserves_owner_and_final_drop_cleans_up() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let live =
+        Live::with_options(console.clone(), lifecycle_options()).renderable(Text::new("initial"));
+    live.start(true).unwrap();
+
+    buffer.clear();
+    let worker = live.clone();
+    worker.update(Text::new("worker update"), true);
+    drop(worker);
+    assert!(!buffer.contents().contains("\x1b[?25h"));
+
+    buffer.clear();
+    live.update(Text::new("owner update"), true);
+    assert!(buffer.contents().contains("owner update"));
+    assert!(!buffer.contents().contains("\x1b[?25h"));
+    drop(live);
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+
+    buffer.clear();
+    console.print_plain("ordinary");
+    assert_eq!(buffer.contents(), "ordinary\n");
+}
+
+#[test]
+fn test_live_simultaneous_last_clone_drops_stop_once() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let first = Live::with_options(console.clone(), lifecycle_options());
+    first.start(false).unwrap();
+    let second = first.clone();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = [first, second]
+        .into_iter()
+        .map(|live| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                drop(live);
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+    buffer.clear();
+    console.print_plain("ordinary");
+    assert_eq!(buffer.contents(), "ordinary\n");
+}
+
+#[test]
+fn test_live_stopping_middle_registration_preserves_root_and_leaf() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let root =
+        Live::with_options(console.clone(), lifecycle_options()).renderable(Text::new("ROOT"));
+    let middle =
+        Live::with_options(console.clone(), lifecycle_options()).renderable(Text::new("MIDDLE"));
+    let leaf = Live::with_options(console, lifecycle_options()).renderable(Text::new("LEAF"));
+    root.start(true).unwrap();
+    middle.start(false).unwrap();
+    leaf.start(false).unwrap();
+    leaf.refresh().unwrap();
+
+    buffer.clear();
+    middle.stop().unwrap();
+    leaf.refresh().unwrap();
+    let output = buffer.contents();
+    assert!(output.contains("ROOT"));
+    assert!(output.contains("LEAF"));
+    assert!(!output.contains("MIDDLE"));
+    assert!(!output.contains("\x1b[?25h"));
+
+    buffer.clear();
+    leaf.stop().unwrap();
+    root.refresh().unwrap();
+    let output = buffer.contents();
+    assert!(output.contains("ROOT"));
+    assert!(!output.contains("LEAF"));
+    root.stop().unwrap();
+}
+
+#[test]
+fn test_live_root_can_stop_first_without_losing_children_or_resurrecting_content() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let root = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("retired root"));
+    let child = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("active child"));
+    root.start(true).unwrap();
+    child.start(false).unwrap();
+
+    buffer.clear();
+    root.stop().unwrap();
+    child.refresh().unwrap();
+    let output = buffer.contents();
+    assert!(output.contains("active child"));
+    assert!(!output.contains("retired root"));
+    assert!(!output.contains("\x1b[?25h"));
+
+    buffer.clear();
+    child.stop().unwrap();
+    let output = buffer.contents();
+    assert_eq!(output.matches("active child").count(), 1);
+    assert!(!output.contains("retired root"));
+    assert_eq!(output.matches("\x1b[?25h").count(), 1);
+
+    buffer.clear();
+    console.print_plain("ordinary");
+    assert_eq!(buffer.contents(), "ordinary\n");
+}
+
+#[test]
+fn test_live_stopped_driver_can_register_again_while_child_runs() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let root =
+        Live::with_options(console.clone(), lifecycle_options()).renderable(Text::new("ROOT"));
+    let child = Live::with_options(console, lifecycle_options()).renderable(Text::new("CHILD"));
+    root.start(false).unwrap();
+    child.start(false).unwrap();
+    root.stop().unwrap();
+    root.start(false).unwrap();
+    child.refresh().unwrap();
+    let output = buffer.contents();
+    assert!(output.contains("CHILD\nROOT"));
+    assert_eq!(output.matches("\x1b[?25l").count(), 1);
+    assert_eq!(output.matches("\x1b[?25h").count(), 0);
+
+    root.stop().unwrap();
+    child.stop().unwrap();
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
+#[test]
+fn test_live_root_screen_settings_last_until_final_child_stops() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let root = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            screen: true,
+            ..lifecycle_options()
+        },
+    )
+    .renderable(Text::new("root"));
+    let child = Live::with_options(console, lifecycle_options()).renderable(Text::new("child"));
+    root.start(true).unwrap();
+    child.start(false).unwrap();
+    root.stop().unwrap();
+    child.refresh().unwrap();
+    assert_eq!(buffer.contents().matches("\x1b[?1049h").count(), 1);
+    assert_eq!(buffer.contents().matches("\x1b[?1049l").count(), 0);
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 0);
+
+    child.stop().unwrap();
+    let output = buffer.contents();
+    assert_eq!(output.matches("\x1b[?1049l").count(), 1);
+    assert_eq!(output.matches("\x1b[?25h").count(), 1);
+    assert!(
+        output.ends_with("\x1b[?1049l"),
+        "cleanup must not erase lines on the restored main screen"
+    );
+}
+
+#[test]
+fn test_live_retired_root_worker_can_stop_its_final_child() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let root = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            auto_refresh: true,
+            refresh_per_second: 100.0,
+            ..lifecycle_options()
+        },
+    )
+    .renderable(Text::new("retired root"));
+    let active_child = Arc::new(Mutex::new(None::<Live>));
+    let callback_child = Arc::clone(&active_child);
+    let armed = Arc::new(AtomicBool::new(false));
+    let callback_armed = Arc::clone(&armed);
+    let (done_tx, done_rx) = mpsc::channel();
+    let child =
+        Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+            if callback_armed.swap(false, Ordering::SeqCst) {
+                let child = callback_child.lock().unwrap().take().unwrap();
+                child.stop().unwrap();
+                done_tx.send(()).unwrap();
+                Box::new(Text::new("stale callback frame"))
+            } else {
+                Box::new(Text::new("final child"))
+            }
+        });
+    *active_child.lock().unwrap() = Some(child.clone());
+    root.start(false).unwrap();
+    child.start(false).unwrap();
+    root.stop().unwrap();
+    buffer.clear();
+    armed.store(true, Ordering::SeqCst);
+
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("refresh callback must stop without joining itself or holding the console writer");
+    let output = buffer.contents();
+    assert!(output.contains("final child"));
+    assert!(!output.contains("retired root"));
+    assert!(!output.contains("stale callback frame"));
+    assert_eq!(output.matches("\x1b[?25h").count(), 1);
+
+    buffer.clear();
+    console.print_plain("ordinary");
+    assert_eq!(buffer.contents(), "ordinary\n");
+}
+
+#[test]
+fn test_live_transient_dumb_terminal_stays_quiet_on_stop() {
+    const CHILD_ENV: &str = "RICH_RUST_TEST_LIVE_DUMB_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_live_transient_dumb_terminal_stays_quiet_on_stop",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("TERM", "dumb")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "dumb-terminal subprocess failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    assert!(console.is_terminal());
+    assert!(!console.is_interactive());
+    let live = Live::with_options(
+        console,
+        LiveOptions {
+            transient: true,
+            ..lifecycle_options()
+        },
+    )
+    .renderable(Text::new("hidden transient content"));
+    live.start(true).unwrap();
+    live.refresh().unwrap();
+    live.stop().unwrap();
+    assert!(!buffer.contents().contains("hidden transient content"));
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
+#[test]
+fn test_live_callback_can_stop_during_ordinary_console_prints() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    for print_path in 0..5 {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let root = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("retired root"));
+        let active_child = Arc::new(Mutex::new(None::<Live>));
+        let callback_child = Arc::clone(&active_child);
+        let armed = Arc::new(AtomicBool::new(false));
+        let callback_armed = Arc::clone(&armed);
+        let child =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                if callback_armed.swap(false, Ordering::SeqCst) {
+                    let child = callback_child.lock().unwrap().take().unwrap();
+                    child.stop().unwrap();
+                    Box::new(Text::new("stale callback frame"))
+                } else {
+                    Box::new(Text::new("final child"))
+                }
+            });
+        *active_child.lock().unwrap() = Some(child.clone());
+        root.start(false).unwrap();
+        child.start(false).unwrap();
+        root.stop().unwrap();
+        buffer.clear();
+        armed.store(true, Ordering::SeqCst);
+
+        let printing_console = Arc::clone(&console);
+        let (done_tx, done_rx) = mpsc::channel();
+        let printer = thread::spawn(move || {
+            match print_path {
+                0 => printing_console.print_plain("ordinary"),
+                1 => printing_console.print_text(&Text::new("ordinary")),
+                2 => printing_console.print_segments(&[Segment::plain("ordinary\n")]),
+                3 => printing_console.print_renderable(&Text::new("ordinary")),
+                _ => printing_console.log("ordinary", LogLevel::Info),
+            }
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ordinary console printing must allow its Live callback to stop");
+        printer.join().unwrap();
+
+        let output = buffer.contents();
+        assert_eq!(output.matches("ordinary").count(), 1);
+        assert!(output.contains("final child"));
+        assert!(!output.contains("retired root"));
+        assert!(!output.contains("stale callback frame"));
+        assert_eq!(output.matches("\x1b[?25h").count(), 1);
+        buffer.clear();
+        console.print_plain("after");
+        assert_eq!(buffer.contents(), "after\n");
+    }
+}
+
+#[test]
+fn test_live_final_frame_keeps_logs_printed_during_final_render() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    const CHILD_ENV: &str = "RICH_RUST_TEST_LIVE_FINAL_FRAME_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_live_final_frame_keeps_logs_printed_during_final_render",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("TERM", "xterm-256color")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "final-frame subprocess failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let block_final = Arc::new(AtomicBool::new(false));
+    let callback_block = Arc::clone(&block_final);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(Some(release_rx));
+    let live = Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+        if callback_block.swap(false, Ordering::SeqCst) {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the test must release final rendering");
+            Box::new(Text::new("final child"))
+        } else {
+            Box::new(Text::new("active line"))
+        }
+    });
+    live.start(true).unwrap();
+    block_final.store(true, Ordering::SeqCst);
+    let stopping = live.clone();
+    let stopper = thread::spawn(move || stopping.stop().unwrap());
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stop must enter final rendering");
+    console.print_plain("log during stop");
+    release_tx.send(()).unwrap();
+    stopper.join().unwrap();
+
+    let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+    terminal.write_str(&buffer.contents());
+    assert_eq!(terminal.row_text(0).trim_end(), "log during stop");
+    assert_eq!(terminal.row_text(1).trim_end(), "final child");
+    assert!(!terminal.screen_text().contains("active line"));
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
+#[test]
+fn test_live_registration_during_final_render_keeps_session_running() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let child =
+        Live::with_options(console.clone(), lifecycle_options()).renderable(Text::new("new child"));
+    let callback_child = child.clone();
+    let start_child = AtomicBool::new(true);
+    let root = Live::with_options(console, lifecycle_options()).get_renderable(move || {
+        if start_child.swap(false, Ordering::SeqCst) {
+            callback_child.start(false).unwrap();
+        }
+        Box::new(Text::new("retired root"))
+    });
+    root.start(false).unwrap();
+    root.stop().unwrap();
+    child.refresh().unwrap();
+    let output = buffer.contents();
+    assert!(output.contains("new child"));
+    assert!(!output.contains("retired root"));
+    assert!(!output.contains("\x1b[?25h"));
+    child.stop().unwrap();
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
 #[test]
 fn test_progress_pipe_emits_one_final_snapshot_and_no_refresh_flood() {
     let buffer = SharedBuffer::new();

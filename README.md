@@ -186,10 +186,17 @@ impl RichMeasure for MyRenderable {
 Renderables expose `render(...) -> Vec<Segment>`. Implement `RichMeasure` to
 participate in layout width calculations.
 
-Built-in `Text`, strings, and panels provide natural width measurements, so they
+Built-in `Text`, strings, tables, and panels provide natural width measurements, so they
 work with `Columns::push_measurable` and measured Align, Padding, and Constrain
 wrappers. Measurement accounts for visible text, markup/emoji settings, tab
 stops, panel padding, and captions without drawing children.
+
+`Constrain::new_measurable(child, Some(width))` accepts owned or borrowed
+children and preserves their natural measurements. It retains the child's
+thread-safety bounds, so owned thread-safe children can also be used in Live
+and Layout. `Constrain::new_boxed` retains the lifetime and bounds of an
+explicit trait object; a `None` width passes the original rendering options
+through unchanged.
 
 For a fitting panel containing a child that normally expands, use
 `Panel::with_measurable` to allocate the child's natural width before rendering:
@@ -367,17 +374,24 @@ use rich_rust::prelude::*;
 
 let mut dashboard = Table::grid().padding(1, 0);
 let status = Panel::from_text("Online").title("Service");
-dashboard.add_row_cells([TableEntry::from("API"), TableEntry::renderable(status)]);
+dashboard.add_row_cells([TableEntry::from("API"), TableEntry::measurable(status)]);
 Console::new().print_renderable(&dashboard);
 ```
 
-Use `TableEntry::measurable(child)` when the child implements `RichMeasure`.
-This lets small panels and nested tables keep their natural width without
-rendering them during measurement. `Table` also implements `RichMeasure`, so
-it can be placed in `Panel::with_measurable`, `Group::push_measurable`, and
-`Columns::push_measurable` for fitting and automatic packing. Measurements
-include visible headers and footers, text tab stops, column constraints, and
-the same bounded padding used when rendering.
+`TableEntry::measurable` retains a child's natural width, so nested tables and
+panels fit their content before wrapping to the available space. Measurement
+never renders the child. `TableEntry::renderable` accepts children without that
+protocol and shares the space left by the other columns. Tables implement
+`RichMeasure` themselves and can be used with fitting panels, measured Groups,
+and automatic Columns packing. Measurements include visible headers and footers,
+text tab stops, column constraints, and the same bounded padding used when
+rendering.
+
+For expanded tables, positive column ratios divide the entire flexible width
+after reserving the other columns. Equal ratios therefore stay balanced even
+when the initial text lengths differ. An explicit table width enables the same
+allocation. A zero ratio keeps that column sized from its content; a table
+minimum width alone adds space in proportion to content widths.
 
 ### 4. Create a Panel
 
@@ -720,6 +734,18 @@ fn main() -> std::io::Result<()> {
 For external writers, use `live.stdout_proxy()` / `live.stderr_proxy()` to route output
 through the Live display.
 
+Cloned `Live` handles share the display. Dropping a worker's clone leaves the
+other handles active; the last public handle stops its registration. Nested
+displays may stop in any order. The first display retains responsibility for
+cursor, screen, redirection, and refresh settings until the last nested display
+stops, even if the first display's content has already been removed.
+
+Live render factories run outside the console writer lock. A factory can stop
+its display without deadlocking ordinary printing; a frame prepared for an
+obsolete registration is discarded before output. Final rendering and terminal
+cleanup are serialized with console output, so concurrent log messages stay
+above the display while its final frame is being prepared.
+
 ### Layouts
 
 ```rust
@@ -777,6 +803,14 @@ separately by `.keywords(...)`.
 
 Tracing: enable `rich_rust` feature `tracing` and install `RichTracingLayer` if you use
 the `tracing` ecosystem.
+
+The layer includes parent spans from root to leaf, with current field values,
+so a request log can read `request{id=42}: query{table=users}: completed`.
+Fields recorded after span creation replace their earlier values, and explicit
+event parents (including `parent: None`) are respected. Only the event message
+is parsed as optional Rich markup; span names and structured fields stay literal.
+Use the layer with a subscriber supporting span lookup, such as
+`tracing_subscriber::registry()`.
 
 ### HTML/SVG Export
 
@@ -1024,6 +1058,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 
 - Markup (`[bold red]text[/]`), styles, colors, hyperlinks
 - Tables, panels, rules, trees, columns, padding, alignment
+- Natural Table measurement and measured nested cells for composed layouts
 - Owned/borrowed renderable Tree labels and Columns entries, with multiline layout
 - Terminal control renderable (`Control`) + control-code helpers
 - Progress bars, spinners, shared tasks, custom columns/fields, and iterator/I/O tracking

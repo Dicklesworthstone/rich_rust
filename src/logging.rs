@@ -959,7 +959,7 @@ mod tests {
             .args(format_args!("filtered"))
             .level(Level::Debug)
             .build();
-        assert!(captured_segments(&logger, &filtered).is_empty());
+        assert_eq!(captured_segments(&logger, &filtered).len(), 0);
         assert_eq!(*observed.lock().unwrap(), ["abc GET"]);
     }
 
