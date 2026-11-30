@@ -240,6 +240,8 @@ pub struct Json {
     highlight: bool,
     /// Theme for syntax highlighting.
     theme: JsonTheme,
+    /// An explicitly configured palette takes precedence over Console themes.
+    theme_explicit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -260,6 +262,7 @@ impl Json {
             ensure_ascii: false,
             highlight: true,
             theme: JsonTheme::default(),
+            theme_explicit: false,
         }
     }
 
@@ -273,6 +276,7 @@ impl Json {
             ensure_ascii: options.ensure_ascii,
             highlight: options.highlight,
             theme: JsonTheme::default(),
+            theme_explicit: false,
         }
     }
 
@@ -356,6 +360,7 @@ impl Json {
     #[must_use]
     pub fn theme(mut self, theme: JsonTheme) -> Self {
         self.theme = theme;
+        self.theme_explicit = true;
         self
     }
 
@@ -378,157 +383,135 @@ impl Json {
             JsonIndent::Spaces(n) => {
                 " ".repeat(n.saturating_mul(depth).min(layout.max_indent_spaces))
             }
-            JsonIndent::String(unit) => {
-                expand_tabs_at_col0(&unit.repeat(depth), layout.tab_size, layout.max_indent_spaces)
-            }
+            JsonIndent::String(unit) => expand_tabs_at_col0(
+                &unit.repeat(depth),
+                layout.tab_size,
+                layout.max_indent_spaces,
+            ),
         }
     }
 
-    /// Render a JSON value at the given depth.
-    fn render_value(&self, value: &Value, depth: usize, layout: JsonLayout) -> Vec<Segment<'_>> {
-        match value {
-            Value::Null => vec![Segment::new("null", self.style(&self.theme.null))],
-            Value::Bool(b) => {
-                let text = if *b { "true" } else { "false" };
-                let style = if *b {
-                    self.style(&self.theme.bool_true)
-                } else {
-                    self.style(&self.theme.bool_false)
-                };
-                vec![Segment::new(text, style)]
-            }
-            Value::Number(n) => {
-                vec![Segment::new(n.to_string(), self.style(&self.theme.number))]
-            }
-            Value::String(s) => {
-                // Escape and quote the string
-                let escaped = escape_json_string(s, self.ensure_ascii, layout.width);
-                vec![Segment::new(
-                    format!("\"{escaped}\""),
-                    self.style(&self.theme.string),
-                )]
-            }
-            Value::Array(arr) => self.render_array(arr, depth, layout),
-            Value::Object(obj) => self.render_object(obj, depth, layout),
-        }
-    }
-
-    /// Render an array.
-    fn render_array(&self, arr: &[Value], depth: usize, layout: JsonLayout) -> Vec<Segment<'_>> {
-        const MAX_DEPTH: usize = 20;
-        if depth > MAX_DEPTH {
-            return vec![Segment::new("[...]", self.style(&self.theme.bracket))];
-        }
-
-        if arr.is_empty() {
-            return vec![Segment::new("[]", self.style(&self.theme.bracket))];
-        }
-
-        let mut segments = Vec::new();
-
-        // Opening bracket
-        segments.push(Segment::new("[", self.style(&self.theme.bracket)));
-        if self.is_compact() {
-            for (i, item) in arr.iter().enumerate() {
-                segments.extend(self.render_value(item, depth + 1, layout));
-                if i < arr.len() - 1 {
-                    segments.push(Segment::new(", ", self.style(&self.theme.punctuation)));
-                }
-            }
-            segments.push(Segment::new("]", self.style(&self.theme.bracket)));
-        } else {
-            let indent_str = self.indent_prefix(depth + 1, layout);
-            let close_indent = self.indent_prefix(depth, layout);
-
-            segments.push(Segment::new("\n", None));
-            for (i, item) in arr.iter().enumerate() {
-                segments.push(Segment::new(indent_str.clone(), None));
-                segments.extend(self.render_value(item, depth + 1, layout));
-                if i < arr.len() - 1 {
-                    segments.push(Segment::new(",", self.style(&self.theme.punctuation)));
-                }
-                segments.push(Segment::new("\n", None));
-            }
-            segments.push(Segment::new(close_indent, None));
-            segments.push(Segment::new("]", self.style(&self.theme.bracket)));
-        }
-
-        segments
-    }
-
-    /// Render an object.
-    fn render_object(
+    fn render_item_prefix(
         &self,
-        obj: &serde_json::Map<String, Value>,
+        segments: &mut Vec<Segment<'static>>,
         depth: usize,
+        first: bool,
         layout: JsonLayout,
-    ) -> Vec<Segment<'_>> {
-        const MAX_DEPTH: usize = 20;
-        if depth > MAX_DEPTH {
-            return vec![Segment::new("{...}", self.style(&self.theme.bracket))];
+        theme: &JsonTheme,
+    ) {
+        if !first {
+            let separator = if self.is_compact() { ", " } else { "," };
+            segments.push(Segment::new(separator, self.style(&theme.punctuation)));
         }
+        if !self.is_compact() {
+            segments.push(Segment::line());
+            segments.push(Segment::new(self.indent_prefix(depth + 1, layout), None));
+        }
+    }
 
-        if obj.is_empty() {
-            return vec![Segment::new("{}", self.style(&self.theme.bracket))];
+    fn render_container_end(
+        &self,
+        segments: &mut Vec<Segment<'static>>,
+        depth: usize,
+        closing: &'static str,
+        layout: JsonLayout,
+        theme: &JsonTheme,
+    ) {
+        if !self.is_compact() {
+            segments.push(Segment::line());
+            segments.push(Segment::new(self.indent_prefix(depth, layout), None));
+        }
+        segments.push(Segment::new(closing, self.style(&theme.bracket)));
+    }
+
+    fn render_values(&self, layout: JsonLayout, theme: &JsonTheme) -> Vec<Segment<'_>> {
+        enum Frame<'a> {
+            Value(&'a Value, usize),
+            Array(std::slice::Iter<'a, Value>, usize, bool),
+            Object(std::vec::IntoIter<(&'a String, &'a Value)>, usize, bool),
         }
 
         let mut segments = Vec::new();
-
-        // Get keys, optionally sorted
-        let keys: Vec<&String> = if self.sort_keys {
-            let mut k: Vec<_> = obj.keys().collect();
-            k.sort();
-            k
-        } else {
-            obj.keys().collect()
-        };
-
-        // Opening brace
-        segments.push(Segment::new("{", self.style(&self.theme.bracket)));
-        if self.is_compact() {
-            for (i, key) in keys.iter().enumerate() {
-                let value = &obj[*key];
-                let escaped_key = escape_json_string(key, self.ensure_ascii, layout.width);
-                segments.push(Segment::new(
-                    format!("\"{escaped_key}\""),
-                    self.style(&self.theme.key),
-                ));
-                segments.push(Segment::new(": ", self.style(&self.theme.punctuation)));
-                segments.extend(self.render_value(value, depth + 1, layout));
-                if i < keys.len() - 1 {
-                    segments.push(Segment::new(", ", self.style(&self.theme.punctuation)));
+        let mut stack = vec![Frame::Value(&self.value, 0)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Value(value, depth) => match value {
+                    Value::Null => {
+                        segments.push(Segment::new("null", self.style(&theme.null)));
+                    }
+                    Value::Bool(value) => {
+                        let (text, style) = if *value {
+                            ("true", &theme.bool_true)
+                        } else {
+                            ("false", &theme.bool_false)
+                        };
+                        segments.push(Segment::new(text, self.style(style)));
+                    }
+                    Value::Number(value) => {
+                        segments.push(Segment::new(value.to_string(), self.style(&theme.number)));
+                    }
+                    Value::String(value) => {
+                        let escaped = escape_json_string(value, self.ensure_ascii, layout.width);
+                        segments.push(Segment::new(
+                            format!("\"{escaped}\""),
+                            self.style(&theme.string),
+                        ));
+                    }
+                    Value::Array(items) => {
+                        if items.is_empty() {
+                            segments.push(Segment::new("[]", self.style(&theme.bracket)));
+                        } else {
+                            segments.push(Segment::new("[", self.style(&theme.bracket)));
+                            stack.push(Frame::Array(items.iter(), depth, true));
+                        }
+                    }
+                    Value::Object(items) => {
+                        if items.is_empty() {
+                            segments.push(Segment::new("{}", self.style(&theme.bracket)));
+                        } else {
+                            let mut entries: Vec<_> = items.iter().collect();
+                            if self.sort_keys {
+                                entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                            }
+                            segments.push(Segment::new("{", self.style(&theme.bracket)));
+                            stack.push(Frame::Object(entries.into_iter(), depth, true));
+                        }
+                    }
+                },
+                Frame::Array(mut items, depth, first) => {
+                    if let Some(value) = items.next() {
+                        self.render_item_prefix(&mut segments, depth, first, layout, theme);
+                        stack.push(Frame::Array(items, depth, false));
+                        stack.push(Frame::Value(value, depth + 1));
+                    } else {
+                        self.render_container_end(&mut segments, depth, "]", layout, theme);
+                    }
+                }
+                Frame::Object(mut items, depth, first) => {
+                    if let Some((key, value)) = items.next() {
+                        self.render_item_prefix(&mut segments, depth, first, layout, theme);
+                        let escaped_key = escape_json_string(key, self.ensure_ascii, layout.width);
+                        segments.push(Segment::new(
+                            format!("\"{escaped_key}\""),
+                            self.style(&theme.key),
+                        ));
+                        segments.push(Segment::new(": ", self.style(&theme.punctuation)));
+                        stack.push(Frame::Object(items, depth, false));
+                        stack.push(Frame::Value(value, depth + 1));
+                    } else {
+                        self.render_container_end(&mut segments, depth, "}", layout, theme);
+                    }
                 }
             }
-            segments.push(Segment::new("}", self.style(&self.theme.bracket)));
-        } else {
-            let indent_str = self.indent_prefix(depth + 1, layout);
-            let close_indent = self.indent_prefix(depth, layout);
-
-            segments.push(Segment::new("\n", None));
-            for (i, key) in keys.iter().enumerate() {
-                let value = &obj[*key];
-                segments.push(Segment::new(indent_str.clone(), None));
-
-                let escaped_key = escape_json_string(key, self.ensure_ascii, layout.width);
-                segments.push(Segment::new(
-                    format!("\"{escaped_key}\""),
-                    self.style(&self.theme.key),
-                ));
-                segments.push(Segment::new(": ", self.style(&self.theme.punctuation)));
-                segments.extend(self.render_value(value, depth + 1, layout));
-                if i < keys.len() - 1 {
-                    segments.push(Segment::new(",", self.style(&self.theme.punctuation)));
-                }
-                segments.push(Segment::new("\n", None));
-            }
-            segments.push(Segment::new(close_indent, None));
-            segments.push(Segment::new("}", self.style(&self.theme.bracket)));
         }
-
         segments
     }
 
     /// Render the JSON to segments, using the given tab size for indentation expansion.
+    ///
+    /// All values are preserved, including deeply nested containers. Traversal
+    /// uses a heap-allocated stack rather than recursive renderer calls.
+    /// A zero tab size leaves indentation tabs unchanged, as in [`crate::text::Text::expand_tabs`].
     #[must_use]
     pub fn render_with_tab_size(&self, tab_size: usize) -> Vec<Segment<'_>> {
         self.render_for_viewport(tab_size, usize::MAX, usize::MAX)
@@ -540,17 +523,29 @@ impl Json {
         width: usize,
         height: usize,
     ) -> Vec<Segment<'_>> {
+        self.render_for_viewport_with_theme(tab_size, width, height, None)
+    }
+
+    pub(super) fn render_for_viewport_with_theme(
+        &self,
+        tab_size: usize,
+        width: usize,
+        height: usize,
+        theme: Option<&JsonTheme>,
+    ) -> Vec<Segment<'_>> {
         // A longer run of spaces cannot affect the visible rows. Keep one
         // additional space so folding sees the continuation at the boundary.
         let max_indent_spaces = width.saturating_mul(height).saturating_add(1);
-        self.render_value(
-            &self.value,
-            0,
+        let theme = theme
+            .filter(|_| !self.theme_explicit)
+            .unwrap_or(&self.theme);
+        self.render_values(
             JsonLayout {
                 tab_size,
                 width,
                 max_indent_spaces,
             },
+            theme,
         )
     }
 
@@ -920,5 +915,123 @@ mod tests {
 
         // Should have styled segments
         assert!(segments.iter().any(|s| s.style.is_some()));
+    }
+
+    #[test]
+    fn indentation_tabs_use_cell_stops_and_preserve_zero_tab_size() {
+        for (source, expected) in [
+            (" \t \t", "        "),
+            ("界\t界\t", "界  界  "),
+            ("e\u{301}\te\u{301}\t", "e\u{301}   e\u{301}   "),
+            (" \t\n界\t", "    \n界  "),
+        ] {
+            assert_eq!(expand_tabs_at_col0(source, 4, usize::MAX), expected);
+            assert_eq!(expand_tabs_at_col0(source, 0, usize::MAX), source);
+        }
+        let json = Json::from_str(r#"{"outer":{"inner":1}}"#)
+            .unwrap()
+            .indent_str(" \t");
+        let plain: String = json
+            .render_with_tab_size(0)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "{\n \t\"outer\": {\n \t \t\"inner\": 1\n \t}\n}");
+    }
+
+    #[test]
+    fn deeply_nested_values_retain_styles_and_indentation() {
+        let mut value = serde_json::json!({"message": "界😀", "count": 42, "empty": []});
+        for _ in 0..32 {
+            value = Value::Array(vec![value]);
+        }
+        let theme = JsonTheme {
+            key: Style::new().bold().link("https://example.com/field"),
+            string: Style::new().italic().link("https://example.com/value"),
+            number: Style::new().underline(),
+            ..JsonTheme::default()
+        };
+        let json = Json::new(value.clone()).theme(theme.clone());
+        let segments = json.render();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, serde_json::to_string_pretty(&value).unwrap());
+        for (token, expected) in [
+            ("\"message\"", &theme.key),
+            ("\"界😀\"", &theme.string),
+            ("42", &theme.number),
+            ("[]", &theme.bracket),
+        ] {
+            assert!(
+                segments.iter().any(
+                    |segment| segment.text == token && segment.style.as_ref() == Some(expected)
+                )
+            );
+        }
+        let ascii = json.clone().indent_str("\t").ensure_ascii(true);
+        let segments = ascii.render_with_tab_size(3);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(plain.is_ascii());
+        assert!(plain.contains("\\u754c\\ud83d\\ude00"));
+        assert!(
+            plain
+                .lines()
+                .any(|line| line.starts_with(&" ".repeat(33 * 3))
+                    && line.trim_start().starts_with("\"message\""))
+        );
+        assert_eq!(serde_json::from_str::<Value>(&plain).unwrap(), value);
+        let unstyled = json
+            .highlight(false)
+            .render()
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect::<Vec<_>>();
+        assert!(unstyled.iter().all(|segment| segment.style.is_none()));
+    }
+
+    #[test]
+    fn deeply_nested_rendering_uses_a_bounded_call_stack() {
+        // Construct the fixture before constraining the rendering stack.
+        let depth = 2048;
+        let mut value = Value::Bool(true);
+        for level in 0..depth {
+            value = if level % 2 == 0 {
+                Value::Array(vec![value])
+            } else {
+                Value::Object(serde_json::Map::from_iter([("k".to_string(), value)]))
+            };
+        }
+        let json = Json::new(value).compact();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let plain = json.to_plain_string();
+                // Value's destructor is recursive; drain the fixture iteratively.
+                let mut remaining = json.value;
+                loop {
+                    remaining = match remaining {
+                        Value::Array(mut items) => items.pop().unwrap(),
+                        Value::Object(mut items) => items.remove("k").unwrap(),
+                        _ => break,
+                    };
+                }
+                let mut expected = String::new();
+                for level in (0..depth).rev() {
+                    expected.push_str(if level % 2 == 0 { "[" } else { "{\"k\": " });
+                }
+                expected.push_str("true");
+                for level in 0..depth {
+                    expected.push(if level % 2 == 0 { ']' } else { '}' });
+                }
+                assert_eq!(plain, expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

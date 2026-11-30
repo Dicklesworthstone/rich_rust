@@ -149,7 +149,10 @@ fn json_allocated_height_clips_wrapped_rows_and_leaves_scrolling_output_complete
     for height in [1, 2, 3] {
         assert_eq!(
             plain(&options.update_height(height)),
-            full.lines().take(height.min(2)).collect::<Vec<_>>().join("\n")
+            full.lines()
+                .take(height.min(2))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
     options.max_height = 0;
@@ -441,33 +444,65 @@ fn large_object_100_keys() {
 }
 
 #[test]
-fn deeply_nested_at_max_depth() {
-    // Build 21 levels of nesting to trigger max depth truncation
+fn deeply_nested_objects_preserve_every_value() {
+    // This is valid input well below serde_json's parsing limit, but beyond
+    // the renderer's former, undocumented depth-20 truncation point.
     let mut value = serde_json::json!("leaf");
-    for _ in 0..21 {
+    for _ in 0..64 {
         value = serde_json::json!({"nested": value});
     }
-    let json = Json::new(value);
-    let plain = render_json_plain(&json);
-    // Should contain truncation marker at max depth
-    assert!(
-        plain.contains("{...}") || plain.contains("leaf"),
-        "should truncate or include leaf: {plain}"
-    );
+    let source = serde_json::to_string(&value).unwrap();
+    let json = Json::from_str(&source).unwrap();
+    for formatted in [json.clone().indent(2), json.clone().compact()] {
+        let plain = render_json_plain(&formatted);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&plain).unwrap(),
+            value
+        );
+    }
 }
 
 #[test]
-fn deeply_nested_array_at_max_depth() {
+fn deeply_nested_arrays_preserve_every_value() {
     let mut value = serde_json::json!("leaf");
-    for _ in 0..21 {
+    for _ in 0..64 {
         value = serde_json::json!([value]);
     }
-    let json = Json::new(value);
-    let plain = render_json_plain(&json);
-    assert!(
-        plain.contains("[...]") || plain.contains("leaf"),
-        "should truncate or include leaf"
-    );
+    let source = serde_json::to_string(&value).unwrap();
+    let json = Json::from_str(&source).unwrap();
+    for formatted in [json.clone().indent(0), json.clone().compact()] {
+        let plain = render_json_plain(&formatted);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&plain).unwrap(),
+            value
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_mixed_data_round_trips_through_console() {
+    let mut value = serde_json::json!({
+        "quoted\"key": "line\n界 😀",
+        "empty_object": {},
+        "empty_array": [],
+        "boolean": true,
+        "null": null,
+        "number": -42.5
+    });
+    for _ in 0..24 {
+        value = serde_json::json!({"nested": [false, value, null], "sibling": []});
+    }
+    let json = Json::new(value.clone())
+        .indent(0)
+        .ensure_ascii(true)
+        .sort_keys(true);
+    for plain in [json.to_plain_string(), render_json_no_color(&json)] {
+        assert!(plain.is_ascii());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&plain).unwrap(),
+            value
+        );
+    }
 }
 
 // ============================================================================
@@ -679,6 +714,34 @@ fn json_indent_respects_tab_stops_and_the_visible_space_budget() {
 }
 
 #[test]
+fn mixed_tab_indentation_uses_the_next_tab_stop_at_every_depth() {
+    let json = Json::from_str(r#"{"outer":{"inner":[1]}}"#)
+        .unwrap()
+        .indent_str(" \t");
+    let output = render_json_via_console_custom_tab_size(&json, 4);
+    assert_eq!(
+        output.trim_end_matches('\n'),
+        "{\n    \"outer\": {\n        \"inner\": [\n            1\n        ]\n    }\n}"
+    );
+}
+
+#[test]
+fn unicode_indent_tab_stops_count_terminal_cells() {
+    for (indent, expanded) in [("界\t", "界  "), ("e\u{301}\t", "e\u{301}   ")] {
+        let json = Json::from_str(r#"{"outer":{"inner":1}}"#)
+            .unwrap()
+            .indent_str(indent);
+        let output = render_json_via_console_custom_tab_size(&json, 4);
+        assert_eq!(
+            output.trim_end_matches('\n'),
+            format!(
+                "{{\n{expanded}\"outer\": {{\n{expanded}{expanded}\"inner\": 1\n{expanded}}}\n}}"
+            )
+        );
+    }
+}
+
+#[test]
 fn booleans_and_null_have_distinct_styles_in_ansi_output() {
     let json = Json::from_str(r#"{"t": true, "f": false, "n": null}"#).unwrap();
     let out = render_json_via_console(&json);
@@ -710,16 +773,67 @@ fn sort_keys_alphabetical() {
 }
 
 #[test]
-fn unsorted_contains_all_keys() {
-    // serde_json::Map uses BTreeMap by default (sorted), so we just verify
-    // all keys are present when sort_keys is false
+fn unsorted_preserves_source_key_order() {
     let json = Json::from_str(r#"{"zebra": 1, "apple": 2, "mango": 3}"#)
         .unwrap()
-        .sort_keys(false);
-    let plain = render_json_plain(&json);
-    assert!(plain.contains(r#""zebra""#));
-    assert!(plain.contains(r#""apple""#));
-    assert!(plain.contains(r#""mango""#));
+        .compact();
+    let expected = r#"{"zebra": 1, "apple": 2, "mango": 3}"#;
+    assert_eq!(json.to_plain_string(), expected);
+    assert_eq!(json.sort_keys(false).to_plain_string(), expected);
+}
+
+#[test]
+fn new_preserves_map_insertion_order_unless_sorting_is_requested() {
+    let mut object = serde_json::Map::new();
+    object.insert("zebra".to_string(), serde_json::json!(1));
+    object.insert("apple".to_string(), serde_json::json!(2));
+    object.insert("mango".to_string(), serde_json::json!(3));
+    let json = Json::new(serde_json::Value::Object(object)).compact();
+    assert_eq!(
+        json.to_plain_string(),
+        r#"{"zebra": 1, "apple": 2, "mango": 3}"#
+    );
+    assert_eq!(
+        json.sort_keys(true).to_plain_string(),
+        r#"{"apple": 2, "mango": 3, "zebra": 1}"#
+    );
+}
+
+#[test]
+fn from_data_preserves_struct_field_order_unless_sorting_is_requested() {
+    #[derive(serde::Serialize)]
+    struct Record {
+        zebra: u32,
+        apple: u32,
+        mango: u32,
+    }
+    let json = Json::from_data(&Record {
+        zebra: 1,
+        apple: 2,
+        mango: 3,
+    })
+    .unwrap()
+    .compact();
+    assert_eq!(
+        json.to_plain_string(),
+        r#"{"zebra": 1, "apple": 2, "mango": 3}"#
+    );
+    assert_eq!(
+        json.sort_keys(true).to_plain_string(),
+        r#"{"apple": 2, "mango": 3, "zebra": 1}"#
+    );
+}
+
+#[test]
+fn sorting_applies_to_nested_objects_without_mutating_source_order() {
+    let source = r#"{"z": {"second": 2, "first": 1}, "a": [{"y": true, "x": false}]}"#;
+    let json = Json::from_str(source).unwrap().compact();
+    assert_eq!(json.to_plain_string(), source);
+    assert_eq!(
+        json.clone().sort_keys(true).to_plain_string(),
+        r#"{"a": [{"x": false, "y": true}], "z": {"first": 1, "second": 2}}"#
+    );
+    assert_eq!(json.to_plain_string(), source);
 }
 
 // ============================================================================
