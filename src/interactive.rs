@@ -205,6 +205,7 @@ use crate::console::Console;
 use crate::console::PrintOptions;
 use crate::live::{Live, LiveOptions};
 use crate::markup;
+use crate::segment::Segment;
 use crate::style::Style;
 use crate::text::Text;
 
@@ -612,9 +613,9 @@ impl Prompt {
 
 /// Pager support with a deterministic fallback when a pager isn't available.
 ///
-/// When interactive, this attempts to pipe content through `$PAGER` (or a platform default).
-/// When not interactive or if spawning the pager fails, it falls back to printing directly
-/// to the console.
+/// On a terminal, this pipes content through `$PAGER` (or a platform default).
+/// For other writers or if the pager fails, the console receives the complete
+/// original text, including its whitespace and line endings.
 #[derive(Debug, Clone)]
 pub struct Pager {
     command: Option<String>,
@@ -651,22 +652,22 @@ impl Pager {
         self
     }
 
-    /// Display content through the pager, falling back to normal console output
-    /// when a pager can't be used.
+    /// Display content through the pager. A successful early exit (e.g. pressing
+    /// `q`) finishes the operation. A failed pager replays the full text through
+    /// the console, even if the pager had already displayed part of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the console writer's error if fallback output fails.
     pub fn show(&self, console: &Console, content: &str) -> io::Result<()> {
-        if !console.is_terminal() {
-            print_exact(console, content);
-            return Ok(());
-        }
-
-        let (command, args) = self.resolve_command();
-        match spawn_pager(&command, &args, content) {
-            Ok(()) => Ok(()),
-            Err(_err) => {
-                print_exact(console, content);
-                Ok(())
+        if console.is_terminal() {
+            let (command, args) = self.resolve_command();
+            if spawn_pager(&command, &args, content).is_ok() {
+                return Ok(());
             }
         }
+
+        console.write_rendered_segments(vec![Segment::plain(content.to_owned())])
     }
 
     fn resolve_command(&self) -> (String, Vec<String>) {
@@ -706,20 +707,21 @@ fn spawn_pager(command: &str, args: &[String], content: &str) -> io::Result<()> 
         .stderr(Stdio::inherit())
         .spawn()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(content.as_bytes())?;
-        stdin.flush()?;
+    // Drop the unbuffered pipe to deliver EOF, then reap the child even when
+    // writing failed. Its exit status distinguishes a normal quit from a crash.
+    let write_result = child
+        .stdin
+        .take()
+        .expect("pager stdin was configured as piped")
+        .write_all(content.as_bytes());
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("pager exited with {status}")));
     }
-
-    let _status = child.wait()?;
-    Ok(())
-}
-
-fn print_exact(console: &Console, content: &str) {
-    console.print_with_options(
-        content,
-        &PrintOptions::new().with_markup(false).with_no_newline(true),
-    );
+    match write_result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 /// Read a line from input with a maximum byte length limit.
@@ -1241,22 +1243,74 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_pager_non_interactive_falls_back_to_print() {
+    fn pager_fallback_console(terminal: bool) -> (Console, SharedBuffer) {
         let buffer = SharedBuffer(Arc::new(Mutex::new(Vec::new())));
         let console = Console::builder()
-            .force_terminal(false)
-            .markup(false)
+            .force_terminal(terminal)
+            .width(5)
+            .highlight(true)
+            .markup(true)
             .file(Box::new(buffer.clone()))
             .build();
+        (console, buffer)
+    }
+
+    #[test]
+    fn pager_fallback_preserves_literal_content_and_records_it() {
+        for terminal in [false, true] {
+            let (console, buffer) = pager_fallback_console(terminal);
+            let pager = Pager::new().command("rich-rust-test-pager-does-not-exist");
+            let content = "[bold]界  true  123[/]\t\r\n\nlast  ";
+
+            console.begin_capture();
+            pager.show(&console, content).unwrap();
+            assert_eq!(*buffer.0.lock().unwrap(), content.as_bytes());
+            assert_eq!(console.end_capture(), vec![Segment::plain(content)]);
+        }
+    }
+
+    #[test]
+    fn pager_reports_fallback_writer_errors() {
+        let console = Console::builder()
+            .force_terminal(false)
+            .file(Box::new(io::Cursor::new([0_u8; 0])))
+            .build();
+        let err = Pager::new().show(&console, "output").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pager_replays_content_when_child_consumes_input_then_fails() {
+        let (console, buffer) = pager_fallback_console(true);
+        // grep consumes the entire input and exits 1 when the pattern is absent.
+        let content = "[link]  界\t\n\ntrue";
+        Pager::new()
+            .command("grep -q missing")
+            .show(&console, content)
+            .unwrap();
+        assert_eq!(*buffer.0.lock().unwrap(), content.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pager_early_close_uses_child_exit_status() {
+        let content = "first\n".repeat(1_000_000);
+        let (console, buffer) = pager_fallback_console(true);
+
+        // The input exceeds pipe capacity. A pager quitting successfully
+        // without reading it is a normal user dismissal.
+        Pager::new()
+            .command("true")
+            .show(&console, &content)
+            .unwrap();
+        assert!(buffer.0.lock().unwrap().is_empty());
 
         Pager::new()
-            .show(&console, "hello\nworld\n")
-            .expect("pager");
-
-        let out = buffer.0.lock().unwrap();
-        let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("hello\nworld\n"));
+            .command("false")
+            .show(&console, &content)
+            .unwrap();
+        assert!(buffer.0.lock().unwrap().as_slice() == content.as_bytes());
     }
 
     #[test]

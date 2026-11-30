@@ -1243,7 +1243,10 @@ impl Console {
         current
     }
 
-    fn write_rendered_segments(&self, segments: Vec<Segment<'static>>) -> io::Result<()> {
+    pub(crate) fn write_rendered_segments(
+        &self,
+        segments: Vec<Segment<'static>>,
+    ) -> io::Result<()> {
         // Live factories may stop or restart a display. Prepare them before
         // locking the writer, then finalize cursor controls under that lock
         // so frame placement and output remain one serialized operation.
