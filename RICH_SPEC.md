@@ -2829,7 +2829,7 @@ in `rich_rust` (some behind feature flags):
 
 - Progress bars & spinners (`renderables::progress`)
 - Emoji code replacement (`:name:`) and `Emoji` renderable (`emoji`, `renderables::emoji`)
-- Syntax highlighting (feature `syntax`, `renderables::syntax`)
+- Syntax highlighting (feature `syntax`, `renderables::syntax`): source tabs/newlines reach the lexer before display formatting; common indentation can be removed with `dedent(true)` without renumbering excerpts. New regressions await execution after an environment outage.
 - Markdown rendering (feature `markdown`, `renderables::markdown`)
 - JSON pretty-printing (feature `json`, `renderables::json`)
 - Traceback rendering (`renderables::traceback`)

@@ -118,6 +118,14 @@ multiline string. Inline regressions check source preservation, lexical styles,
 CRLF, Unicode, raw delimiters, and repeated rendering. The established palette
 and ANSI fixtures remain unchanged; this does not imply complete Pygments parity.
 
+Syntax also preserves original tabs and line endings for newline-aware Syntect
+grammars before expanding styled tabs and adding indentation guides.
+`Syntax::dedent(true)` removes common indentation while retaining source numbers
+and the original `plain_text()` input. New unit and E2E regressions cover custom
+whitespace-sensitive grammars, Unicode cell stops, guide styles, dedented
+excerpts, and panel resizing. Their execution remains pending after the
+development environment became unavailable.
+
 ## Output / Export
 
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |

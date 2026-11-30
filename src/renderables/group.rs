@@ -876,10 +876,7 @@ mod tests {
                 .push_measurable("small")
                 .push_measurable("much longer")
                 .fit(fit);
-            assert_eq!(
-                group.rich_measure(&console, &console.options()),
-                measurement
-            );
+            assert_eq!(group.rich_measure(&console, &console.options()), measurement);
             let panel = Panel::default().expand(false).with_measurable(group);
             let output: String = Renderable::render(&panel, &console, &console.options())
                 .iter()
@@ -1015,15 +1012,13 @@ mod tests {
                 Some("https://example.com")
             );
         }
-        assert!(
-            group
-                .render(&console, &console.options().update_height(0))
-                .is_empty()
+        assert_eq!(
+            group.render(&console, &console.options().update_height(0)),
+            Vec::<Segment<'_>>::new()
         );
-        assert!(
-            group
-                .render(&console, &console.options().update_width(0))
-                .is_empty()
+        assert_eq!(
+            group.render(&console, &console.options().update_width(0)),
+            Vec::<Segment<'_>>::new()
         );
 
         let last_row = Group::new().push("one").push("two").push(Hidden);

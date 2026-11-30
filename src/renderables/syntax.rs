@@ -90,6 +90,7 @@ use crate::segment::Segment;
 use crate::style::Style;
 use crate::text::Text;
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::ops::{Bound, Range, RangeBounds};
@@ -99,7 +100,7 @@ use std::sync::LazyLock;
 
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::parsing::{SyntaxReference, SyntaxSet, SyntaxSetBuilder};
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -146,6 +147,8 @@ pub struct Syntax {
     language: String,
     /// Retained to repeat detection if a custom grammar set is supplied.
     source_path: Option<PathBuf>,
+    /// Remove indentation shared by all nonblank source lines.
+    dedent: bool,
     /// Whether to show line numbers.
     line_numbers: bool,
     /// The starting line number (for excerpts).
@@ -180,6 +183,7 @@ impl Default for Syntax {
             code: String::new(),
             language: String::from("text"),
             source_path: None,
+            dedent: false,
             line_numbers: false,
             start_line: 1,
             source_lines: None,
@@ -267,9 +271,11 @@ impl Syntax {
     pub fn load_syntaxes_from_folder(
         folder: impl AsRef<Path>,
     ) -> Result<Arc<SyntaxSet>, SyntaxError> {
-        SyntaxSet::load_from_folder(folder)
-            .map(Arc::new)
-            .map_err(|e| SyntaxError::LoadError(e.to_string()))
+        let mut builder = SyntaxSetBuilder::new();
+        builder
+            .add_from_folder(folder, true)
+            .map_err(|e| SyntaxError::LoadError(e.to_string()))?;
+        Ok(Arc::new(builder.build()))
     }
 
     /// Load a syntect theme set from a folder of `.tmTheme` files.
@@ -286,6 +292,8 @@ impl Syntax {
     }
 
     /// Provide a custom syntect syntax set (e.g. loaded via [`Self::load_syntaxes_from_folder`]).
+    /// Definitions should be loaded with `lines_include_newline = true` because
+    /// highlighting preserves physical line endings.
     #[must_use]
     pub fn syntax_set(mut self, syntax_set: Arc<SyntaxSet>) -> Self {
         if let Some(path) = &self.source_path {
@@ -351,6 +359,17 @@ impl Syntax {
     #[must_use]
     pub fn line_numbers(mut self, enabled: bool) -> Self {
         self.line_numbers = enabled;
+        self
+    }
+
+    /// Remove whitespace shared by all nonblank lines before highlighting.
+    ///
+    /// Spaces and tabs are distinct when finding the common prefix; tabs are
+    /// expanded afterwards for display. Blank lines retain their line breaks,
+    /// and [`Self::line_range`] still refers to the original source line numbers.
+    #[must_use]
+    pub fn dedent(mut self, enabled: bool) -> Self {
+        self.dedent = enabled;
         self
     }
 
@@ -542,6 +561,11 @@ impl Syntax {
         let mut highlighter = HighlightLines::new(syntax, theme);
         let mut rust_state = RustLexState::Normal;
         let mut segments: Vec<Segment<'static>> = Vec::new();
+        let code = if self.dedent {
+            Cow::Owned(dedent_code(&self.code))
+        } else {
+            Cow::Borrowed(self.code.as_str())
+        };
 
         // Background used for padding/fill and for styling indent guides.
         let bg = if let Some(ref override_bg) = self.background_color {
@@ -561,9 +585,9 @@ impl Syntax {
         // Calculate line number width (digits only).
         let source_lines = self.source_lines.clone().unwrap_or(0..usize::MAX);
         let trailing_blank =
-            self.source_lines.is_some() && (self.code.is_empty() || self.code.ends_with('\n'));
+            self.source_lines.is_some() && (code.is_empty() || code.ends_with('\n'));
         let line_num_width = if self.line_numbers {
-            let line_count = self.code.lines().count() + usize::from(trailing_blank);
+            let line_count = code.lines().count() + usize::from(trailing_blank);
             self.start_line
                 .saturating_add(line_count.saturating_sub(1))
                 .to_string()
@@ -606,7 +630,7 @@ impl Syntax {
         }
 
         // Process each physical line (including an optional trailing newline per line).
-        for (idx, line) in LinesWithEndings::from(&self.code)
+        for (idx, line) in LinesWithEndings::from(code.as_ref())
             .chain(trailing_blank.then_some(""))
             .take(source_lines.end)
             .enumerate()
@@ -620,25 +644,12 @@ impl Syntax {
                 line_no_nl = &line_no_nl[..line_no_nl.len().saturating_sub(1)];
             }
 
-            // Expand tabs for stable display + wrapping.
-            let tab_expanded = line_no_nl.replace('\t', &" ".repeat(self.tab_size));
-
-            // Indentation guides: inject guide characters into leading whitespace, then style them
-            // as dim while preserving the background.
-            let leading_spaces = tab_expanded.chars().take_while(|c| *c == ' ').count();
-            let line_for_highlight = if self.indent_guides && leading_spaces > 0 {
-                apply_indent_guides(&tab_expanded, self.tab_size)
-            } else {
-                tab_expanded
-            };
-
             if idx < source_lines.start {
                 // Multiline tokens may begin before the visible excerpt.
                 if use_python_rich_rust {
-                    let _ =
-                        self.python_rich_rust_highlight(&line_for_highlight, &bg, &mut rust_state);
+                    let _ = self.python_rich_rust_highlight(line_no_nl, &bg, &mut rust_state);
                 } else {
-                    let _ = highlighter.highlight_line(&line_for_highlight, ps);
+                    let _ = highlighter.highlight_line(&normalized, ps);
                 }
                 continue;
             }
@@ -646,23 +657,22 @@ impl Syntax {
             let mut line_text = Text::new("");
             if use_python_rich_rust {
                 for (text, style) in
-                    self.python_rich_rust_highlight(&line_for_highlight, &bg, &mut rust_state)
+                    self.python_rich_rust_highlight(line_no_nl, &bg, &mut rust_state)
                 {
                     line_text.append_styled(&text, style);
                 }
             } else {
-                // Highlight the line (no trailing newline).
+                // Newline-aware grammars need the original tabs and line endings
+                // to recognize constructs such as recipes and continued strings.
+                // Display-only changes happen after the lexer has consumed them.
                 let ranges = highlighter
-                    .highlight_line(&line_for_highlight, ps)
+                    .highlight_line(&normalized, ps)
                     .unwrap_or_else(|_| {
-                        vec![(
-                            syntect::highlighting::Style::default(),
-                            line_for_highlight.as_str(),
-                        )]
+                        vec![(syntect::highlighting::Style::default(), normalized.as_str())]
                     });
 
-                let mut col = 0usize;
                 for (style, text) in ranges {
+                    let text = text.strip_suffix('\n').unwrap_or(text);
                     if text.is_empty() {
                         continue;
                     }
@@ -671,15 +681,15 @@ impl Syntax {
                     } else {
                         self.syntect_style_to_rich(style, theme)
                     };
-                    append_syntax_text(
-                        &mut line_text,
-                        text,
-                        &rich_style,
-                        leading_spaces,
-                        &mut col,
-                        &guide_style,
-                    );
+                    line_text.append_styled(text, rich_style);
                 }
+            }
+
+            if line_text.plain().contains('\t') {
+                line_text = line_text.expand_tabs(self.tab_size);
+            }
+            if self.indent_guides {
+                line_text = apply_indent_guides(&line_text, self.tab_size, &guide_style);
             }
 
             let visual_lines: Vec<Text> = if let Some(wrap_width) = wrap_width {
@@ -1281,74 +1291,78 @@ fn token_is_quote_literal(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c == '"' || c == '\'')
 }
 
-fn apply_indent_guides(line: &str, tab_size: usize) -> String {
-    if tab_size == 0 {
-        return line.to_string();
-    }
-
-    let leading_spaces = line.chars().take_while(|c| *c == ' ').count();
-    if leading_spaces < tab_size {
-        return line.to_string();
-    }
-
-    let mut out = String::with_capacity(line.len());
-    for (col, ch) in line.chars().enumerate() {
-        if col < leading_spaces && ch == ' ' {
-            // Rich-style indent guides: show a guide at the start of each indent level:
-            // 4 spaces -> "│   ", 8 spaces -> "│   │   ", etc.
-            if col.is_multiple_of(tab_size) {
-                out.push('│');
-            } else {
-                out.push(' ');
+fn dedent_code(code: &str) -> String {
+    let mut common_indent: Option<&str> = None;
+    for line in code.lines() {
+        let indent_len = line
+            .bytes()
+            .take_while(|c| matches!(c, b' ' | b'\t'))
+            .count();
+        if indent_len == line.len() {
+            continue;
+        }
+        let indent = &line[..indent_len];
+        common_indent = Some(match common_indent {
+            None => indent,
+            Some(common) => {
+                let shared = common
+                    .bytes()
+                    .zip(indent.bytes())
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                &common[..shared]
             }
+        });
+    }
+
+    let prefix = common_indent.unwrap_or("");
+    let mut out = String::with_capacity(code.len());
+    for line in LinesWithEndings::from(code) {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let body = if line.ends_with('\n') {
+            body.strip_suffix('\r').unwrap_or(body)
         } else {
-            out.push(ch);
+            body
+        };
+        if !body.bytes().all(|c| matches!(c, b' ' | b'\t')) {
+            out.push_str(body.strip_prefix(prefix).unwrap_or(body));
+        }
+        if line.ends_with('\n') {
+            out.push('\n');
         }
     }
     out
 }
 
-fn append_syntax_text(
-    out: &mut Text,
-    text: &str,
-    token_style: &Style,
-    leading_spaces: usize,
-    col: &mut usize,
-    guide_style: &Style,
-) {
-    let mut buf = String::new();
-    let mut buf_is_guide = false;
-    let mut started = false;
+fn apply_indent_guides(line: &Text, tab_size: usize, guide_style: &Style) -> Text {
+    let leading_spaces = line.plain().bytes().take_while(|c| *c == b' ').count();
+    if tab_size == 0 || leading_spaces < tab_size {
+        return line.clone();
+    }
 
-    for ch in text.chars() {
-        let is_guide = *col < leading_spaces && ch == '│';
-
-        if started && is_guide != buf_is_guide {
-            let seg_style = if buf_is_guide {
-                guide_style
+    // Guides replace one space with one character, so every syntax span keeps
+    // its original character indices. Never feed guide glyphs to the lexer.
+    let plain: String = line
+        .plain()
+        .chars()
+        .enumerate()
+        .map(|(col, ch)| {
+            if col < leading_spaces && col.is_multiple_of(tab_size) {
+                '│'
             } else {
-                token_style
-            };
-            out.append_styled(&std::mem::take(&mut buf), seg_style.clone());
-        }
-
-        if !started {
-            started = true;
-        }
-        buf_is_guide = is_guide;
-
-        buf.push(ch);
-        *col = (*col).saturating_add(1);
+                ch
+            }
+        })
+        .collect();
+    let mut out = Text::new(plain);
+    out.set_style(line.style().clone());
+    for span in line.spans() {
+        out.stylize(span.start, span.end, span.style.clone());
     }
-
-    if !buf.is_empty() {
-        let seg_style = if buf_is_guide {
-            guide_style
-        } else {
-            token_style
-        };
-        out.append_styled(&buf, seg_style.clone());
+    for col in (0..leading_spaces).step_by(tab_size) {
+        out.stylize(col, col + 1, guide_style.clone());
     }
+    out
 }
 
 fn wrap_text_preserving_whitespace(line: &Text, width: usize) -> Vec<Text> {
@@ -1858,6 +1872,160 @@ let after = 42;
     fn test_tab_size_minimum() {
         let syntax = Syntax::new("code", "text").tab_size(0);
         assert_eq!(syntax.tab_size, 1); // Should be at minimum 1
+    }
+
+    #[test]
+    fn tabs_use_cell_stops_and_retain_syntax_styles() {
+        for (source, expected) in [
+            ("a\tb\tend", "a   b   end"),
+            ("界\tx", "界  x"),
+            ("e\u{301}\tx", "e\u{301}   x"),
+            ("ab\t\tend\nq\tr", "ab      end\nq   r"),
+        ] {
+            let syntax = Syntax::new(source, "text").tab_size(4);
+            let rendered: String = syntax
+                .render(None)
+                .unwrap()
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(rendered, expected);
+        }
+
+        let syntax = Syntax::new("let s = \"界\tX\";", "rust").tab_size(4);
+        let segments = syntax.render(None).unwrap();
+        assert_rust_marker_color(&segments, "界 X", &Color::from_rgb(230, 219, 116));
+    }
+
+    #[test]
+    fn source_newlines_and_tabs_reach_custom_grammars_before_display_changes() {
+        // A newline-terminated comment and a tab-sensitive recipe exercise the
+        // same inputs required by real shell/Makefile/continuation grammars.
+        let definition = syntect::parsing::SyntaxDefinition::load_from_str(
+            r"%YAML 1.2
+---
+name: WhitespaceSensitive
+file_extensions: [wsensitive]
+scope: source.wsensitive
+contexts:
+  main:
+    - match: '#'
+      push:
+        - meta_scope: comment.line.wsensitive
+        - match: '\n'
+          pop: true
+    - match: '^\t(return)'
+      captures:
+        1: keyword.control.wsensitive
+    - match: '^return'
+      scope: keyword.control.wsensitive
+...
+",
+            true,
+            None,
+        )
+        .unwrap();
+        let mut builder = SyntaxSetBuilder::new();
+        builder.add(definition);
+        let syntax_set = Arc::new(builder.build());
+        let source = Syntax::new("# comment\r\n\treturn\r\nreturn", "wsensitive")
+            .syntax_set(syntax_set)
+            .theme("base16-ocean.dark")
+            .indent_guides(true);
+        let segments = source.render(None).unwrap();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "# comment\n│   return\nreturn");
+        let returns: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.text == "return")
+            .map(|segment| segment.style.clone().unwrap())
+            .collect();
+        assert_eq!(returns.len(), 2);
+        assert_eq!(returns[0], returns[1]);
+        let comment = segments
+            .iter()
+            .find(|segment| segment.text.contains("comment"))
+            .unwrap();
+        assert_ne!(comment.style.as_ref().unwrap().color, returns[0].color);
+        let excerpt = source.line_range(2..=2);
+        let excerpt_segments = excerpt.render(None).unwrap();
+        let keyword = excerpt_segments
+            .iter()
+            .find(|segment| segment.text == "return")
+            .unwrap();
+        assert_eq!(keyword.style.as_ref(), Some(&returns[0]));
+    }
+
+    #[test]
+    fn guides_preserve_multiline_rust_styles_and_are_dimmed() {
+        let syntax = Syntax::new("let s = r#\"first\n    // literal\n    last\"#;\n", "rust")
+            .indent_guides(true)
+            .line_range(2..=3);
+        let segments = syntax.render(None).unwrap();
+        assert_rust_marker_color(&segments, "// literal", &Color::from_rgb(230, 219, 116));
+        assert_rust_marker_color(&segments, "last", &Color::from_rgb(230, 219, 116));
+        let guides: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.text == "│")
+            .collect();
+        assert_eq!(guides.len(), 2);
+        for guide in guides {
+            assert_eq!(
+                guide.style.as_ref().unwrap().attributes,
+                crate::style::Attributes::DIM
+            );
+        }
+    }
+
+    #[test]
+    fn dedent_preserves_relative_indents_blank_lines_and_original_source() {
+        for (source, expected) in [
+            ("    a\n      b\n    c", "a\n  b\nc"),
+            ("\n    a\n \t \n    b\n", "\na\n\nb\n"),
+            ("\tfirst\n\t\tsecond\n", "first\n    second\n"),
+            ("\tfirst\n    second", "    first\n    second"),
+            ("    界\r\n      e\u{301}\r\n", "界\n  e\u{301}\n"),
+            ("   \n\t \n", "\n\n"),
+            ("", ""),
+        ] {
+            let syntax = Syntax::new(source, "text").dedent(true);
+            let rendered: String = syntax
+                .render(None)
+                .unwrap()
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(rendered, expected, "source: {source:?}");
+            assert_eq!(syntax.plain_text(), source);
+        }
+    }
+
+    #[test]
+    fn dedented_excerpts_keep_physical_line_numbers_and_lexer_context() {
+        let syntax = Syntax::new("    /* open\n        body\n    */42;\n", "rust")
+            .dedent(true)
+            .line_numbers(true)
+            .start_line(40)
+            .line_range(2..=3)
+            .highlight_lines([41]);
+        let segments = syntax.render(None).unwrap();
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "❱ 41     body\n  42 */42;\n");
+        assert_rust_marker_color(&segments, "body", &Color::from_rgb(117, 113, 94));
+        let last_number = segments
+            .iter()
+            .rfind(|segment| segment.text == "42")
+            .unwrap();
+        assert_eq!(
+            last_number.style.as_ref().unwrap().color,
+            Some(Color::from_rgb(174, 129, 255))
+        );
     }
 
     #[test]

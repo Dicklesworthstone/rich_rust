@@ -736,6 +736,38 @@ fn test_tab_size_affects_width() {
     );
 }
 
+#[test]
+fn dedented_tabbed_code_keeps_alignment_inside_resized_panels() {
+    let source = "    x\t=\t1\n    界\t=\t2\n";
+    let syntax = Syntax::new(source, "python")
+        .dedent(true)
+        .line_numbers(true)
+        .start_line(20)
+        .word_wrap(Some(12));
+    // The same source with explicit spaces supplies an independent visual
+    // expectation for tab stops, including a two-cell character.
+    let expanded = Syntax::new("x   =   1\n界  =   2\n", "python")
+        .line_numbers(true)
+        .start_line(20)
+        .word_wrap(Some(12));
+    for width in [16, 24, 40, 16] {
+        let console = Console::builder().width(width).build();
+        let panel = Panel::default().with_renderable(&syntax);
+        let expected_panel = Panel::default().with_renderable(&expanded);
+        let actual = console.export_renderable_text(&panel);
+        let expected = console.export_renderable_text(&expected_panel);
+        assert_eq!(actual, expected, "panel width {width}");
+        assert!(actual.contains("20"));
+        assert!(actual.contains("21"));
+        assert!(actual.contains('界'));
+        assert!(!actual.contains('\t'));
+        for line in actual.lines() {
+            assert!(rich_rust::cells::cell_len(line) <= width);
+        }
+    }
+    assert_eq!(syntax.plain_text(), source);
+}
+
 // =============================================================================
 // CRLF Handling
 // =============================================================================

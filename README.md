@@ -799,7 +799,17 @@ console.print_renderable(&syntax);
 ```
 
 Rust highlighting preserves nested block comments, quoted strings, and raw
-strings across lines, including when `line_range` starts inside a token.
+strings across lines, including when `line_range` starts inside a token. Syntect
+receives the source tabs and line endings before display formatting, preserving
+newline-sensitive and tab-sensitive grammar rules. Tabs expand at terminal cell
+stops, including after wide Unicode characters; indentation guides are drawn
+after highlighting.
+
+Use `Syntax::dedent(true)` for indented snippets embedded in Rust source. It
+removes the whitespace prefix shared by nonblank lines while preserving relative
+indentation and physical source line numbers. `plain_text()` retains the
+original input. Custom syntax sets should be loaded with newline support;
+`load_syntaxes_from_folder` now does this automatically.
 
 ### Markdown Rendering (requires `markdown` feature)
 
