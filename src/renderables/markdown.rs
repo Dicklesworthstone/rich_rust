@@ -35,7 +35,7 @@
 //!
 //! # Supported Markdown Features
 //!
-//! - **Headings**: H1-H6 with distinct styles
+//! - **Headings**: Centered H1-H6 with a heavy frame around the document title
 //! - **Emphasis**: *italic*, **bold**, ~~strikethrough~~
 //! - **Code**: `inline code` and fenced code blocks
 //! - **Lists**: Ordered (1. 2. 3.) and unordered (- * +)
@@ -114,9 +114,9 @@
 //!   and either a language hint or a code theme is supplied (then they render via `Syntax`).
 //! - **Hyperlinks**: Use `.hyperlinks(false)` to disable OSC8 and show a URL suffix (Python Rich-compatible).
 
-use crate::r#box::SQUARE;
+use crate::r#box::{HEAVY, SQUARE};
 use crate::cells;
-use crate::renderables::{Column, Table};
+use crate::renderables::{Column, Panel, Table};
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::{JustifyMethod, Text};
@@ -444,7 +444,7 @@ impl Markdown {
         let mut current_link_url = String::new();
         let mut image_style_pushed = false;
         let mut prose_start = None;
-        let mut in_heading = false;
+        let mut heading_start = None;
 
         // Table state
         let mut table: Option<Table> = None;
@@ -496,7 +496,7 @@ impl Markdown {
 
         macro_rules! ensure_prefix {
             ($segs:expr) => {
-                if table.is_none() {
+                if table.is_none() && heading_start.is_none() {
                     ensure_container_prefix(
                         &mut $segs,
                         &mut containers,
@@ -509,7 +509,10 @@ impl Markdown {
 
         for event in parser {
             if max_width > 0 {
-                let inline = !in_code_block && table.is_none() && is_prose_event(&event);
+                let inline = !in_code_block
+                    && heading_start.is_none()
+                    && table.is_none()
+                    && is_prose_event(&event);
                 if inline && prose_start.is_none() {
                     ensure_prefix!(segments);
                     prose_start = Some(segments.len());
@@ -519,11 +522,7 @@ impl Markdown {
                         start,
                         max_width,
                         &container_prefix(&containers, &self.quote_style, false),
-                        if in_heading {
-                            JustifyMethod::Left
-                        } else {
-                            self.justify
-                        },
+                        self.justify,
                     );
                 }
             }
@@ -544,11 +543,11 @@ impl Markdown {
                             });
                         }
                         Tag::Heading { level, .. } => {
-                            in_heading = true;
                             // Add newline before heading if not at start
                             if !segments.is_empty() {
                                 segments.push(Segment::new("\n\n", None));
                             }
+                            heading_start = Some(segments.len());
                             let style = match level {
                                 HeadingLevel::H1 => self.h1_style.clone(),
                                 HeadingLevel::H2 => self.h2_style.clone(),
@@ -696,9 +695,19 @@ impl Markdown {
                             finish_line(&mut segments);
                             containers.pop();
                         }
-                        TagEnd::Heading(_) => {
+                        TagEnd::Heading(level) => {
                             style_stack.pop();
-                            in_heading = false;
+                            if let Some(start) = heading_start.take() {
+                                let heading = segments.split_off(start);
+                                let width = container_content_width(max_width, &containers);
+                                append_container_block(
+                                    &mut segments,
+                                    render_heading(heading, level, width),
+                                    &mut containers,
+                                    &self.quote_style,
+                                    max_width,
+                                );
+                            }
                         }
                         TagEnd::Paragraph => {}
                         TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
@@ -1152,6 +1161,35 @@ fn append_container_block<'a>(
     }
 }
 
+fn render_heading(
+    mut heading: Vec<Segment<'_>>,
+    level: HeadingLevel,
+    width: usize,
+) -> Vec<Segment<'_>> {
+    // A frame needs two borders, two padding cells, and room for a wide
+    // character. On smaller viewports keep the heading text readable.
+    let framed = level == HeadingLevel::H1 && (width == 0 || width >= 6);
+    let frame_width = if framed { 4 } else { 0 };
+    let inner_width = if width == 0 {
+        line_length(&heading).max(1)
+    } else {
+        width - frame_width
+    };
+    wrap_prose(&mut heading, 0, inner_width, &[], JustifyMethod::Center);
+    if framed {
+        let panel = Panel::new(split_lines(heading.into_iter())).box_style(&HEAVY);
+        let mut block = panel.render(inner_width + frame_width);
+        // Markdown owns the separator before the following block.
+        block.pop();
+        block
+    } else {
+        if level == HeadingLevel::H2 {
+            heading.insert(0, Segment::line());
+        }
+        heading
+    }
+}
+
 fn render_plain_code_line(line: &str, style: Option<Style>, width: usize) -> Vec<Segment<'static>> {
     if width == 0 {
         return vec![Segment::new(format!("  {line}"), style), Segment::line()];
@@ -1341,6 +1379,41 @@ mod tests {
         assert_ne!(segments.len(), 0);
         let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
         assert!(text.contains("Title"));
+    }
+
+    #[test]
+    fn headings_use_the_viewport_and_preserve_link_styles() {
+        let md = Markdown::new("# [界](https://example.com)\n\n## Next");
+        let segments = md.render(10);
+        let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(
+            text,
+            "┏━━━━━━━━┓\n┃   界   ┃\n┗━━━━━━━━┛\n          \n          \n   Next   \n"
+        );
+        let title = segments.iter().find(|s| s.text == "界").unwrap();
+        let style = title.style.as_ref().unwrap();
+        assert_eq!(style.link.as_deref(), Some("https://example.com"));
+        assert!(style.attributes.contains(Attributes::BOLD));
+        assert!(
+            segments
+                .iter()
+                .filter(|s| s.text != "界")
+                .all(|s| { s.style.as_ref().is_none_or(|style| style.link.is_none()) })
+        );
+    }
+
+    #[test]
+    fn nested_heading_wraps_inside_the_quote_and_falls_back_at_tiny_widths() {
+        let md = Markdown::new("> # one two");
+        let text = |width| {
+            md.render(width)
+                .iter()
+                .map(|s| s.text.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(text(10), "│ ┏━━━━━━┓\n│ ┃ one  ┃\n│ ┃ two  ┃\n│ ┗━━━━━━┛\n");
+        assert_eq!(text(5), "│ one\n│ two\n");
+        assert_eq!(text(0), "│ ┏━━━━━━━━━┓\n│ ┃ one two ┃\n│ ┗━━━━━━━━━┛");
     }
 
     #[test]

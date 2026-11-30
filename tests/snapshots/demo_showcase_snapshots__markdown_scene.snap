@@ -8,30 +8,33 @@ Markdown renderable converts CommonMark + GFM to styled terminal output.
 
 Release Notes
 
-Nebula API v2.4.1
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃                            Nebula API v2.4.1                             ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
-What's New
+
+                                 What's New
 
 This release brings performance improvements and stability fixes for
 production deployments.
 
-Features
+                                  Features
   • Rolling deployments: Zero-downtime updates with configurable surge
   • Health check improvements: Faster failure detection with exponential
     backoff
   • Metrics endpoint: New  /metrics  endpoint for Prometheus integration
 
 
-Breaking Changes
+                              Breaking Changes
 │ Note: The  --legacy-mode  flag has been removed. See migration guide.
 
-Bug Fixes
+                                 Bug Fixes
   1. Fixed memory leak in connection pool under high load
   2. Resolved race condition in deployment rollback
   3. Corrected timezone handling in audit logs
 
 
-Upgrade Instructions
+                            Upgrade Instructions
 
 Update your deployment config:
 
@@ -46,7 +49,8 @@ For more details, see the migration guide.
 
 Deployment Runbook (Excerpt)
 
-Pre-Deployment Checklist
+
+                          Pre-Deployment Checklist
 
 Before deploying to production, verify:
   • ☐ All tests pass in CI
@@ -55,14 +59,15 @@ Before deploying to production, verify:
   • ☐ Rollback plan documented
 
 
-Deployment Steps
 
-1. Notify the Team
+                              Deployment Steps
+
+                             1. Notify the Team
 
 Post in  #deployments :
 │ Starting production deployment of nebula-api v2.4.1
 
-2. Execute Deployment
+                           2. Execute Deployment
 
 Run the deployment command:
 
@@ -71,7 +76,7 @@ Run the deployment command:
 
 
 
-3. Verify Health
+                              3. Verify Health
 
 Check the health endpoint:
 
