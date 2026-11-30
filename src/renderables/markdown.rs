@@ -153,8 +153,10 @@ pub struct Markdown {
     /// Syntax theme for code blocks; None retains the default block rendering.
     code_theme: Option<String>,
     /// Optional language used to highlight inline code.
+    #[cfg(feature = "syntax")]
     inline_code_lexer: Option<String>,
     /// Inline-code theme override; None follows the code-block theme.
+    #[cfg(feature = "syntax")]
     inline_code_theme: Option<String>,
     /// Style for links.
     link_style: Style,
@@ -201,7 +203,9 @@ impl Default for Markdown {
                 .unwrap_or_default(),
             code_block_style: None,
             code_theme: None,
+            #[cfg(feature = "syntax")]
             inline_code_lexer: None,
+            #[cfg(feature = "syntax")]
             inline_code_theme: None,
             link_style: Style::new()
                 .color_str("blue")
@@ -315,9 +319,19 @@ impl Markdown {
     ///
     /// Requires the `syntax` feature. Unknown languages fall back to plain
     /// code, retaining surrounding emphasis, hyperlinks, and source text.
+    #[cfg(feature = "syntax")]
     #[must_use]
     pub fn inline_code_lexer(mut self, language: impl Into<String>) -> Self {
         self.inline_code_lexer = Some(language.into());
+        self
+    }
+
+    /// Accept an inline lexer setting when syntax highlighting is disabled.
+    ///
+    /// Enable the `syntax` feature to highlight inline code.
+    #[cfg(not(feature = "syntax"))]
+    #[must_use]
+    pub fn inline_code_lexer(self, _: impl Into<String>) -> Self {
         self
     }
 
@@ -325,9 +339,19 @@ impl Markdown {
     ///
     /// Highlighting also requires [`Self::inline_code_lexer`] and the `syntax`
     /// feature. Without this override, inline code follows [`Self::code_theme`].
+    #[cfg(feature = "syntax")]
     #[must_use]
     pub fn inline_code_theme(mut self, theme: impl Into<String>) -> Self {
         self.inline_code_theme = Some(theme.into());
+        self
+    }
+
+    /// Accept an inline theme setting when syntax highlighting is disabled.
+    ///
+    /// Enable the `syntax` feature to highlight inline code.
+    #[cfg(not(feature = "syntax"))]
+    #[must_use]
+    pub fn inline_code_theme(self, _: impl Into<String>) -> Self {
         self
     }
 
