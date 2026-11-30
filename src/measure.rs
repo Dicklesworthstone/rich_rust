@@ -196,13 +196,12 @@ impl<T: RichMeasure + ?Sized> RichMeasure for &T {
     }
 }
 
-impl RichMeasure for Text {
-    fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+impl Text {
+    pub(crate) fn natural_width(&self) -> usize {
         // Styles and hyperlink targets do not occupy terminal cells. Measure
         // logical lines before wrapping, accounting for the same tab stops as
         // Text::wrap without allocating an expanded copy of the content.
-        let maximum = self
-            .plain()
+        self.plain()
             .lines()
             .map(|line| {
                 let mut width = 0usize;
@@ -215,7 +214,13 @@ impl RichMeasure for Text {
                 width
             })
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+}
+
+impl RichMeasure for Text {
+    fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+        let maximum = self.natural_width();
         let minimum = self
             .plain()
             .split_whitespace()

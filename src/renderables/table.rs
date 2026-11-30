@@ -60,9 +60,9 @@
 //! - `style(s)`: Apply a style to cell content
 
 use crate::r#box::{ASCII, BoxChars, HEAVY_HEAD, RowLevel};
-use crate::cells;
 use crate::console::{Console, ConsoleOptions};
 use crate::markup;
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length};
 use crate::style::Style;
@@ -229,26 +229,6 @@ impl Column {
         self.no_wrap = true;
         self
     }
-
-    /// Get the header width.
-    fn header_width(&self) -> usize {
-        self.header
-            .plain()
-            .lines()
-            .map(cells::cell_len)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Get the footer width.
-    fn footer_width(&self) -> usize {
-        self.footer
-            .plain()
-            .lines()
-            .map(cells::cell_len)
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 /// A table cell.
@@ -318,16 +298,6 @@ impl Cell {
         self.style = Some(style);
         self
     }
-
-    /// Get cell width.
-    fn width(&self) -> usize {
-        self.content
-            .plain()
-            .lines()
-            .map(cells::cell_len)
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 impl<T: Into<Text>> From<T> for Cell {
@@ -336,6 +306,10 @@ impl<T: Into<Text>> From<T> for Cell {
     }
 }
 
+/// A cell with a natural width that the table can query before laying out columns.
+pub trait MeasurableTableCell: Renderable + RichMeasure {}
+impl<T: Renderable + RichMeasure> MeasurableTableCell for T {}
+
 /// Contents of a table cell. A nested renderable receives its allocated column width.
 #[derive(Clone)]
 pub enum TableEntry {
@@ -343,6 +317,8 @@ pub enum TableEntry {
     Text(Box<Cell>),
     /// An owned renderable shared when the table is cloned.
     Renderable(Arc<dyn Renderable + Send + Sync>),
+    /// A nested renderable whose natural size participates in column allocation.
+    Measurable(Arc<dyn MeasurableTableCell + Send + Sync>),
 }
 
 impl TableEntry {
@@ -350,6 +326,12 @@ impl TableEntry {
     #[must_use]
     pub fn renderable(child: impl Renderable + Send + Sync + 'static) -> Self {
         Self::Renderable(Arc::new(child))
+    }
+
+    /// Fit the column to the child, using its measurement without rendering it.
+    #[must_use]
+    pub fn measurable(child: impl MeasurableTableCell + Send + Sync + 'static) -> Self {
+        Self::Measurable(Arc::new(child))
     }
 }
 
@@ -364,6 +346,7 @@ impl fmt::Debug for TableEntry {
         match self {
             Self::Text(cell) => fmt::Debug::fmt(cell, f),
             Self::Renderable(_) => f.write_str("Renderable(..)"),
+            Self::Measurable(_) => f.write_str("Measurable(..)"),
         }
     }
 }
@@ -847,8 +830,54 @@ impl Table {
         borders.saturating_add(padding.saturating_mul(self.padding.0))
     }
 
-    /// Calculate column widths.
-    fn calculate_widths(&self, max_width: usize) -> Vec<usize> {
+    /// Decorations are accounted for by the table. Unmeasured children may
+    /// share spare cells after all natural widths have been allocated.
+    fn measure_column(
+        &self,
+        index: usize,
+        available: usize,
+        text_size: &impl Fn(&Text) -> Measurement,
+        child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
+    ) -> (Measurement, bool) {
+        let column = &self.columns[index];
+        if let Some(width) = column.width {
+            return (Measurement::exact(width), false);
+        }
+        let mut size = Measurement::zero();
+        if self.show_header {
+            size = text_size(&column.header);
+        }
+        if self.show_footer {
+            size = size.union(&text_size(&column.footer));
+        }
+        let mut flexible = false;
+        let budget = available.min(column.max_width.unwrap_or(usize::MAX));
+        for entry in self.rows.iter().filter_map(|row| row.cells.get(index)) {
+            let cell = match entry {
+                TableEntry::Text(cell) => text_size(&cell.content),
+                TableEntry::Measurable(child) => child_size(child.as_ref(), budget),
+                TableEntry::Renderable(_) => {
+                    flexible = true;
+                    continue;
+                }
+            };
+            size = size.union(&cell);
+        }
+        if column.no_wrap {
+            size.minimum = size.maximum;
+        }
+        (
+            size.clamp(Some(column.min_width.unwrap_or(1)), column.max_width),
+            flexible,
+        )
+    }
+
+    /// Calculate column widths without rendering any child.
+    fn calculate_widths_with(
+        &self,
+        max_width: usize,
+        child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
+    ) -> Vec<usize> {
         if self.columns.is_empty() {
             return Vec::new();
         }
@@ -868,35 +897,16 @@ impl Table {
             .iter()
             .enumerate()
             .map(|(i, col)| {
-                // Get max width from header, footer, and all cells
-                let mut max_w = if self.show_header {
-                    col.header_width()
-                } else {
-                    0
-                };
-                if self.show_footer {
-                    max_w = max_w.max(col.footer_width());
-                }
-
-                let mut has_renderable = false;
-                for row in &self.rows {
-                    if let Some(cell) = row.cells.get(i) {
-                        match cell {
-                            TableEntry::Text(cell) => max_w = max_w.max(cell.width()),
-                            TableEntry::Renderable(_) => has_renderable = true,
-                        }
-                    }
-                }
-
-                // Apply column constraints
-                if let Some(fixed) = col.width {
-                    return fixed;
-                }
-
-                let min_w = col.min_width.unwrap_or(1);
+                // Only the natural maximum is needed to allocate, so skip
+                // the word scan used when reporting a minimum to a parent.
+                let (measure, has_renderable) = self.measure_column(
+                    i,
+                    available,
+                    &|text| Measurement::exact(text.natural_width()),
+                    child_size,
+                );
                 let max_col_w = col.max_width.unwrap_or(usize::MAX);
-
-                let width = max_w.max(min_w).min(max_col_w);
+                let width = measure.maximum;
                 if has_renderable && width < max_col_w {
                     flexible_cells.push((i, max_col_w - width));
                 }
@@ -1059,10 +1069,32 @@ impl Table {
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'static>> {
         let console = OnceCell::new();
-        self.render_with(max_width, self.safe_box.unwrap_or(false), |child, width| {
-            let console = console.get_or_init(Console::new);
-            Self::render_child(child, console, &console.options(), width)
-        })
+        self.render_with(
+            max_width,
+            self.safe_box.unwrap_or(false),
+            &|child, width| {
+                let console = console.get_or_init(Console::new);
+                Self::measure_child(child, console, &console.options(), width)
+            },
+            |child, width| {
+                let console = console.get_or_init(Console::new);
+                Self::render_child(child, console, &console.options(), width)
+            },
+        )
+    }
+
+    fn measure_child(
+        child: &dyn RichMeasure,
+        console: &Console,
+        options: &ConsoleOptions,
+        width: usize,
+    ) -> Measurement {
+        let mut options = options.clone();
+        options.max_width = width;
+        options.size.width = width;
+        options.min_width = 0;
+        options.height = None;
+        Measurement::get(console, &options, Some(child))
     }
 
     fn render_child(
@@ -1077,6 +1109,7 @@ impl Table {
         let mut options = options.clone();
         options.min_width = width;
         options.max_width = width;
+        options.size.width = width;
         options.height = None;
         let mut text = Text::new("");
         for segment in child.render(console, &options) {
@@ -1102,6 +1135,7 @@ impl Table {
         &self,
         max_width: usize,
         safe_box: bool,
+        measure_child: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
         render_child: impl Fn(&dyn Renderable, usize) -> Text,
     ) -> Vec<Segment<'static>> {
         let render_width = self.width.unwrap_or(max_width).min(max_width);
@@ -1119,10 +1153,10 @@ impl Table {
             // Feasible layouts use the original configuration unchanged.
             let mut bounded = self.clone();
             bounded.padding.0 = padding_limit;
-            return bounded.render_with(max_width, safe_box, render_child);
+            return bounded.render_with(max_width, safe_box, measure_child, render_child);
         }
         let box_chars = self.effective_box(safe_box);
-        let widths = self.calculate_widths(max_width);
+        let widths = self.calculate_widths_with(max_width, measure_child);
 
         if widths.is_empty() {
             return Vec::new();
@@ -1229,6 +1263,10 @@ impl Table {
                         overrides.push(cell.style.clone());
                     }
                     Some(TableEntry::Renderable(child)) => {
+                        cells.push(render_child(child.as_ref(), width));
+                        overrides.push(None);
+                    }
+                    Some(TableEntry::Measurable(child)) => {
                         cells.push(render_child(child.as_ref(), width));
                         overrides.push(None);
                     }
@@ -1717,8 +1755,38 @@ impl Renderable for Table {
         self.render_with(
             options.max_width,
             self.safe_box.unwrap_or_else(|| console.safe_box()),
+            &|child, width| Self::measure_child(child, console, options, width),
             |child, width| Self::render_child(child, console, options, width),
         )
+    }
+}
+
+impl RichMeasure for Table {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if self.columns.is_empty() || options.max_width == 0 {
+            return Measurement::zero();
+        }
+        if let Some(width) = self.width {
+            return Measurement::exact(width.min(options.max_width));
+        }
+        let overhead = self.width_overhead(self.columns.len());
+        let available = options.max_width.saturating_sub(overhead);
+        let mut total = Measurement::exact(overhead);
+        for (index, column) in self.columns.iter().enumerate() {
+            let (mut size, flexible) = self.measure_column(
+                index,
+                available,
+                &|text| text.rich_measure(console, options),
+                &|child, width| Self::measure_child(child, console, options, width),
+            );
+            if flexible {
+                size.maximum = size
+                    .maximum
+                    .max(available.min(column.max_width.unwrap_or(available)));
+            }
+            total += size;
+        }
+        total.clamp(self.min_width, Some(options.max_width))
     }
 }
 
@@ -1729,6 +1797,138 @@ mod tests {
     use crate::cells::cell_len;
     use crate::color::Color;
     use crate::style::Attributes;
+
+    impl Table {
+        fn calculate_widths(&self, max_width: usize) -> Vec<usize> {
+            let console = Console::new();
+            self.calculate_widths_with(max_width, &|child, width| {
+                Self::measure_child(child, &console, &console.options(), width)
+            })
+        }
+    }
+
+    #[test]
+    fn table_measurement_counts_visible_cells_constraints_and_decoration() {
+        let console = Console::new();
+        let options = console.options();
+        let table = Table::new()
+            .with_columns([
+                Column::new("x").footer("footer is longest"),
+                Column::default().width(2),
+            ])
+            .with_row_cells(["界 tab", "0"]);
+        // Two borders, one divider, four padding cells and a fixed column.
+        assert_eq!(
+            table.rich_measure(&console, &options),
+            Measurement::new(12, 15)
+        );
+        let footer = table.clone().show_footer(true);
+        assert_eq!(
+            footer.rich_measure(&console, &options),
+            Measurement::new(16, 26)
+        );
+        assert_eq!(
+            footer.rich_measure(&console, &options.update_width(8)),
+            Measurement::exact(8)
+        );
+        assert_eq!(
+            Table::new().rich_measure(&console, &options),
+            Measurement::zero()
+        );
+        assert_eq!(
+            table
+                .clone()
+                .width(42)
+                .rich_measure(&console, &options.update_width(6)),
+            Measurement::exact(6)
+        );
+        assert_eq!(
+            table
+                .padding(usize::MAX, 0)
+                .rich_measure(&console, &options.update_width(6)),
+            Measurement::exact(6)
+        );
+    }
+
+    #[test]
+    fn nested_measurable_tables_fit_groups_and_panels_without_speculative_rendering() {
+        use crate::renderables::{Group, Panel};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Probe(Arc<AtomicUsize>);
+        impl RichMeasure for Probe {
+            fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+                assert!(console.safe_box());
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.min_width, 0);
+                assert!(options.max_width <= 6);
+                Measurement::new(2, 6)
+            }
+        }
+        impl Renderable for Probe {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(options.size.width, options.max_width);
+                assert!(options.max_width <= 6);
+                vec![Segment::styled(
+                    "界",
+                    Style::new().bold().link("https://example.com"),
+                )]
+            }
+        }
+
+        let renders = Arc::new(AtomicUsize::new(0));
+        let console = Console::builder().markup(false).safe_box(true).build();
+        let inner = Table::grid()
+            .padding(1, 0)
+            .with_column(Column::default().max_width(6))
+            .with_row_cells([
+                TableEntry::measurable(Probe(renders.clone())),
+                TableEntry::from("id"),
+            ]);
+        let table = Table::grid().with_row_cells([TableEntry::measurable(inner)]);
+        let group = Group::new().push_measurable(table);
+        let panel = Panel::default()
+            .padding(0)
+            .expand(false)
+            .with_measurable(group);
+        for (step, (viewport, expected)) in [(40, 11), (8, 8), (24, 11)].into_iter().enumerate() {
+            let options = console.options().update_width(viewport);
+            assert_eq!(
+                panel.rich_measure(&console, &options),
+                Measurement::exact(expected)
+            );
+            assert_eq!(renders.load(Ordering::Relaxed), step);
+            let segments = Renderable::render(&panel, &console, &options);
+            assert_eq!(renders.load(Ordering::Relaxed), step + 1);
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(
+                plain.lines().all(|line| cell_len(line) == expected),
+                "{plain:?}"
+            );
+            assert!(segments.iter().any(|segment| {
+                segment.text.contains('界')
+                    && segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.link.as_deref() == Some("https://example.com"))
+            }));
+        }
+    }
+
+    #[test]
+    fn tabs_in_table_cells_use_the_same_width_during_measurement_and_layout() {
+        let table = Table::grid().with_row_cells(["界\tz"]);
+        let console = Console::new();
+        assert_eq!(
+            table.rich_measure(&console, &console.options()),
+            Measurement::new(2, 9)
+        );
+        assert_eq!(table.render_plain(20), "界      z\n");
+    }
 
     #[test]
     fn full_justified_column_expands_wrapped_lines_but_not_the_final_line() {
