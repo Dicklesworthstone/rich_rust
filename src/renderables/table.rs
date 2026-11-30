@@ -1766,11 +1766,24 @@ impl RichMeasure for Table {
         if self.columns.is_empty() || options.max_width == 0 {
             return Measurement::zero();
         }
-        if let Some(width) = self.width {
-            return Measurement::exact(width.min(options.max_width));
+        let render_width = self
+            .width
+            .unwrap_or(options.max_width)
+            .min(options.max_width);
+        // Measurement must use the same decoration budget as rendering. In
+        // particular, extreme padding can leave an unused rounding cell.
+        let (borders, padding_slots) = self.decoration_counts(self.columns.len());
+        if let Some(limit) = render_width
+            .saturating_sub(borders)
+            .checked_div(padding_slots)
+            && self.padding.0 > limit
+        {
+            let mut bounded = self.clone();
+            bounded.padding.0 = limit;
+            return bounded.rich_measure(console, options);
         }
         let overhead = self.width_overhead(self.columns.len());
-        let available = options.max_width.saturating_sub(overhead);
+        let available = render_width.saturating_sub(overhead);
         let mut total = Measurement::exact(overhead);
         for (index, column) in self.columns.iter().enumerate() {
             let (mut size, flexible) = self.measure_column(
@@ -1786,7 +1799,12 @@ impl RichMeasure for Table {
             }
             total += size;
         }
-        total.clamp(self.min_width, Some(options.max_width))
+        if let Some(width) = self.width {
+            // A requested width sets the natural maximum. The minimum still
+            // describes the content, allowing a fitting parent to shrink it.
+            total.maximum = width;
+        }
+        total.clamp(self.min_width, Some(render_width))
     }
 }
 
@@ -1805,6 +1823,111 @@ mod tests {
                 Self::measure_child(child, &console, &console.options(), width)
             })
         }
+    }
+
+    #[test]
+    fn table_natural_measurements_match_python_rich_reference() {
+        // Independently obtained from Python Rich 13.9.4 Table and Measurement
+        // with the same columns, row, and 80-cell console.
+        let console = Console::builder().width(80).build();
+        let options = console.options();
+        let table = Table::new()
+            .with_column(Column::new("Name"))
+            .with_column(Column::new("Age"))
+            .with_row_cells(["Alice Smith", "30"]);
+        for (table, expected) in [
+            (table.clone(), Measurement::new(15, 21)),
+            (table.clone().expand(true), Measurement::new(15, 21)),
+            (table.clone().min_width(30), Measurement::exact(30)),
+            (table.clone().width(20), Measurement::new(15, 20)),
+        ] {
+            assert_eq!(table.rich_measure(&console, &options), expected);
+        }
+        assert_eq!(
+            table
+                .width(20)
+                .rich_measure(&console, &options.update_width(9)),
+            Measurement::exact(9)
+        );
+    }
+
+    #[test]
+    fn table_measurement_uses_the_rendered_padding_budget() {
+        let console = Console::builder().width(9).build();
+        let table = Table::new()
+            .padding(usize::MAX, 0)
+            .with_column(Column::new("").width(0))
+            .with_row_cells([""]);
+        assert_eq!(
+            table.rich_measure(&console, &console.options()),
+            Measurement::exact(8)
+        );
+        let rendered = table.render_plain(9);
+        assert!(!rendered.is_empty());
+        assert!(rendered.lines().all(|line| cell_len(line) == 8));
+        for width in [0, 1, 2, 3, 8, 20] {
+            let size = table.rich_measure(&console, &console.options().update_width(width));
+            assert!(size.minimum <= size.maximum && size.maximum <= width);
+            assert!(
+                table
+                    .render_plain(width)
+                    .lines()
+                    .all(|line| cell_len(line) <= width)
+            );
+        }
+    }
+
+    #[test]
+    fn measured_tables_pack_in_columns_and_refit_expanding_children() {
+        use crate::renderables::{Columns, Panel};
+
+        let table = Table::grid().padding(1, 0).with_row_cells(["a", "bc"]);
+        let panel = Panel::from_text("")
+            .expand(false)
+            .with_measurable(table.clone().expand(true));
+        let console = Console::builder().width(40).build();
+        let segments = Renderable::render(&panel, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "╭──────╮\n│ a bc │\n╰──────╯\n");
+
+        let columns = Columns::default()
+            .expand(false)
+            .gutter(1)
+            .push_measurable(table.clone())
+            .push_measurable(table);
+        for (width, expected) in [(40, "a bc a bc"), (8, "a bc\na bc"), (9, "a bc a bc")] {
+            let segments =
+                Renderable::render(&columns, &console, &console.options().update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.trim_end(), expected);
+            assert!(plain.lines().all(|line| cell_len(line) <= width));
+        }
+    }
+
+    #[test]
+    fn unknown_table_children_respect_column_measurement_caps() {
+        struct NeverRender;
+        impl Renderable for NeverRender {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("measurement must not render children")
+            }
+        }
+        let console = Console::builder().width(20).build();
+        let table = Table::grid()
+            .padding(1, 0)
+            .with_column(Column::new("").max_width(4))
+            .with_column(Column::new("").width(2))
+            .with_row_cells([TableEntry::renderable(NeverRender), TableEntry::from("ok")]);
+        assert_eq!(
+            table.rich_measure(&console, &console.options()),
+            Measurement::new(4, 7)
+        );
     }
 
     #[test]
