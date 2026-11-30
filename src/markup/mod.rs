@@ -4,6 +4,7 @@
 //! `[bold red]Hello[/]` into styled `Text` objects.
 
 use regex::Regex;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -84,56 +85,19 @@ pub enum ParseElement {
 static TAG_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\\*)\[([A-Za-z#/@][^\[\]]*?)\]").expect("invalid regex"));
 
-/// Parse markup string into elements.
-///
-/// Yields (position, optional plain text, optional tag) tuples.
-fn parse_elements(markup: &str) -> Vec<(usize, Option<String>, Option<Tag>)> {
-    let mut elements = Vec::new();
-    let mut last_end = 0;
+/// Return the style preceding a bare or compound hyperlink declaration.
+fn link_prefix(name: &str) -> Option<&str> {
+    let (prefix, word) = name.rsplit_once(char::is_whitespace).unwrap_or(("", name));
+    word.eq_ignore_ascii_case("link").then(|| prefix.trim_end())
+}
 
-    for cap in TAG_PATTERN.captures_iter(markup) {
-        let full_match = cap.get(0).unwrap();
-        let backslashes = cap.get(1).map_or("", |m| m.as_str());
-        let tag_content = cap.get(2).map_or("", |m| m.as_str());
-
-        let match_start = full_match.start();
-
-        // Text before this match
-        if match_start > last_end {
-            let text = &markup[last_end..match_start];
-            elements.push((last_end, Some(text.to_string()), None));
-        }
-
-        // Count backslashes
-        let num_backslashes = backslashes.len();
-        let escaped = num_backslashes % 2 == 1;
-
-        // Handle backslashes (each pair becomes one literal backslash)
-        if num_backslashes > 0 {
-            let literal_backslashes = num_backslashes / 2;
-            if literal_backslashes > 0 {
-                elements.push((match_start, Some("\\".repeat(literal_backslashes)), None));
-            }
-        }
-
-        if escaped {
-            // Escaped bracket - treat as literal text
-            elements.push((match_start, Some(format!("[{tag_content}]")), None));
-        } else {
-            // Parse the tag
-            let tag = parse_tag(tag_content);
-            elements.push((match_start, None, Some(tag)));
-        }
-
-        last_end = full_match.end();
+fn normalize_tag_name(name: &str) -> String {
+    if let Some(prefix) = link_prefix(name)
+        && !prefix.is_empty()
+    {
+        return format!("{} link", Style::normalize(prefix));
     }
-
-    // Remaining text
-    if last_end < markup.len() {
-        elements.push((last_end, Some(markup[last_end..].to_string()), None));
-    }
-
-    elements
+    Style::normalize(name)
 }
 
 /// Parse tag content into a Tag struct.
@@ -141,10 +105,17 @@ fn parse_tag(content: &str) -> Tag {
     let trimmed = content.trim();
 
     // Check for parameter (e.g., "link=https://...")
-    if let Some(eq_pos) = trimmed.find('=') {
-        let name = trimmed[..eq_pos].trim().to_string();
-        let param = trimmed[eq_pos + 1..].trim().to_string();
-        return Tag::new(name, Some(param));
+    if let Some((name, value)) = trimmed.split_once('=') {
+        let name = name.trim_end();
+        // With the space-delimited "link URL" style syntax the first '='
+        // can already be part of the URL, e.g. "link https://host/?id=A".
+        if link_prefix(name).is_some()
+            || !name
+                .split_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("link"))
+        {
+            return Tag::new(name, Some(value.trim().to_owned()));
+        }
     }
 
     // Check for handler syntax @handler(args)
@@ -185,9 +156,33 @@ pub fn render_with_style_resolver<F>(markup: &str, resolve_style: F) -> Result<T
 where
     F: Fn(&str) -> Style,
 {
+    render_markup(markup, false, resolve_style)
+}
+
+fn expand_emoji(input: &str, emoji: bool) -> Cow<'_, str> {
+    if emoji {
+        crate::emoji::replace(input, None)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+fn append_literal(text: &mut Text, literal: &str, emoji: bool) {
+    if literal.contains("\\[") {
+        text.append(&expand_emoji(&literal.replace("\\[", "["), emoji));
+    } else if !literal.is_empty() {
+        text.append(&expand_emoji(literal, emoji));
+    }
+}
+
+pub(crate) fn render_markup(
+    markup: &str,
+    emoji: bool,
+    resolve_style: impl Fn(&str) -> Style,
+) -> Result<Text, MarkupError> {
     // Optimization: if no '[', return plain text
     if !markup.contains('[') {
-        return Ok(Text::new(markup));
+        return Ok(Text::new(expand_emoji(markup, emoji)));
     }
 
     let mut text = Text::new("");
@@ -196,16 +191,17 @@ where
     let mut tags: Vec<(usize, Option<usize>, Tag)> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
 
-    for (_position, plain_text, tag) in parse_elements(markup) {
-        // Add any plain text
-        if let Some(plain) = plain_text {
-            // Replace escaped brackets (double backslash-bracket becomes backslash-bracket)
-            let unescaped = plain.replace("\\[", "[");
-            text.append(&unescaped);
-        }
-
-        // Process tag
-        if let Some(tag) = tag {
+    let mut last_end = 0;
+    for captures in TAG_PATTERN.captures_iter(markup) {
+        let whole = captures.get(0).expect("complete tag match");
+        let backslashes = &captures[1];
+        append_literal(&mut text, &markup[last_end..whole.start()], emoji);
+        last_end = whole.end();
+        text.append(&backslashes[..backslashes.len() / 2]);
+        if backslashes.len() % 2 == 1 {
+            append_literal(&mut text, &whole.as_str()[backslashes.len()..], emoji);
+        } else {
+            let tag = parse_tag(&captures[2]);
             if tag.is_closing() {
                 // Closing tag
                 let style_name = tag.base_name().trim();
@@ -213,7 +209,7 @@ where
                 let index = if style_name.is_empty() {
                     open.pop().ok_or(MarkupError::UnmatchedClosingTag(None))?
                 } else {
-                    let name = Style::normalize(style_name);
+                    let name = normalize_tag_name(style_name);
                     let pos = open
                         .iter()
                         .rposition(|&i| tags[i].2.name == name)
@@ -225,12 +221,13 @@ where
                 tags[index].1 = Some(text.len());
             } else {
                 // Opening tag - push to stack
-                let normalized = Tag::new(Style::normalize(&tag.name), tag.parameters.clone());
+                let normalized = Tag::new(normalize_tag_name(&tag.name), tag.parameters);
                 open.push(tags.len());
                 tags.push((text.len(), None, normalized));
             }
         }
     }
+    append_literal(&mut text, &markup[last_end..], emoji);
 
     for (start, end, tag) in tags {
         let end = end.unwrap_or(text.len());
@@ -247,11 +244,15 @@ fn tag_to_style_with_resolver<F>(tag: &Tag, resolve_style: &F) -> Style
 where
     F: Fn(&str) -> Style,
 {
-    // Handle link tag specially
-    if tag.name.eq_ignore_ascii_case("link")
-        && let Some(ref url) = tag.parameters
+    if let Some(url) = &tag.parameters
+        && let Some(prefix) = link_prefix(&tag.name)
     {
-        return Style::new().link(url);
+        let base = if prefix.is_empty() {
+            Style::new()
+        } else {
+            resolve_style(prefix)
+        };
+        return base.link(url);
     }
 
     resolve_style(&tag.name)
@@ -262,7 +263,37 @@ where
 /// This escapes any `[` characters so they are treated as literal text.
 #[must_use]
 pub fn escape(text: &str) -> String {
-    text.replace('[', "\\[")
+    if !text.contains('[') {
+        return text.to_owned();
+    }
+    let mut escaped = String::with_capacity(text.len());
+    let mut last_end = 0;
+    for captures in TAG_PATTERN.captures_iter(text) {
+        let whole = captures.get(0).expect("complete tag match");
+        // Outside tags the parser strips exactly one escape before '['.
+        escaped.push_str(&text[last_end..whole.start()].replace('[', "\\["));
+        let backslashes = &captures[1];
+        // Before a tag each pair decodes to one slash, and an odd slash
+        // quotes the tag. This applies to closing tags and links too.
+        escaped.push_str(backslashes);
+        escaped.push_str(backslashes);
+        escaped.push('\\');
+        escaped.push_str(&whole.as_str()[backslashes.len()..]);
+        last_end = whole.end();
+    }
+    escaped.push_str(&text[last_end..].replace('[', "\\["));
+    escaped
+}
+
+/// Escape a literal that will be followed immediately by a markup tag.
+///
+/// Trailing backslashes pair up before a tag. Double them here to preserve
+/// the entire literal and allow the following tag to take effect.
+#[must_use]
+pub fn escape_before_tag(text: &str) -> String {
+    let mut escaped = escape(text);
+    escaped.push_str(&text[text.trim_end_matches('\\').len()..]);
+    escaped
 }
 
 /// Render markup to Text, returning plain text on error.
@@ -369,6 +400,70 @@ mod tests {
     }
 
     #[test]
+    fn escape_preserves_literal_tags_and_backslash_runs() {
+        for count in 0..=6 {
+            let slash = "\\".repeat(count);
+            for tag in [
+                "[bold]",
+                "[/]",
+                "[link=SomePath]",
+                "[BOLD]",
+                "[12]",
+                "[",
+                "[]",
+            ] {
+                let literal = format!("界{slash}{tag} {slash}");
+                let escaped = render(&escape(&literal)).unwrap();
+                assert_eq!(escaped.plain(), literal);
+                assert!(escaped.spans().is_empty());
+
+                let markup = format!("[bold]{}[/bold]!", escape_before_tag(&literal));
+                let enclosed = render(&markup).unwrap();
+                assert_eq!(enclosed.plain(), format!("{literal}!"));
+                assert_eq!(enclosed.spans().len(), 1);
+                assert_eq!(enclosed.spans()[0].end, literal.chars().count());
+            }
+        }
+    }
+
+    #[test]
+    fn console_expands_emoji_only_in_visible_markup_text() {
+        use crate::console::{Console, PrintOptions};
+        use crate::renderables::Renderable;
+
+        let console = Console::builder().width(90).highlight(false).build();
+        let options = PrintOptions::default();
+        let source = "[link=https://example.test/Some/:rocket:]界:rocket:[/link]!";
+        let prepared = console.render_str(source, &options);
+        assert_eq!(prepared.plain(), "界🚀!");
+        let span = &prepared.spans()[0];
+        assert_eq!((span.start, span.end), (0, 2));
+        assert_eq!(
+            span.style.link.as_deref(),
+            Some("https://example.test/Some/:rocket:")
+        );
+
+        // Strings rendered inside a layout use the same decoding path.
+        assert_eq!(
+            Renderable::render(source, &console, &console.options()),
+            prepared.render("")
+        );
+        let plain = console.render_str(source, &options.with_markup(false));
+        assert_eq!(
+            plain.plain(),
+            "[link=https://example.test/Some/🚀]界🚀[/link]!"
+        );
+        assert!(plain.spans().is_empty());
+        let raw = Console::builder()
+            .emoji(false)
+            .highlight(false)
+            .build()
+            .render_str(source, &PrintOptions::default());
+        assert_eq!(raw.plain(), "界:rocket:!");
+        assert_eq!(raw.spans()[0].end, 9);
+    }
+
+    #[test]
     fn test_unmatched_closing_tag() {
         let result = render("[/bold]");
         let err = result.expect_err("expected error for unmatched closing tag");
@@ -399,6 +494,51 @@ mod tests {
     fn test_no_brackets_optimization() {
         let text = render("plain text without any brackets").unwrap();
         assert_eq!(text.plain(), "plain text without any brackets");
+    }
+
+    #[test]
+    fn compound_hyperlinks_preserve_styles_destinations_and_named_closes() {
+        use crate::style::Attributes;
+
+        let url = "https://example.test/Build?Token=A=B&C=YES#Ref";
+        let markup = format!("[red b  LiNk = {url} ]界[/bold red link]!");
+        let text = render(&markup).unwrap();
+        assert_eq!(text.plain(), "界!");
+        let span = &text.spans()[0];
+        assert_eq!((span.start, span.end), (0, 1));
+        assert!(span.style.attributes.contains(Attributes::BOLD));
+        assert_eq!(
+            span.style.color,
+            Some(crate::color::Color::parse("red").unwrap())
+        );
+        assert_eq!(span.style.link.as_deref(), Some(url));
+
+        let styled = render(&format!("[italic link {url}]one[/]")).unwrap();
+        assert!(
+            styled.spans()[0]
+                .style
+                .attributes
+                .contains(Attributes::ITALIC)
+        );
+        assert_eq!(styled.spans()[0].style.link.as_deref(), Some(url));
+
+        let alias =
+            render_with_style_resolver("[action link=My File?q=ABC]go[/action link]", |s| {
+                assert_eq!(s, "action");
+                Style::new().underline()
+            })
+            .unwrap();
+        assert!(
+            alias.spans()[0]
+                .style
+                .attributes
+                .contains(Attributes::UNDERLINE)
+        );
+        assert_eq!(
+            alias.spans()[0].style.link.as_deref(),
+            Some("My File?q=ABC")
+        );
+        assert!(render("[bold link=URL]go[/link]").is_err());
     }
 
     #[test]

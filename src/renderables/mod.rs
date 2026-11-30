@@ -87,8 +87,7 @@
 //! - **`markdown`**: [`Markdown`] - Markdown document rendering
 //! - **`json`**: [`Json`] - JSON formatting with syntax highlighting
 
-use crate::console::{Console, ConsoleOptions};
-use crate::markup;
+use crate::console::{Console, ConsoleOptions, PrintOptions};
 use crate::segment::Segment;
 use crate::text::Text;
 
@@ -139,25 +138,14 @@ pub use tree::{Tree, TreeGuides, TreeNode};
 
 impl Renderable for str {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let content = if console.emoji() {
-            crate::emoji::replace(self, None)
-        } else {
-            std::borrow::Cow::Borrowed(self)
-        };
-
-        // Honor the markup setting from ConsoleOptions
-        let mut text = if options.markup.unwrap_or(true) {
-            markup::render_or_plain_with_style_resolver(content.as_ref(), |definition| {
-                console.get_style(definition)
-            })
-        } else {
-            Text::new(content.as_ref())
-        };
-
-        // Apply Console highlighter when enabled (parity with Python Rich's default string pipeline).
-        console.apply_highlighter_to_text(options, &mut text);
-
-        text.tab_size = console.tab_size();
+        let text = console.render_str(
+            self,
+            &PrintOptions {
+                markup: options.markup,
+                highlight: options.highlight,
+                ..PrintOptions::default()
+            },
+        );
         <Text as Renderable>::render(&text, console, options)
             .into_iter()
             .map(Segment::into_owned)

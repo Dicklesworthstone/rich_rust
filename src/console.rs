@@ -1177,21 +1177,24 @@ impl Console {
         self.write_rendered_segments_to(writer, segments)
     }
 
-    fn prepare_text(&self, content: &str, options: &PrintOptions) -> Text {
-        let content = if self.emoji {
-            emoji::replace(content, None)
-        } else {
-            std::borrow::Cow::Borrowed(content)
-        };
-
-        // Parse markup if enabled
+    /// Convert a string to styled text using the console's markup, emoji and
+    /// highlighter settings. The returned text is ready to compose or store.
+    /// Layout, the print terminator and the overall print style apply at print time.
+    #[must_use]
+    pub fn render_str(&self, content: &str, options: &PrintOptions) -> Text {
         let parse_markup = options.markup.unwrap_or(self.markup);
+        let plain = || {
+            if self.emoji {
+                Text::new(emoji::replace(content, None))
+            } else {
+                Text::new(content)
+            }
+        };
         let mut text = if parse_markup {
-            markup::render_or_plain_with_style_resolver(content.as_ref(), |definition| {
-                self.get_style(definition)
-            })
+            markup::render_markup(content, self.emoji, |definition| self.get_style(definition))
+                .unwrap_or_else(|_| plain())
         } else {
-            Text::new(content.as_ref())
+            plain()
         };
         text.tab_size = self.tab_size;
 
@@ -1220,7 +1223,7 @@ impl Console {
     }
 
     fn render_str_segments(&self, content: &str, options: &PrintOptions) -> Vec<Segment<'static>> {
-        let text = self.prepare_text(content, options);
+        let text = self.render_str(content, options);
         let render_options = self.print_render_options(options);
         let end = if options.no_newline { "" } else { &options.end };
         let segments = self.render_text_segments(&text, &render_options, end);
@@ -1247,7 +1250,7 @@ impl Console {
             let prepared;
             let text = match item {
                 PrintItem::Str(value) => {
-                    prepared = self.prepare_text(value, options);
+                    prepared = self.render_str(value, options);
                     &prepared
                 }
                 PrintItem::Text(value) => *value,
@@ -1790,7 +1793,7 @@ impl Console {
         }
         let message_options =
             PrintOptions::new().with_highlight(options.highlight || self.highlight);
-        record.append_text(&self.prepare_text(message, &message_options));
+        record.append_text(&self.render_str(message, &message_options));
         self.print_text(&record);
     }
 
