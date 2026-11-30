@@ -341,7 +341,13 @@ impl<'a> Panel<'a> {
     /// Render the panel to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'a>> {
-        self.render_lines(max_width, None, self.height, false, self.content_lines.clone())
+        self.render_lines(
+            max_width,
+            None,
+            self.height,
+            false,
+            self.content_lines.clone(),
+        )
     }
 
     fn render_lines<'s>(
@@ -1072,11 +1078,7 @@ mod tests {
                 "╭──────────╮\n│ x        │\n╰──────────╯\n",
                 "╭─────╮\n│ x   │\n╰─────╯\n",
             ),
-            (
-                "",
-                "╭──────────╮\n╰──────────╯\n",
-                "╭─────╮\n╰─────╯\n",
-            ),
+            ("", "╭──────────╮\n╰──────────╯\n", "╭─────╮\n╰─────╯\n"),
         ] {
             let panel = Panel::default()
                 .expand(false)

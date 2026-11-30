@@ -1554,6 +1554,16 @@ empty cells. `Table::grid()` starts with no box, header, footer, or padding.
 With symmetric horizontal padding, a grid leaves one gutter between adjacent
 columns and no space at either outer edge by default.
 
+**Implementation note (Rust):** `Table` implements `RichMeasure`, and
+`TableEntry::measurable` retains a nested child's measurement protocol. Natural
+widths include visible text, tabs, headers, footers, borders, and column bounds.
+Both measurement and rendering normalize excessive horizontal padding to the
+viewport before allocation. An explicit table width sets its maximum while
+preserving its content minimum. Fitting panels/groups and automatic Columns can
+measure tables without rendering any child. Unmeasured entries still share spare
+space and respect column maximums. Natural sizing does not claim complete parity
+with Python's column-collapse algorithm.
+
 ### 9.1 Table Data Structures
 
 ```rust
@@ -2833,6 +2843,22 @@ in `rich_rust` (some behind feature flags):
 - Markdown rendering (feature `markdown`, `renderables::markdown`): configurable block/inline code themes and an inline lexer when `syntax` is also enabled; explicit block styles overlay highlighted code and padding. Markdown-only builds retain styled-text fallback. New regression tests await execution after an environment outage.
 - JSON pretty-printing (feature `json`, `renderables::json`)
 - Traceback rendering (`renderables::traceback`)
+
+Syntax source-range styles use one-based physical line numbers and zero-based
+Unicode character columns after dedenting and expanding tabs, before wrapping
+or cropping. `stylize_range` overlays existing styles; `stylize_range_before`
+applies underneath them. Excerpts retain source coordinates, and visible range
+styles and links survive wrapping and viewport clipping.
+
+The Syntax and Markdown `Renderable` adapters return no segments for zero-width
+or zero-height allocations. An explicit `ConsoleOptions::height` clips output
+to `min(height, max_height)`; `max_height` alone does not truncate ordinary
+scrolling output. Syntax bounds padding and cropped tab expansion to the
+available width, and limits wrapped expansion to the explicit row budget.
+Source lines still reach the lexer before display cropping, preserving context
+for subsequent visible lines. Direct `Syntax::render(None)` and
+`Syntax::render(Some(0))` retain natural-width output. Clipping preserves styles
+and hyperlinks on retained segments in both renderables.
 
 `Progress` separates display lifetime from task timing. Starting or stopping the
 display does not start or stop task clocks. Pausing a task excludes the paused

@@ -56,7 +56,7 @@ This document is the source of truth. If code or docs change, update this file, 
 
 | Renderable | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
-| Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | E2E and golden tests cover tables. Grid and row tests cover implicit columns, ragged rows, styled cells, collapsed gutters, expansion, multiline alignment, and no-wrap overflow. Nested renderables receive the column width and the active console. Infeasible fixed/minimum widths and horizontal padding are bounded before constructing child output or decorations. Regressions include extreme integer requests, preserved fixed-width status columns, and repeated resizing. |
+| Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | `RichMeasure` and `TableEntry::measurable` provide natural widths for fitting panels/groups, nested tables, and automatic Columns packing without rendering children. Measurement includes visible headers/footers, tabs, constraints, borders, and the same bounded padding used for rendering. Four additional regressions cover independent Python Rich 13.9.4 measurements, padding budgets, fitting/reflow, and capped unmeasured children; their execution is pending. Existing E2E/golden tests cover grids, ragged rows, styles, alignment, no-wrap overflow, and resizing. Nested renderables receive the allocated width and active console; infeasible widths and padding are bounded before constructing child output. Full Python column-collapse parity is not claimed. |
 | Panel | Panels with titles, subtitles, and nested renderables | Implemented | `src/renderables/panel.rs` | E2E coverage exercises allocated interior width/height and the active console. Natural measurements include content, padding and captions. `with_measurable` sizes expanding children before rendering fitting panels; regressions verify repeated narrow/wide reflow and that measurement never renders children. `with_renderable` still accepts unmeasured children. |
 | Rule | Horizontal rules | Implemented | `src/renderables/rule.rs` | E2E + golden tests |
 | Tree | Hierarchical trees | Implemented | `src/renderables/tree.rs` | `TreeNode::from_renderable` and `Tree::from_renderable` accept owned or borrowed labels and forward the active console and allocated width. `RichMeasure` and `from_measurable` retain natural widths without speculative rendering. Inline regressions exercise multiline guides, styles, links, icons, collapse/depth limits, empty labels, height bounds, and Columns reflow. `test_tree_nested_renderables_match_python_reference_on_resize` includes Python Rich 13.9.4 expectations at widths 14, 18, and 24. Complete upstream Tree API parity is not claimed. |
@@ -139,6 +139,22 @@ excerpts, and panel resizing. All 45 Syntax unit tests, 102 Syntax E2E tests,
 and the unchanged Python fixture harness (51 cases, including three Syntax
 cases) passed on the pinned nightly. All-target check/clippy still await
 execution after the host disconnected again.
+
+`Syntax::stylize_range` and `stylize_range_before` apply source-coordinate styles
+after dedenting and tab expansion, before wrapping or cropping. Physical line
+numbers and Unicode character columns remain stable across excerpts; visible
+overlays retain styles and links within bounded output.
+
+Syntax and Markdown now honor zero-sized viewports and explicit heights through
+`Renderable`, with height capped by `ConsoleOptions::max_height`. Viewport height
+alone still allows scrolling output. Syntax bounds padding and tab expansion
+before building visible output while preserving lexer context, indentation
+guides, and partial wide-character padding. Direct natural-width Syntax rendering
+is unchanged. Seven new regression tests cover extreme dimensions, wrapping, source
+ranges, and retained Markdown styles/hyperlinks. Initial
+`cargo check --lib --all-features --locked` passed. The all-feature test build
+was killed in a dependency before tests ran; focused runtime tests and final
+combined validation gates remain pending.
 
 ## Output / Export
 

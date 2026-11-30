@@ -51,6 +51,15 @@ API/output parity.
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.
 
+`table_natural_measurements_match_python_rich_reference` in
+`src/renderables/table.rs` records independent Rich 13.9.4 natural, expanded,
+minimum-width, and explicit-width measurements. Additional tests cover fitting
+panels, Columns reflow, capped unknown children, and oversized padding.
+`logger_columns_match_python_rich_13_9_4` in `src/logging.rs` records independent
+log-grid output at widths 28, 32, and 40. Logger tests also exercise themes,
+highlighters, links, capture/hooks, and narrow console behavior. These behavioral
+cases supplement the existing fixture corpus; they do not redefine its output.
+
 Fixtures are stored in `tests/conformance/fixtures/python_rich.json` with this structure:
 
 ```json

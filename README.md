@@ -371,6 +371,14 @@ dashboard.add_row_cells([TableEntry::from("API"), TableEntry::renderable(status)
 Console::new().print_renderable(&dashboard);
 ```
 
+Use `TableEntry::measurable(child)` when the child implements `RichMeasure`.
+This lets small panels and nested tables keep their natural width without
+rendering them during measurement. `Table` also implements `RichMeasure`, so
+it can be placed in `Panel::with_measurable`, `Group::push_measurable`, and
+`Columns::push_measurable` for fitting and automatic packing. Measurements
+include visible headers and footers, text tab stops, column constraints, and
+the same bounded padding used when rendering.
+
 ### 4. Create a Panel
 
 ```rust
@@ -822,6 +830,17 @@ indentation and physical source line numbers. `plain_text()` retains the
 original input. Custom syntax sets should be loaded with newline support;
 `load_syntaxes_from_folder` now does this automatically.
 
+`stylize_range` overlays a source range using one-based physical line numbers
+and zero-based Unicode character columns after dedenting and tab expansion.
+Ranges retain their alignment through excerpts, wrapping, and cropping;
+`stylize_range_before` places a range style beneath existing styles.
+
+In layouts and other containers, Syntax respects allocated width and explicit
+height, including empty viewports. Tab expansion and padding are bounded by the
+visible area, while horizontal cropping preserves lexer context for following
+lines. Direct `Syntax::render(None)` and `render(Some(0))` retain natural-width
+output.
+
 ### Markdown Rendering (requires `markdown` feature)
 
 ```rust
@@ -847,6 +866,11 @@ Explicit attributes override the syntax theme, while unspecified token colors
 remain intact. Unknown languages and themes fall back independently and retain
 literal source text. With only `markdown` enabled, these syntax configuration
 methods keep the ordinary styled-code output.
+
+Through `Renderable`, Markdown honors explicit height limits while retaining
+styles and hyperlinks in visible rows. Zero-width or zero-height allocations
+produce no output. For both Markdown and Syntax, terminal `max_height` alone
+allows ordinary scrolling output; an explicit `height` is capped by `max_height`.
 
 ### Pretty / Inspect
 
