@@ -15,7 +15,7 @@
 use std::any;
 use std::fmt::Debug;
 
-use crate::cells::cell_len;
+use crate::cells::{cell_len, cell_len_uncached, chop_cells, get_character_cell_size};
 use crate::console::{Console, ConsoleOptions};
 use crate::renderables::Renderable;
 use crate::segment::Segment;
@@ -53,6 +53,7 @@ impl Default for PrettyOptions {
 pub struct Pretty<'a, T: Debug + ?Sized> {
     value: &'a T,
     options: PrettyOptions,
+    adaptive: bool,
     style: Option<Style>,
 }
 
@@ -63,6 +64,7 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
         Self {
             value,
             options: PrettyOptions::default(),
+            adaptive: true,
             style: None,
         }
     }
@@ -74,10 +76,12 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
         self
     }
 
-    /// Render using compact `Debug` output (`{:?}`).
+    /// Select compact (`true`) or fully expanded (`false`) Debug output.
+    /// By default, standard Debug groups are collapsed when they fit.
     #[must_use]
     pub fn compact(mut self, compact: bool) -> Self {
         self.options.compact = compact;
+        self.adaptive = false;
         self
     }
 
@@ -98,30 +102,44 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
 
 impl<T: Debug + ?Sized> Renderable for Pretty<'_, T> {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let width = self.options.max_width.unwrap_or(options.max_width).max(1);
+        let width = self
+            .options
+            .max_width
+            .unwrap_or(usize::MAX)
+            .min(options.max_width);
+        let height = options
+            .height
+            .map_or(usize::MAX, |h| h.min(options.max_height));
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
 
-        let repr = if self.options.compact {
+        let repr = if self.options.compact || self.adaptive {
             format!("{:?}", self.value)
         } else {
             format!("{:#?}", self.value)
         };
 
-        let lines: Vec<String> = if self.options.wrap {
-            wrap_debug_preserving_indent(&repr, width)
+        let logical_lines = if self.adaptive {
+            fit_debug_groups(&repr, width)
         } else {
             repr.lines().map(str::to_string).collect()
         };
-
-        let mut segments: Vec<Segment<'static>> = Vec::new();
-        let line_count = lines.len();
-        for (idx, line) in lines.into_iter().enumerate() {
-            segments.push(Segment::new(line, self.style.clone()));
-            if idx + 1 < line_count {
+        let mut segments = Vec::new();
+        let lines = logical_lines.into_iter().flat_map(|line| {
+            if self.options.wrap {
+                wrap_line_preserving_indent(&line, width)
+            } else {
+                vec![line]
+            }
+        });
+        for (idx, line) in lines.take(height).enumerate() {
+            if idx > 0 {
                 segments.push(Segment::line());
             }
+            segments.push(Segment::new(line, self.style.clone()));
         }
-
-        segments.into_iter().collect()
+        segments
     }
 }
 
@@ -236,27 +254,146 @@ pub fn inspect<T: Debug + ?Sized>(console: &Console, value: &T) {
     console.print_renderable(&renderable);
 }
 
-fn wrap_debug_preserving_indent(text: &str, width: usize) -> Vec<String> {
-    text.lines()
-        .flat_map(|line| wrap_line_preserving_indent(line, width))
-        .collect()
+// Standard Debug builders emit balanced groups, comma separators, and quoted
+// literals. Index the structural punctuation once so fitting a nested value
+// takes constant time and never invokes a user-defined formatter again.
+struct DebugPunctuation {
+    byte: usize,
+    cell: usize,
+    ch: char,
+    close: usize,
+}
+
+fn debug_punctuation(repr: &str) -> Option<Vec<DebugPunctuation>> {
+    let mut punctuation: Vec<DebugPunctuation> = Vec::new();
+    let mut stack = Vec::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut cell = 0;
+    for (byte, ch) in repr.char_indices() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else {
+            match ch {
+                '[' | '(' | '{' => stack.push((ch, punctuation.len())),
+                ']' | ')' | '}' => {
+                    let (opener, index) = stack.pop()?;
+                    if !matches!((opener, ch), ('[', ']') | ('(', ')') | ('{', '}')) {
+                        return None;
+                    }
+                    punctuation[index].close = punctuation.len();
+                }
+                ',' if !stack.is_empty() => {}
+                _ => {
+                    cell += get_character_cell_size(ch);
+                    continue;
+                }
+            }
+            punctuation.push(DebugPunctuation {
+                byte,
+                cell,
+                ch,
+                close: 0,
+            });
+        }
+        cell += get_character_cell_size(ch);
+    }
+    (stack.is_empty() && quote.is_none()).then_some(punctuation)
+}
+
+fn fit_debug_groups(repr: &str, width: usize) -> Vec<String> {
+    if repr.contains(['\n', '\r', '\t']) || cell_len_uncached(repr) <= width {
+        return repr.lines().map(str::to_owned).collect();
+    }
+    let Some(tokens) = debug_punctuation(repr) else {
+        return vec![repr.to_owned()];
+    };
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut index = 0;
+    let indent = |depth: usize| " ".repeat(depth.saturating_mul(4).min(width.saturating_sub(2)));
+    while let Some(token) = tokens.get(index) {
+        line.push_str(&repr[start..token.byte]);
+        start = token.byte + 1;
+        match token.ch {
+            '[' | '{' | '(' => {
+                let end = &tokens[token.close];
+                let flat_width = end.cell - token.cell + 1;
+                // Include the trailing separator when this group is an element.
+                if flat_width == 2
+                    || cell_len_uncached(&line)
+                        .saturating_add(flat_width)
+                        .saturating_add(usize::from(depth > 0))
+                        <= width
+                {
+                    line.push_str(&repr[token.byte..=end.byte]);
+                    start = end.byte + 1;
+                    index = token.close;
+                } else {
+                    line.push(token.ch);
+                    lines.push(line);
+                    depth += 1;
+                    line = indent(depth);
+                    start += repr[start..].len() - repr[start..].trim_start_matches(' ').len();
+                }
+            }
+            ',' => {
+                line.push(',');
+                start += repr[start..].len() - repr[start..].trim_start_matches(' ').len();
+                if !repr[start..].starts_with([']', ')', '}']) {
+                    lines.push(line);
+                    line = indent(depth);
+                }
+            }
+            closer => {
+                line.truncate(line.trim_end_matches(' ').len());
+                if !line.ends_with(',') && !line.ends_with("..") {
+                    line.push(',');
+                }
+                lines.push(line);
+                depth -= 1;
+                line = indent(depth);
+                line.push(closer);
+            }
+        }
+        index += 1;
+    }
+    line.push_str(&repr[start..]);
+    lines.push(line);
+    lines
 }
 
 fn wrap_line_preserving_indent(line: &str, width: usize) -> Vec<String> {
-    let indent_len = line.chars().take_while(|c| c.is_whitespace()).count();
-    let indent: String = line.chars().take(indent_len).collect();
-    let rest: String = line.chars().skip(indent_len).collect();
-
-    let indent_width = cell_len(&indent);
-    if rest.is_empty() || width <= indent_width + 1 {
-        return vec![line.to_string()];
+    if cell_len(line) <= width {
+        return vec![line.to_owned()];
     }
-
-    let available = width.saturating_sub(indent_width).max(1);
+    let rest = line.trim_start_matches(' ');
+    let indent = &line[..line.len() - rest.len()];
+    let (indent, _) = chop_cells(indent, width.saturating_sub(2));
+    let available = width - indent.len();
     let wrapped = Text::new(rest).wrap(available);
     wrapped
         .into_iter()
-        .map(|t| format!("{indent}{}", t.plain()))
+        .map(|t| {
+            if t.cell_len() > available {
+                format!(
+                    "{indent}{}",
+                    crate::cells::set_cell_size(t.plain(), available)
+                )
+            } else {
+                format!("{indent}{}", t.plain())
+            }
+        })
         .collect()
 }
 
@@ -663,13 +800,13 @@ mod tests {
     }
 
     // =========================================================================
-    // wrap_debug_preserving_indent Tests
+    // Adaptive Debug layout and wrapping
     // =========================================================================
 
     #[test]
     fn test_wrap_debug_short_lines() {
         let text = "Short line\nAnother short";
-        let wrapped = wrap_debug_preserving_indent(text, 80);
+        let wrapped = fit_debug_groups(text, 80);
         assert_eq!(wrapped.len(), 2);
         assert_eq!(wrapped[0], "Short line");
         assert_eq!(wrapped[1], "Another short");
@@ -678,7 +815,7 @@ mod tests {
     #[test]
     fn test_wrap_debug_with_indent() {
         let text = "    indented line";
-        let wrapped = wrap_debug_preserving_indent(text, 80);
+        let wrapped = wrap_line_preserving_indent(text, 80);
         assert_eq!(wrapped.len(), 1);
         assert!(wrapped[0].starts_with("    "));
     }
@@ -699,8 +836,87 @@ mod tests {
     #[test]
     fn test_wrap_line_width_too_small() {
         let wrapped = wrap_line_preserving_indent("    some text", 2);
-        // When width is too small, should return original
-        assert_ne!(wrapped.len(), 0);
+        assert!(wrapped.iter().all(|line| cell_len(line) <= 2));
+        assert!(wrapped.concat().contains("some"));
+    }
+
+    #[test]
+    fn adaptive_layout_refits_nested_groups_to_allocated_width() {
+        let console = test_console(80);
+        let value = [[1, 2], [3, 4]];
+        let pretty = Pretty::new(&value).max_width(120);
+        let render = |options: &ConsoleOptions| -> String {
+            pretty
+                .render(&console, options)
+                .iter()
+                .map(|s| s.text.as_ref())
+                .collect()
+        };
+        let options = console.options();
+        assert_eq!(render(&options), "[[1, 2], [3, 4]]");
+        assert_eq!(
+            render(&options.update_width(12)),
+            "[\n    [1, 2],\n    [3, 4],\n]"
+        );
+        assert_eq!(render(&options.update_dimensions(12, 2)), "[\n    [1, 2],");
+        assert_eq!(render(&options.update_width(0)), "");
+        assert_eq!(render(&options.update_height(0)), "");
+        assert_eq!(render(&options), "[[1, 2], [3, 4]]");
+    }
+
+    #[test]
+    fn adaptive_layout_treats_quoted_delimiters_as_data() {
+        let items = ["literal ] ) {", "x\\\"],", "界"];
+        let repr = format!("{items:?}");
+        assert_eq!(
+            fit_debug_groups(&repr, 17),
+            [
+                "[",
+                r#"    "literal ] ) {","#,
+                r#"    "x\\\"],","#,
+                r#"    "界","#,
+                "]"
+            ]
+        );
+        assert_eq!(
+            fit_debug_groups("[']', '\\'', ',']", 10),
+            ["[", "    ']',", "    '\\'',", "    ',',", "]"]
+        );
+        assert_eq!(fit_debug_groups("[broken)", 4), ["[broken)"]);
+        assert_eq!(
+            fit_debug_groups("custom\n  lines", 4),
+            ["custom", "  lines"]
+        );
+    }
+
+    #[test]
+    fn explicit_compact_and_alternate_debug_still_use_the_requested_formatter() {
+        use std::cell::Cell;
+        struct Counted(Cell<usize>);
+        impl Debug for Counted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                if f.alternate() {
+                    f.write_str("alternate")
+                } else {
+                    f.write_str("[111, 222]")
+                }
+            }
+        }
+        let value = Counted(Cell::new(0));
+        let console = test_console(8);
+        let default = console.export_renderable_text(&Pretty::new(&value));
+        assert_eq!(default, "[\n    111,\n    222,\n]");
+        assert_eq!(value.0.get(), 1);
+        let console = test_console(40);
+        assert_eq!(
+            console.export_renderable_text(&Pretty::new(&value).compact(false)),
+            "alternate"
+        );
+        assert_eq!(
+            console.export_renderable_text(&Pretty::new(&value).compact(true)),
+            "[111, 222]"
+        );
     }
 
     // =========================================================================
