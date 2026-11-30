@@ -235,15 +235,19 @@ impl RichLogger {
         } else {
             Text::new(record.args().to_string())
         };
+        self.highlight_message(&mut message);
+        message
+    }
+
+    fn highlight_message(&self, message: &mut Text) {
         message.set_style(self.console.get_style("log.message"));
         message.tab_size = self.console.tab_size();
-        self.highlighter.highlight(&self.console, &mut message);
+        self.highlighter.highlight(&self.console, message);
 
         if !self.keywords.is_empty() {
             let keywords: Vec<&str> = self.keywords.iter().map(String::as_str).collect();
             message.highlight_words(&keywords, &self.console.get_style("logging.keyword"), false);
         }
-        message
     }
 
     fn format_path(&self, record: &Record<'_>) -> Option<Text> {
@@ -274,6 +278,10 @@ impl RichLogger {
     }
 
     fn format_record(&self, record: &Record<'_>) -> Table {
+        self.format_record_with_message(record, self.format_message(record))
+    }
+
+    fn format_record_with_message(&self, record: &Record<'_>, message: Text) -> Table {
         let options = self.console.options();
         let mut row = Vec::new();
         let mut widths = Vec::new();
@@ -308,7 +316,6 @@ impl RichLogger {
             widths.push(8);
         }
 
-        let message = self.format_message(record);
         let path = self.format_path(record);
         let column_count = row.len() + 1 + usize::from(path.is_some());
         let overhead = widths.iter().fold(column_count - 1, |total, &width| {
@@ -350,6 +357,15 @@ impl RichLogger {
         grid
     }
 
+    fn print_formatted_record(&self, record: &Record<'_>, grid: &Table) {
+        self.console.print_renderable(grid);
+
+        if self.rich_tracebacks && record.level() == Level::Error {
+            let traceback = self.build_traceback_for_record(record);
+            self.console.print_exception(&traceback);
+        }
+    }
+
     fn build_traceback_for_record(&self, record: &Record<'_>) -> Traceback {
         let exception_type = "Error";
         let exception_message = record.args().to_string();
@@ -389,12 +405,7 @@ impl Log for RichLogger {
         }
 
         let grid = self.format_record(record);
-        self.console.print_renderable(&grid);
-
-        if self.rich_tracebacks && record.level() == Level::Error {
-            let traceback = self.build_traceback_for_record(record);
-            self.console.print_exception(&traceback);
-        }
+        self.print_formatted_record(record, &grid);
     }
 
     fn flush(&self) {}
@@ -402,16 +413,26 @@ impl Log for RichLogger {
 
 #[cfg(feature = "tracing")]
 mod tracing_integration {
-    use super::{Console, RichLogger};
-    use log::{Level, Log};
+    use super::{Console, RichLogger, Text, markup};
+    use log::Level;
     use std::fmt::Debug;
     use std::sync::Arc;
 
     use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Level as TracingLevel, Subscriber};
-    use tracing_subscriber::{Layer, layer::Context};
+    use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
     /// Tracing layer that formats events using `RichLogger` styling.
+    ///
+    /// Each event includes its parent spans, from root to leaf, with the latest
+    /// recorded field values: `request{id=42}: query{table=users}: completed`.
+    /// Explicit event parents and events with `parent: None` are respected.
+    /// Only the event message is parsed as markup when enabled on the logger;
+    /// span names and structured fields are always literal text.
+    ///
+    /// Use with a subscriber that supports span lookup, such as
+    /// `tracing_subscriber::registry()`.
     pub struct RichTracingLayer {
         logger: RichLogger,
     }
@@ -449,52 +470,147 @@ mod tracing_integration {
     impl Visit for EventVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             let rendered = format!("{value:?}");
-            let rendered = strip_quotes(&rendered).to_string();
+            self.record_str(field, &rendered);
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
             if field.name() == "message" {
-                self.message = Some(rendered);
+                self.message = Some(value.to_string());
             } else {
-                self.fields.push((field.name().to_string(), rendered));
+                self.fields
+                    .push((field.name().to_string(), value.to_string()));
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct SpanFields {
+        fields: Vec<(String, String)>,
+    }
+
+    impl SpanFields {
+        fn merge(&mut self, updates: Self) {
+            for (name, value) in updates.fields {
+                if let Some((_, stored)) = self.fields.iter_mut().find(|(key, _)| *key == name) {
+                    *stored = value;
+                } else {
+                    self.fields.push((name, value));
+                }
+            }
+        }
+    }
+
+    impl Visit for SpanFields {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            let rendered = format!("{value:?}");
+            self.record_str(field, &rendered);
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.fields
+                .push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    fn store_span_fields<S>(ctx: &Context<'_, S>, id: &Id, fields: SpanFields)
+    where
+        S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+    {
+        if let Some(span) = ctx.span(id) {
+            let mut extensions = span.extensions_mut();
+            if let Some(stored) = extensions.get_mut::<SpanFields>() {
+                // Multiple RichTracingLayer instances may share this registry.
+                stored.merge(fields);
+            } else {
+                extensions.insert(fields);
+            }
+        }
+    }
+
+    fn append_fields(text: &mut Text, fields: &[(String, String)]) {
+        for (index, (name, value)) in fields.iter().enumerate() {
+            if index > 0 {
+                text.append(" ");
+            }
+            text.append(name);
+            text.append("=");
+            text.append(value);
         }
     }
 
     impl<S> Layer<S> for RichTracingLayer
     where
-        S: Subscriber,
+        S: Subscriber + for<'lookup> LookupSpan<'lookup>,
     {
-        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            let mut fields = SpanFields::default();
+            // User Debug implementations may log, so format before locking extensions.
+            attrs.record(&mut fields);
+            store_span_fields(&ctx, id, fields);
+        }
+
+        fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+            let mut fields = SpanFields::default();
+            values.record(&mut fields);
+            store_span_fields(&ctx, id, fields);
+        }
+
+        fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
             let metadata = event.metadata();
+            let level = map_tracing_level(*metadata.level());
+            if level > self.logger.level {
+                return;
+            }
+
             let mut visitor = EventVisitor::default();
             event.record(&mut visitor);
 
-            let mut message = visitor.message.unwrap_or_default();
-            if !visitor.fields.is_empty() {
-                let extra = visitor
-                    .fields
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if message.is_empty() {
-                    message = extra;
-                } else {
-                    message.push(' ');
-                    message.push_str(&extra);
+            let mut message = Text::new("");
+            if let Some(scope) = ctx.event_scope(event) {
+                for span in scope.from_root() {
+                    message.append(span.name());
+                    let extensions = span.extensions();
+                    if let Some(fields) = extensions.get::<SpanFields>()
+                        && !fields.fields.is_empty()
+                    {
+                        message.append("{");
+                        append_fields(&mut message, &fields.fields);
+                        message.append("}");
+                    }
+                    message.append(": ");
                 }
             }
 
-            let message_ref = message.as_str();
-            let args = format_args!("{message_ref}");
+            let event_message = visitor.message.unwrap_or_default();
+            let mut event_text = if self.logger.markup {
+                markup::render_or_plain_with_style_resolver(&event_message, |name| {
+                    self.logger.console.get_style(name)
+                })
+            } else {
+                Text::new(event_message)
+            };
+            if !visitor.fields.is_empty() {
+                if !event_text.plain().is_empty() {
+                    event_text.append(" ");
+                }
+                append_fields(&mut event_text, &visitor.fields);
+            }
+            message.append_text(&event_text);
+
+            let message_plain = message.plain().to_string();
+            let args = format_args!("{message_plain}");
             let record = log::Record::builder()
                 .args(args)
-                .level(map_tracing_level(*metadata.level()))
+                .level(level)
                 .target(metadata.target())
                 .file(metadata.file())
                 .line(metadata.line())
                 .module_path(metadata.module_path())
                 .build();
 
-            self.logger.log(&record);
+            self.logger.highlight_message(&mut message);
+            let grid = self.logger.format_record_with_message(&record, message);
+            self.logger.print_formatted_record(&record, &grid);
         }
     }
 
@@ -508,45 +624,9 @@ mod tracing_integration {
         }
     }
 
-    fn strip_quotes(value: &str) -> &str {
-        if value.len() >= 2 && value.starts_with('\"') && value.ends_with('\"') {
-            &value[1..value.len() - 1]
-        } else {
-            value
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn test_strip_quotes() {
-            assert_eq!(strip_quotes("\"hello\""), "hello");
-            assert_eq!(strip_quotes("plain"), "plain");
-        }
-
-        #[test]
-        fn test_strip_quotes_empty() {
-            assert_eq!(strip_quotes(""), "");
-            assert_eq!(strip_quotes("\"\""), "");
-        }
-
-        #[test]
-        fn test_strip_quotes_single_char() {
-            assert_eq!(strip_quotes("\""), "\"");
-            assert_eq!(strip_quotes("a"), "a");
-        }
-
-        #[test]
-        fn test_strip_quotes_only_start_quote() {
-            assert_eq!(strip_quotes("\"hello"), "\"hello");
-        }
-
-        #[test]
-        fn test_strip_quotes_only_end_quote() {
-            assert_eq!(strip_quotes("hello\""), "hello\"");
-        }
 
         #[test]
         fn test_rich_tracing_layer_new() {

@@ -25,7 +25,7 @@ impl<R: ?Sized> core::fmt::Debug for Constrain<R> {
         f.debug_struct("Constrain")
             .field("width", &self.width)
             .field("child_measurable", &self.measure.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
