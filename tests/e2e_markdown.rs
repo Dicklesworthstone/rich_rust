@@ -9,7 +9,7 @@ mod common;
 
 use common::init_test_logging;
 use rich_rust::prelude::*;
-use rich_rust::renderables::Markdown;
+use rich_rust::renderables::{Markdown, Renderable};
 use rich_rust::style::Attributes;
 use rich_rust::text::JustifyMethod;
 

@@ -1060,7 +1060,8 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 
 **Implemented**
 
-- Markup (`[bold red]text[/]`), styles, colors, hyperlinks
+- Markup (`[bold red]text[/]`), styles, colors, hyperlinks, and ANSI decoding
+- Styled `Text` composition that keeps child hyperlinks and local overrides
 - Tables, panels, rules, trees, columns, padding, alignment
 - Natural Table measurement and measured nested cells for composed layouts
 - Owned/borrowed renderable Tree labels and Columns entries, with multiline layout
@@ -1071,7 +1072,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Logging handler integration (`RichLogger`)
 - HTML/SVG export (`Console::export_html` / `Console::export_svg`)
 - Syntax highlighting (feature `syntax`) (see `FEATURE_PARITY.md` for remaining parity gaps)
-- Markdown rendering (feature `markdown`) (see `FEATURE_PARITY.md` for remaining parity gaps)
+- Markdown rendering with active console themes and explicit style overrides (feature `markdown`)
 - JSON pretty-print (feature `json`) (see `FEATURE_PARITY.md` for remaining parity gaps)
 - Traceback rendering (`Traceback`, `Console::print_exception`) (explicit frames for deterministic tests; optional `Traceback::capture` via feature `backtrace`)
 - Unicode width handling + auto color downgrade

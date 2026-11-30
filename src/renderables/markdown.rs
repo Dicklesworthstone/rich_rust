@@ -47,7 +47,13 @@
 //!
 //! # Customizing Styles
 //!
-//! All element styles can be customized via builder methods:
+//! Printing through a console resolves named styles from its active theme,
+//! including `markdown.paragraph`, `markdown.h1` through `markdown.h6`,
+//! `markdown.h1.border`, `markdown.em`, `markdown.strong`, `markdown.link_url`,
+//! and `markdown.item.bullet`. Table headers use `table.header`. Changing the
+//! console theme also affects previously constructed Markdown documents.
+//! Standalone rendering with `render(width)` uses the built-in standalone
+//! palette. Explicit builder styles take precedence on either rendering path.
 //!
 //! ```rust,ignore
 //! use rich_rust::renderables::markdown::Markdown;
