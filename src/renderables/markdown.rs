@@ -112,7 +112,8 @@
 //!
 //! # Known Limitations
 //!
-//! - **Images**: Rendered as an emoji + alt text. With `hyperlinks=true`, the alt text is an OSC8 hyperlink.
+//! - **Images**: Rendered as an emoji and alt text, falling back to the filename.
+//!   A linked image opens its enclosing link; a standalone image opens its source.
 //! - **HTML**: Inline HTML is ignored
 //! - **Footnotes**: References and definitions are numbered in first-reference order, with hanging indents
 //! - **Task lists**: GitHub-style task lists (`- [ ]` / `- [x]`) render as checkboxes
@@ -128,6 +129,7 @@ use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::{Style, StyleStack};
 use crate::text::{JustifyMethod, Text};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -137,8 +139,7 @@ use crate::renderables::Syntax;
 /// A markdown document that can be rendered to the terminal.
 #[derive(Debug, Clone)]
 pub struct Markdown {
-    /// The markdown source text.
-    source: String,
+    document: Arc<MarkdownDocument>,
     /// Style for H1 headings.
     h1_style: Option<Style>,
     /// Style for H2 headings.
@@ -181,10 +182,61 @@ pub struct Markdown {
     justify: JustifyMethod,
 }
 
+/// Parsed content is independent of the theme and viewport. Cloning or
+/// resizing a Markdown renderable reuses the same immutable document.
+#[derive(Debug)]
+struct MarkdownDocument {
+    source: String,
+    events: Vec<Event<'static>>,
+    footnotes: BTreeMap<String, usize>,
+}
+
+impl MarkdownDocument {
+    fn parse(source: String) -> Self {
+        let options = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_TASKLISTS;
+        let mut events = Vec::new();
+        let mut footnotes = BTreeMap::new();
+        let mut definitions = Vec::new();
+        for event in Parser::new_ext(&source, options) {
+            match &event {
+                Event::FootnoteReference(label) => {
+                    let next = footnotes.len() + 1;
+                    footnotes.entry(label.to_string()).or_insert(next);
+                }
+                Event::Start(Tag::FootnoteDefinition(label)) => definitions.push(label.to_string()),
+                _ => {}
+            }
+            events.push(event.into_static());
+        }
+        // A definition may precede its first reference. Unreferenced notes
+        // take the remaining numbers in definition order.
+        for label in definitions {
+            let next = footnotes.len() + 1;
+            footnotes.entry(label).or_insert(next);
+        }
+        Self {
+            source,
+            events,
+            footnotes,
+        }
+    }
+}
+
 impl Default for Markdown {
     fn default() -> Self {
+        Self::new(String::new())
+    }
+}
+
+impl Markdown {
+    /// Parse a document once for reuse across console themes and viewport sizes.
+    #[must_use]
+    pub fn new(source: impl Into<String>) -> Self {
         Self {
-            source: String::new(),
+            document: Arc::new(MarkdownDocument::parse(source.into())),
             h1_style: None,
             h2_style: None,
             h3_style: None,
@@ -206,17 +258,6 @@ impl Default for Markdown {
             list_indent: 2,
             hyperlinks: true,
             justify: JustifyMethod::Left,
-        }
-    }
-}
-
-impl Markdown {
-    /// Create a new Markdown document.
-    #[must_use]
-    pub fn new(source: impl Into<String>) -> Self {
-        Self {
-            source: source.into(),
-            ..Default::default()
         }
     }
 
@@ -448,38 +489,15 @@ impl Markdown {
         let mut code_block_use_syntax = false;
         let mut code_block_style_pushed = false;
         let mut current_link_url = String::new();
-        let mut image_style_pushed = false;
+        let mut images = Vec::new();
         let mut prose_start = None;
         let mut heading_start = None;
 
         // Table state
         let mut table: Option<Table> = None;
-        let mut table_alignments = Vec::new();
+        let mut table_alignments: &[Alignment] = &[];
         let mut current_row = Vec::new();
         let mut cell_start = 0;
-
-        let options = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_TASKLISTS;
-
-        // Footnote definitions may appear before or after references. Assign
-        // numbers by first reference, then number unreferenced definitions in
-        // document order, so forward references and repeated references agree.
-        let mut footnotes: BTreeMap<String, usize> = BTreeMap::new();
-        for event in Parser::new_ext(&self.source, options) {
-            if let Event::FootnoteReference(label) = event {
-                let next = footnotes.len() + 1;
-                footnotes.entry(label.to_string()).or_insert(next);
-            }
-        }
-        for event in Parser::new_ext(&self.source, options) {
-            if let Event::Start(Tag::FootnoteDefinition(label)) = event {
-                let next = footnotes.len() + 1;
-                footnotes.entry(label.to_string()).or_insert(next);
-            }
-        }
-        let parser = Parser::new_ext(&self.source, options);
 
         let combined_style = |stack: &StyleStack| -> Option<Style> {
             (!stack.current().is_null()).then(|| stack.current().clone())
@@ -501,12 +519,12 @@ impl Markdown {
             };
         }
 
-        for event in parser {
+        for event in &self.document.events {
             if max_width > 0 {
                 let inline = !in_code_block
                     && heading_start.is_none()
                     && table.is_none()
-                    && is_prose_event(&event);
+                    && is_prose_event(event);
                 if inline && prose_start.is_none() {
                     ensure_prefix!(segments);
                     prose_start = Some(segments.len());
@@ -529,7 +547,7 @@ impl Markdown {
                             if !segments.is_empty() {
                                 finish_line(&mut segments);
                             }
-                            let number = footnotes.get(label.as_ref()).copied().unwrap_or(0);
+                            let number = self.document.footnotes[label.as_ref()];
                             containers.push(MarkdownContainer::Item {
                                 marker: format!("[{number}] "),
                                 marker_style: None,
@@ -634,7 +652,7 @@ impl Markdown {
                                 code_block_style_pushed = true;
                             }
                         }
-                        Tag::Link { dest_url, .. } => {
+                        Tag::Link { dest_url, .. } if images.is_empty() => {
                             current_link_url = dest_url.to_string();
                             if self.hyperlinks {
                                 style_stack.push(link_style.clone().link(current_link_url.clone()));
@@ -643,14 +661,19 @@ impl Markdown {
                             }
                         }
                         Tag::Image { dest_url, .. } => {
-                            // Python Rich renders images as an emoji + alt text, optionally linked.
                             ensure_prefix!(segments);
-                            segments.push(Segment::new("🌆 ", None));
-                            image_style_pushed = false;
-                            if self.hyperlinks {
-                                style_stack.push(Style::new().link(dest_url.to_string()));
-                                image_style_pushed = true;
+                            if images.is_empty() {
+                                segments.push(Segment::new("🌆 ", None));
                             }
+                            // A linked badge opens its enclosing page. Nested markup
+                            // contributes alt text without replacing that destination.
+                            let push_link = self.hyperlinks
+                                && style_stack.current().link.is_none()
+                                && !dest_url.is_empty();
+                            if push_link {
+                                style_stack.push(Style::new().link(dest_url.to_string()));
+                            }
+                            images.push((segments.len(), dest_url, push_link));
                         }
                         Tag::BlockQuote(_) => {
                             if !segments.is_empty() {
@@ -745,7 +768,7 @@ impl Markdown {
                                 let width = container_content_width(max_width, &containers);
                                 append_container_block(
                                     &mut segments,
-                                    render_heading(heading, level, width, console),
+                                    render_heading(heading, *level, width, console),
                                     &mut containers,
                                     &quote_style,
                                     max_width,
@@ -841,7 +864,7 @@ impl Markdown {
                                 code_block_language.clear();
                             }
                         }
-                        TagEnd::Link => {
+                        TagEnd::Link if images.is_empty() => {
                             style_stack.pop();
                             if !self.hyperlinks && !current_link_url.is_empty() {
                                 let outer_style = combined_style(&style_stack);
@@ -855,10 +878,21 @@ impl Markdown {
                             current_link_url.clear();
                         }
                         TagEnd::Image => {
-                            if image_style_pushed {
-                                style_stack.pop();
+                            if let Some((start, destination, pushed)) = images.pop() {
+                                if start == segments.len()
+                                    && let Some(filename) =
+                                        destination.trim_end_matches('/').rsplit('/').next()
+                                    && !filename.is_empty()
+                                {
+                                    segments.push(Segment::new(
+                                        filename.to_owned(),
+                                        combined_style(&style_stack),
+                                    ));
+                                }
+                                if pushed {
+                                    style_stack.pop();
+                                }
                             }
-                            image_style_pushed = false;
                         }
                         TagEnd::BlockQuote(_) => {
                             containers.pop();
@@ -899,7 +933,7 @@ impl Markdown {
                         TagEnd::TableHead => {
                             if let Some(table) = &mut table {
                                 for (header, alignment) in
-                                    current_row.drain(..).zip(&table_alignments)
+                                    current_row.drain(..).zip(table_alignments)
                                 {
                                     let justify = match alignment {
                                         Alignment::Center => JustifyMethod::Center,
@@ -923,22 +957,22 @@ impl Markdown {
                 }
                 Event::FootnoteReference(label) => {
                     ensure_prefix!(segments);
-                    let number = footnotes.get(label.as_ref()).copied().unwrap_or(0);
+                    let number = self.document.footnotes[label.as_ref()];
                     let style = style_stack.current().combine(&link_style);
                     segments.push(Segment::new(format!("[{number}]"), Some(style)));
                 }
                 Event::Text(text) => {
                     if in_code_block {
-                        code_block_text.push_str(&text);
+                        code_block_text.push_str(text);
                     } else {
                         ensure_prefix!(segments);
-                        segments.push(Segment::new(text.to_string(), combined_style(&style_stack)));
+                        segments.push(Segment::new(text.as_ref(), combined_style(&style_stack)));
                     }
                 }
                 Event::Code(code) => {
                     ensure_prefix!(segments);
                     segments.extend(self.render_inline_code(
-                        &code,
+                        code,
                         style_stack.current().combine(&resolve(
                             "markdown.code",
                             self.code_style.as_ref(),
@@ -975,8 +1009,8 @@ impl Markdown {
                 Event::TaskListMarker(checked) => {
                     // Render checkbox for task list items
                     // This event comes right after Start(Tag::Item), so the bullet is already rendered
-                    let checkbox = if checked { "☑ " } else { "☐ " };
-                    let style = if checked {
+                    let checkbox = if *checked { "☑ " } else { "☐ " };
+                    let style = if *checked {
                         Style::new().color_str("green").unwrap_or_default()
                     } else {
                         Style::new().color_str("bright_black").unwrap_or_default()
@@ -1040,7 +1074,7 @@ impl Markdown {
     /// Get the source markdown text.
     #[must_use]
     pub fn source(&self) -> &str {
-        &self.source
+        &self.document.source
     }
 }
 
@@ -1727,6 +1761,70 @@ mod tests {
     }
 
     #[test]
+    fn linked_badges_use_the_page_destination_and_fallback_filename() {
+        let md = Markdown::new(
+            "| Build | Icon |\n|---|---|\n| [![](img/passing.svg)](builds) | ![](img/logo.svg/) |",
+        );
+        let segments = md.render(40);
+        for (label, url) in [("passing.svg", "builds"), ("logo.svg", "img/logo.svg/")] {
+            let linked: String = segments
+                .iter()
+                .filter(|s| s.style.as_ref().and_then(|style| style.link.as_deref()) == Some(url))
+                .map(|s| s.text.trim())
+                .collect();
+            assert_eq!(linked, label);
+        }
+
+        let plain = md.hyperlinks(false);
+        let segments = plain.render(0);
+        let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert!(text.contains("🌆 passing.svg (builds)"));
+        assert!(text.contains("🌆 logo.svg"));
+        assert!(
+            segments
+                .iter()
+                .all(|s| s.style.as_ref().is_none_or(|style| style.link.is_none()))
+        );
+    }
+
+    #[test]
+    fn nested_image_descriptions_preserve_the_outer_link_and_restore_styles() {
+        let md = Markdown::new(
+            "![**start** ![inner](i) [label](other) end](outer) after [next](next-url)",
+        );
+        let segments = md.render(0);
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, "🌆 start inner label end after next");
+        let linked: String = segments
+            .iter()
+            .filter(|s| s.style.as_ref().and_then(|style| style.link.as_deref()) == Some("outer"))
+            .map(|s| s.text.as_ref())
+            .collect();
+        assert_eq!(linked, "start inner label end");
+        let start = segments.iter().find(|s| s.text == "start").unwrap();
+        assert!(
+            start
+                .style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD)
+        );
+        let after = segments.iter().find(|s| s.text.contains("after")).unwrap();
+        assert!(
+            after
+                .style
+                .as_ref()
+                .is_none_or(|style| style.link.is_none())
+        );
+        let next = segments.iter().find(|s| s.text == "next").unwrap();
+        assert_eq!(
+            next.style.as_ref().unwrap().link.as_deref(),
+            Some("next-url")
+        );
+    }
+
+    #[test]
     fn prose_wraps_at_words_across_inline_styles_and_preserves_links() {
         let md = Markdown::new("alpha [**beta gamma**](https://example.org)  \ndelta");
         let segments = md.render(10);
@@ -1853,6 +1951,30 @@ mod tests {
                 .count()
                 >= 2
         );
+    }
+
+    #[test]
+    fn cloned_document_reflows_and_restyles_the_same_parsed_content() {
+        let source = "[details](docs) about a footnote[^n].\n\n[^n]: a note";
+        let md = Markdown::new(source);
+        let printable = md.clone().hyperlinks(false);
+        assert!(Arc::ptr_eq(&md.document, &printable.document));
+        assert_eq!(printable.source(), source);
+
+        let narrow = md.render(14);
+        let label = narrow.iter().find(|seg| seg.text == "details").unwrap();
+        assert_eq!(label.style.as_ref().unwrap().link.as_deref(), Some("docs"));
+        let narrow_text: String = narrow.iter().map(|s| s.text.as_ref()).collect();
+        assert!(narrow_text.lines().all(|line| cells::cell_len(line) == 14));
+        assert!(narrow_text.contains("[1] a note"));
+        let wide = printable.render(60);
+        let wide_text: String = wide.iter().map(|s| s.text.as_ref()).collect();
+        assert!(wide_text.contains("details (docs) about a footnote[1]."));
+        assert!(
+            wide.iter()
+                .all(|seg| seg.style.as_ref().is_none_or(|style| style.link.is_none()))
+        );
+        assert_eq!(md.render(14), narrow);
     }
 
     #[test]
