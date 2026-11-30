@@ -1195,12 +1195,10 @@ impl Console {
                     if let Some(text) = run.take() {
                         segments.extend(self.render_text_segments(&text, &render_options, end));
                     }
-                    segments.extend(
-                        block
-                            .render(self, &render_options)
-                            .into_iter()
-                            .map(Segment::into_owned),
-                    );
+                    segments.extend(Self::justify_print_block(
+                        block.render(self, &render_options),
+                        &render_options,
+                    ));
                     continue;
                 }
             };
@@ -1218,6 +1216,62 @@ impl Console {
             segments.extend(self.render_text_segments(&text, &render_options, end));
         }
         Self::finish_print_segments(segments, render_options.max_width, options)
+    }
+
+    /// Place all lines of a child at a common offset. Cursor-moving controls
+    /// have no rectangular geometry and must pass through in their original order.
+    fn justify_print_block(
+        block: Vec<Segment<'_>>,
+        options: &ConsoleOptions,
+    ) -> Vec<Segment<'static>> {
+        let Some(justify @ (JustifyMethod::Left | JustifyMethod::Center | JustifyMethod::Right)) =
+            options.justify
+        else {
+            return block.into_iter().map(Segment::into_owned).collect();
+        };
+        if block.iter().any(Segment::is_control) {
+            return block.into_iter().map(Segment::into_owned).collect();
+        }
+
+        // split_lines discards the newline segment's style. Retain each
+        // original terminator, including its absence on an unterminated block.
+        let endings: Vec<_> = block
+            .iter()
+            .flat_map(|seg| seg.text.matches('\n').map(move |_| seg.style.clone()))
+            .collect();
+        let lines = crate::segment::split_lines(block.into_iter());
+        let block_width = lines
+            .iter()
+            .map(|line| crate::segment::line_length(line))
+            .max()
+            .unwrap_or(0);
+        let spare = options.max_width.saturating_sub(block_width);
+        let left = match justify {
+            JustifyMethod::Center => spare / 2,
+            JustifyMethod::Right => spare,
+            _ => 0,
+        };
+        let mut result = Vec::new();
+        let mut endings = endings.into_iter();
+        for line in lines {
+            let ending = endings.next();
+            if line.is_empty() && ending.is_none() {
+                break;
+            }
+            let right =
+                (options.max_width - left).saturating_sub(crate::segment::line_length(&line));
+            if left > 0 {
+                result.push(Segment::plain(" ".repeat(left)));
+            }
+            result.extend(line.into_iter().map(Segment::into_owned));
+            if right > 0 {
+                result.push(Segment::plain(" ".repeat(right)));
+            }
+            if let Some(style) = ending {
+                result.push(Segment::new("\n", style));
+            }
+        }
+        result
     }
 
     fn finish_print_segments(
@@ -3416,7 +3470,9 @@ mod tests {
         assert_eq!(linked, "cd");
         assert!(segments.iter().any(|s| {
             s.text == "ab"
-                && s.style.as_ref().is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+                && s.style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
         }));
     }
 
@@ -3463,7 +3519,10 @@ mod tests {
     fn print_items_matches_rich_mixed_rule_with_custom_end() {
         let console = Console::builder().width(8).force_terminal(false).build();
         let rule = Rule::new().character("-");
-        let options = PrintOptions::new().with_width(5).with_sep("|").with_end("!");
+        let options = PrintOptions::new()
+            .with_width(5)
+            .with_sep("|")
+            .with_end("!");
         let mut output = Vec::new();
         console
             .print_items_to(
@@ -3493,6 +3552,49 @@ mod tests {
             .print_items_to(&mut io::Cursor::new([0_u8; 0]), &["x".into()], &options)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn print_items_justifies_multiline_blocks_as_a_unit() {
+        struct Ragged;
+        impl Renderable for Ragged {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                vec![Segment::styled("AB\nC\n", Style::new().bold())]
+            }
+        }
+        let console = Console::builder().width(8).force_terminal(false).build();
+        // A two-cell block in eight columns, using Rich 13.9.4's Align geometry.
+        for (justify, expected) in [
+            (JustifyMethod::Left, "AB      \nC       \n"),
+            (JustifyMethod::Center, "   AB   \n   C    \n"),
+            (JustifyMethod::Right, "      AB\n      C \n"),
+        ] {
+            let mut out = Vec::new();
+            console.begin_capture();
+            console
+                .print_items_to(
+                    &mut out,
+                    &[PrintItem::Renderable(&Ragged)],
+                    &PrintOptions::new().with_justify(justify),
+                )
+                .unwrap();
+            assert_eq!(out, expected.as_bytes());
+            let styled: String = console
+                .end_capture()
+                .iter()
+                .filter(|segment| segment.style.as_ref() == Some(&Style::new().bold()))
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(styled, "AB\nC\n");
+        }
+
+        let mut options = console.options();
+        options.justify = Some(JustifyMethod::Right);
+        let unterminated = Console::justify_print_block(vec![Segment::plain("界")], &options);
+        assert_eq!(Console::segments_to_plain(&unterminated), "      界");
+        let control = Segment::control(vec![ControlCode::new(ControlType::CarriageReturn)]);
+        let block = vec![control, Segment::plain("x")];
+        assert_eq!(Console::justify_print_block(block.clone(), &options), block);
     }
 
     #[test]
