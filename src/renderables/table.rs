@@ -67,6 +67,7 @@ use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length};
 use crate::style::Style;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
+use std::borrow::{Borrow, Cow};
 use std::cell::OnceCell;
 use std::fmt;
 use std::sync::Arc;
@@ -87,11 +88,11 @@ pub enum VerticalAlign {
 
 /// Column definition for a table.
 #[derive(Debug, Clone)]
-pub struct Column {
-    /// Header text.
-    pub header: Text,
-    /// Footer text.
-    pub footer: Text,
+pub struct Column<T = Text> {
+    /// Header cell.
+    pub header: T,
+    /// Footer cell.
+    pub footer: T,
     /// Style for header.
     pub header_style: Style,
     /// Style for footer.
@@ -118,9 +119,15 @@ pub struct Column {
 
 impl Default for Column {
     fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl<T> Column<T> {
+    fn with_labels(header: T, footer: T) -> Self {
         Self {
-            header: Text::new(""),
-            footer: Text::new(""),
+            header,
+            footer,
             header_style: Style::new(),
             footer_style: Style::new(),
             style: Style::new(),
@@ -140,15 +147,24 @@ impl Column {
     /// Create a new column with a header.
     #[must_use]
     pub fn new(header: impl Into<Text>) -> Self {
-        Self {
-            header: header.into(),
-            ..Self::default()
-        }
+        Self::with_labels(header.into(), Text::new(""))
     }
+}
 
+impl Column<TableEntry> {
+    /// Create a column with rich header and footer cells. Their contents
+    /// participate in layout only while the corresponding row is visible.
+    /// Use [`TableEntry::measurable`] for children with a natural width.
+    #[must_use]
+    pub fn from_entries(header: impl Into<TableEntry>, footer: impl Into<TableEntry>) -> Self {
+        Self::with_labels(header.into(), footer.into())
+    }
+}
+
+impl<T> Column<T> {
     /// Set the footer.
     #[must_use]
-    pub fn footer(mut self, footer: impl Into<Text>) -> Self {
+    pub fn footer(mut self, footer: impl Into<T>) -> Self {
         self.footer = footer.into();
         self
     }
@@ -233,6 +249,26 @@ impl Column {
     pub fn no_wrap(mut self) -> Self {
         self.no_wrap = true;
         self
+    }
+}
+
+impl From<Column> for Column<TableEntry> {
+    fn from(column: Column) -> Self {
+        Self {
+            header: column.header.into(),
+            footer: column.footer.into(),
+            header_style: column.header_style,
+            footer_style: column.footer_style,
+            style: column.style,
+            justify: column.justify,
+            vertical: column.vertical,
+            overflow: column.overflow,
+            width: column.width,
+            min_width: column.min_width,
+            max_width: column.max_width,
+            ratio: column.ratio,
+            no_wrap: column.no_wrap,
+        }
     }
 }
 
@@ -430,7 +466,7 @@ impl From<Vec<Cell>> for Row {
 #[derive(Debug, Clone)]
 pub struct Table {
     /// Column definitions.
-    columns: Vec<Column>,
+    columns: Vec<Column<TableEntry>>,
     /// Data rows.
     rows: Vec<Row<TableEntry>>,
     /// Table title.
@@ -542,25 +578,38 @@ impl Table {
 
     /// Add a column to the table.
     pub fn add_column(&mut self, column: Column) {
+        self.add_column_entries(column.into());
+    }
+
+    /// Add a column with text or nested renderables in its header and footer.
+    pub fn add_column_entries(&mut self, column: Column<TableEntry>) {
         self.columns.push(column);
     }
 
     /// Add multiple columns to the table.
     pub fn add_columns(&mut self, columns: impl IntoIterator<Item = Column>) {
-        self.columns.extend(columns);
+        self.columns
+            .extend(columns.into_iter().map(Column::<TableEntry>::from));
     }
 
     /// Add a column (builder pattern).
     #[must_use]
     pub fn with_column(mut self, column: Column) -> Self {
-        self.columns.push(column);
+        self.add_column(column);
+        self
+    }
+
+    /// Add a column with renderable header or footer cells (builder pattern).
+    #[must_use]
+    pub fn with_column_entries(mut self, column: Column<TableEntry>) -> Self {
+        self.add_column_entries(column);
         self
     }
 
     /// Add multiple columns (builder pattern).
     #[must_use]
     pub fn with_columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
-        self.columns.extend(columns);
+        self.add_columns(columns);
         self
     }
 
@@ -576,7 +625,8 @@ impl Table {
     /// Add a row of text and renderables with its own style and section boundary.
     pub fn add_row_entries(&mut self, row: Row<TableEntry>) {
         if row.cells.len() > self.columns.len() {
-            self.columns.resize_with(row.cells.len(), Column::default);
+            self.columns
+                .resize_with(row.cells.len(), || Column::from_entries("", ""));
         }
         self.rows.push(row);
     }
@@ -854,15 +904,15 @@ impl Table {
             return (Measurement::exact(width), false);
         }
         let mut size = Measurement::zero();
-        if self.show_header {
-            size = text_size(&column.header);
-        }
-        if self.show_footer {
-            size = size.union(&text_size(&column.footer));
-        }
         let mut flexible = false;
         let budget = available.min(column.max_width.unwrap_or(usize::MAX));
-        for entry in self.rows.iter().filter_map(|row| row.cells.get(index)) {
+        let entries = self
+            .show_header
+            .then_some(&column.header)
+            .into_iter()
+            .chain(self.rows.iter().filter_map(|row| row.cells.get(index)))
+            .chain(self.show_footer.then_some(&column.footer));
+        for entry in entries {
             let cell = match entry {
                 TableEntry::Text(cell) => text_size(&cell.content),
                 TableEntry::Measurable(child) => child_size(child.as_ref(), budget),
@@ -1206,6 +1256,27 @@ impl Table {
         text
     }
 
+    /// Keep text borrowed and render nested entries only after allocating their column.
+    fn resolve_cells<'a>(
+        entries: impl Iterator<Item = Option<&'a TableEntry>>,
+        widths: &[usize],
+        render_child: &impl Fn(&dyn Renderable, usize) -> Text,
+    ) -> (Vec<Cow<'a, Text>>, Vec<Option<Style>>) {
+        entries
+            .zip(widths)
+            .map(|(entry, &width)| match entry {
+                Some(TableEntry::Text(cell)) => (Cow::Borrowed(&cell.content), cell.style.clone()),
+                Some(TableEntry::Renderable(child)) => {
+                    (Cow::Owned(render_child(child.as_ref(), width)), None)
+                }
+                Some(TableEntry::Measurable(child)) => {
+                    (Cow::Owned(render_child(child.as_ref(), width)), None)
+                }
+                None => (Cow::Owned(Text::new("")), None),
+            })
+            .unzip()
+    }
+
     fn render_with(
         &self,
         max_width: usize,
@@ -1244,7 +1315,7 @@ impl Table {
         // Title
         if let Some(title) = &self.title {
             let total_width = self.total_row_width(&widths).min(render_width);
-            segments.extend(self.render_title_or_caption(
+            segments.extend(Self::render_title_or_caption(
                 title,
                 total_width,
                 &self.title_style,
@@ -1264,9 +1335,12 @@ impl Table {
 
         // Header
         if self.show_header && !self.columns.is_empty() {
-            let header_cells: Vec<&Text> = self.columns.iter().map(|c| &c.header).collect();
+            let (header_cells, header_overrides) = Self::resolve_cells(
+                self.columns.iter().map(|c| Some(&c.header)),
+                &widths,
+                &render_child,
+            );
             let header_styles: Vec<&Style> = self.columns.iter().map(|c| &c.header_style).collect();
-            let header_overrides: Vec<Option<Style>> = vec![None; self.columns.len()];
             if self.padding.1 > 0 {
                 segments.extend(self.render_leading_lines(
                     box_chars,
@@ -1329,29 +1403,11 @@ impl Table {
             };
 
             // Pad cells to match column count
-            let mut cells: Vec<Text> = Vec::with_capacity(self.columns.len());
-            let mut overrides: Vec<Option<Style>> = Vec::with_capacity(self.columns.len());
-            for (i, &width) in widths.iter().enumerate() {
-                match row.cells.get(i) {
-                    Some(TableEntry::Text(cell)) => {
-                        cells.push(cell.content.clone());
-                        overrides.push(cell.style.clone());
-                    }
-                    Some(TableEntry::Renderable(child)) => {
-                        cells.push(render_child(child.as_ref(), width));
-                        overrides.push(None);
-                    }
-                    Some(TableEntry::Measurable(child)) => {
-                        cells.push(render_child(child.as_ref(), width));
-                        overrides.push(None);
-                    }
-                    None => {
-                        cells.push(Text::new(""));
-                        overrides.push(None);
-                    }
-                }
-            }
-            let cell_refs: Vec<&Text> = cells.iter().collect();
+            let (cells, overrides) = Self::resolve_cells(
+                (0..widths.len()).map(|index| row.cells.get(index)),
+                &widths,
+                &render_child,
+            );
 
             let col_styles: Vec<&Style> = self.columns.iter().map(|c| &c.style).collect();
             if self.padding.1 > 0 {
@@ -1368,7 +1424,7 @@ impl Table {
             segments.extend(self.render_row_content(
                 box_chars,
                 &widths,
-                &cell_refs,
+                &cells,
                 &col_styles,
                 row_style,
                 &overrides,
@@ -1423,9 +1479,12 @@ impl Table {
                 segments.push(Segment::line());
             }
 
-            let footer_cells: Vec<&Text> = self.columns.iter().map(|c| &c.footer).collect();
+            let (footer_cells, footer_overrides) = Self::resolve_cells(
+                self.columns.iter().map(|c| Some(&c.footer)),
+                &widths,
+                &render_child,
+            );
             let footer_styles: Vec<&Style> = self.columns.iter().map(|c| &c.footer_style).collect();
-            let footer_overrides: Vec<Option<Style>> = vec![None; self.columns.len()];
             if self.padding.1 > 0 {
                 segments.extend(self.render_leading_lines(
                     box_chars,
@@ -1472,7 +1531,7 @@ impl Table {
         // Caption
         if let Some(caption) = &self.caption {
             let total_width = self.total_row_width(&widths).min(render_width);
-            segments.extend(self.render_title_or_caption(
+            segments.extend(Self::render_title_or_caption(
                 caption,
                 total_width,
                 &self.caption_style,
@@ -1561,7 +1620,7 @@ impl Table {
         &self,
         box_chars: Option<&BoxChars>,
         widths: &[usize],
-        cells: &[&Text],
+        cells: &[impl Borrow<Text>],
         cell_styles: &[&Style],
         row_style: &Style,
         cell_overrides: &[Option<Style>],
@@ -1583,7 +1642,8 @@ impl Table {
         let mut row_cells_lines: Vec<Vec<Vec<Segment<'static>>>> = Vec::with_capacity(widths.len());
         let mut max_height = 0;
 
-        for (i, (&width, &cell)) in widths.iter().zip(cells.iter()).enumerate() {
+        for (i, (&width, cell)) in widths.iter().zip(cells.iter()).enumerate() {
+            let cell = cell.borrow();
             let cell_style = cell_styles.get(i).copied().unwrap_or(&self.style);
             let override_style = cell_overrides.get(i).and_then(|style| style.as_ref());
 
@@ -1653,7 +1713,7 @@ impl Table {
                     combined_style = combined_style.combine(override_style);
                 }
                 // Also combine with base cell style for consistency (background color)
-                combined_style = combined_style.combine(cells[i].style());
+                combined_style = combined_style.combine(cells[i].borrow().style());
 
                 // Left padding
                 let (pad_left, pad_right) = self.column_padding(i, widths.len());
@@ -1731,14 +1791,12 @@ impl Table {
         }
 
         let empty_cells: Vec<Text> = (0..widths.len()).map(|_| Text::new("")).collect();
-        let cell_refs: Vec<&Text> = empty_cells.iter().collect();
-
         let mut segments = Vec::new();
         for _ in 0..count {
             segments.extend(self.render_row_content(
                 box_chars,
                 widths,
-                &cell_refs,
+                &empty_cells,
                 cell_styles,
                 row_style,
                 cell_overrides,
@@ -1751,7 +1809,6 @@ impl Table {
 
     /// Render title or caption.
     fn render_title_or_caption(
-        &self,
         text: &Text,
         width: usize,
         style: &Style,
@@ -1761,57 +1818,29 @@ impl Table {
             return Vec::new();
         }
 
-        let mut content_text = text.clone();
-        if content_text.cell_len() > width {
-            content_text.truncate(width, OverflowMethod::Crop, false);
-        }
-        if content_text.cell_len() < width {
-            content_text.pad(width, justify);
-            content_text.set_style(style.clone());
-        }
-
+        let mut annotation = text.clone();
+        annotation.set_style(style.combine(text.style()));
+        annotation.justify = justify;
         let mut segments = Vec::new();
-
-        let mut content_segments = content_text
-            .render("")
-            .into_iter()
-            .map(super::super::segment::Segment::into_owned)
-            .collect::<Vec<_>>();
-        for segment in &mut content_segments {
-            if !segment.is_control() {
-                segment.style = Some(match segment.style.take() {
-                    Some(existing) => style.combine(&existing),
-                    None => style.clone(),
-                });
+        for (index, mut line) in annotation.wrap(width).into_iter().enumerate() {
+            if index != 0 {
+                segments.push(Segment::line());
             }
-        }
-        let mut remaining = width;
-        let mut trimmed_segments = Vec::new();
-        for segment in content_segments {
-            if segment.is_control() {
-                trimmed_segments.push(segment);
-                continue;
-            }
-
-            if remaining == 0 {
-                break;
-            }
-
-            let seg_width = segment.cell_length();
-            if seg_width <= remaining {
-                remaining = remaining.saturating_sub(seg_width);
-                trimmed_segments.push(segment);
-            } else {
-                let (left, _right) = segment.split_at_cell(remaining);
-                if !left.is_empty() {
-                    trimmed_segments.push(left);
+            // A space at a soft wrap must not shift centered or right-aligned text.
+            if matches!(justify, JustifyMethod::Center | JustifyMethod::Right) {
+                let end = line.plain().trim_end();
+                if end.len() < line.plain().len() {
+                    line = line.slice(0, end.chars().count());
                 }
-                break;
             }
+            let overflow = match annotation.overflow {
+                OverflowMethod::Ignore => OverflowMethod::Crop,
+                overflow => overflow,
+            };
+            line.truncate(width, overflow, false);
+            line.pad(width, justify);
+            segments.extend(line.render("").into_iter().map(Segment::into_owned));
         }
-
-        segments.extend(trimmed_segments);
-
         segments
     }
 
@@ -2425,6 +2454,56 @@ mod tests {
     }
 
     #[test]
+    fn multiline_annotations_fit_each_line_and_preserve_title_styles() {
+        let mut title = Text::styled("one two three\n界", Style::new().italic());
+        title.stylize(8, 13, Style::new().link("https://example.com/title"));
+        let table = Table::grid()
+            .with_column(Column::default().width(8))
+            .with_row_cells(["body"])
+            .title(title)
+            .title_style(Style::new().bold())
+            .title_justify(JustifyMethod::Right)
+            .caption("A\n\nB")
+            .caption_justify(JustifyMethod::Center);
+        // Rich 13.9.4 Table.grid with width=8, a right title and centered caption.
+        assert_eq!(
+            table.render_plain(20),
+            " one two\n   three\n      界\nbody    \n   A    \n        \n   B    \n"
+        );
+        assert!(table.render(20).iter().any(|segment| {
+            segment.text == "three"
+                && segment.style.as_ref().is_some_and(|style| {
+                    style
+                        .attributes
+                        .contains(Attributes::ITALIC | Attributes::BOLD)
+                        && style.link.as_deref() == Some("https://example.com/title")
+                })
+        }));
+    }
+
+    #[test]
+    fn annotations_respect_no_wrap_and_refit_on_resize() {
+        let mut caption = Text::new("long caption\nend");
+        caption.no_wrap = true;
+        caption.overflow = OverflowMethod::Ignore;
+        let table = Table::grid()
+            .with_column(Column::default().width(5))
+            .with_row_cells(["x"])
+            .title("alpha beta gamma")
+            .title_justify(JustifyMethod::Left)
+            .caption(caption)
+            .caption_justify(JustifyMethod::Left);
+        assert_eq!(
+            table.render_plain(5),
+            "alpha\nbeta \ngamma\nx    \nlong \nend  \n"
+        );
+        for width in [1, 3, 5] {
+            let plain = table.render_plain(width);
+            assert!(plain.lines().all(|line| cell_len(line) == width));
+        }
+    }
+
+    #[test]
     fn table_measurement_combines_natural_text_widths_and_tab_stops() {
         let console = Console::builder().width(40).build();
         let table = Table::grid().with_row_cells(["alpha beta", "xyz"]);
@@ -2578,6 +2657,90 @@ mod tests {
         let output = panels.render_plain(80);
         assert_eq!(output, "╭────╮ status\n│ OK │       \n╰────╯       \n");
         assert_eq!(console.measure(&panels, None), Measurement::exact(13));
+    }
+
+    #[test]
+    fn nested_tables_in_header_and_footer_match_python_rich() {
+        let header = Table::grid()
+            .with_row_cells(["日", "x"])
+            .with_row_cells(["a", "y"]);
+        let footer = Table::grid().with_row_cells(["end"]);
+        let table = Table::grid()
+            .show_header(true)
+            .show_footer(true)
+            .with_column_entries(Column::from_entries(
+                TableEntry::measurable(header),
+                TableEntry::measurable(footer),
+            ))
+            .with_row_cells(["1"]);
+
+        // Rich 13.9.4, Table.grid with nested Table.grid header and footer.
+        for width in [3, 12] {
+            let console = Console::builder().width(width).build();
+            assert_eq!(console.measure(&table, None), Measurement::exact(3));
+            assert_eq!(table.render_plain(width), "日x\na y\n1  \nend\n");
+        }
+        let hidden = table.clone().show_header(false).show_footer(false);
+        assert_eq!(hidden.render_plain(12), "1\n");
+    }
+
+    #[test]
+    fn header_and_footer_render_only_when_visible_and_inherit_styles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Bar(Arc<AtomicUsize>);
+        impl Renderable for Bar {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert_eq!(console.tab_size(), 3);
+                assert_eq!(options.max_width, 4);
+                assert_eq!(options.min_width, options.max_width);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                vec![Segment::styled(
+                    "=".repeat(options.max_width),
+                    Style::new().link("https://example.com/column"),
+                )]
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let column = Column::from_entries(
+            TableEntry::renderable(Bar(Arc::clone(&calls))),
+            Cell::new("end").style(Style::new().italic()),
+        )
+        .max_width(4)
+        .header_style(Style::new().underline())
+        .footer_style(Style::new().dim());
+        let table = Table::grid()
+            .with_column_entries(column)
+            .with_row_cells(["x"]);
+        let console = Console::builder().width(10).tab_size(3).build();
+        assert_eq!(console.measure(&table, None), Measurement::exact(1));
+        let hidden_output = Renderable::render(&table, &console, &console.options());
+        assert!(hidden_output.iter().any(|segment| segment.text == "x"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let table = table.show_header(true).show_footer(true);
+        assert_eq!(console.measure(&table, None), Measurement::new(3, 4));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let visible = Renderable::render(&table, &console, &console.options());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(visible.iter().any(|segment| {
+            segment.text == "===="
+                && segment.style.as_ref().is_some_and(|style| {
+                    style.link.as_deref() == Some("https://example.com/column")
+                        && style.attributes.contains(Attributes::UNDERLINE)
+                })
+        }));
+        assert!(visible.iter().any(|segment| segment.text.contains("end")
+            && segment.style.as_ref().is_some_and(|style| {
+                style
+                    .attributes
+                    .contains(Attributes::DIM | Attributes::ITALIC)
+            })));
     }
 
     #[test]
