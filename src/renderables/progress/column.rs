@@ -20,8 +20,9 @@ use std::time::Duration;
 /// Rendering should be free of side effects: a display may refresh repeatedly
 /// without any task updates. A closure `Fn(&TaskSnapshot) -> Text` can also be a
 /// column. Plain strings and task fields never implicitly parse markup.
-/// Do not call display lifecycle methods (`start`, `stop`, or `refresh`) from a
-/// column: rendering may already be part of one of those operations.
+/// Lifecycle calls from a column publish their requested state without waiting
+/// for the current render. The active operation applies the latest start/stop
+/// request before returning; redundant refresh requests coalesce.
 ///
 /// ```rust
 /// use std::sync::Arc;

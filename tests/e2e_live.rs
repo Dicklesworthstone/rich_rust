@@ -83,6 +83,20 @@ fn lifecycle_options() -> LiveOptions {
     }
 }
 
+fn progress_callback_completes(test: impl FnOnce() + Send + 'static) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        test();
+        done_tx.send(()).unwrap();
+    });
+    match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("progress lifecycle callback failed to complete before the deadline");
+        }
+    }
+}
+
 #[test]
 fn named_layout_refresh_writes_only_the_requested_rectangle() {
     use rich_rust::renderables::Renderable;
@@ -620,6 +634,141 @@ fn test_progress_pipe_emits_one_final_snapshot_and_no_refresh_flood() {
         output,
         "stop and final drop must be idempotent"
     );
+}
+
+#[test]
+fn test_progress_pipe_final_column_can_reenter_stop() {
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(60)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let progress = Arc::new(Progress::with_options(console, lifecycle_options()));
+        let callback_progress = Arc::downgrade(&progress);
+        progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+            let handle = callback_progress.upgrade().unwrap();
+            assert!(!handle.is_started());
+            handle.stop().unwrap();
+            handle.refresh().unwrap();
+            Text::new("completed work")
+        })]);
+        progress.add_task("job", Some(1));
+        progress.start().unwrap();
+        assert!(buffer.contents().is_empty());
+        progress.stop().unwrap();
+        assert!(!progress.is_started());
+        let output = buffer.contents();
+        assert_eq!(output.matches("completed work").count(), 1);
+        assert!(!output.contains('\x1b'));
+        progress.stop().unwrap();
+        let ownership = Arc::downgrade(&progress);
+        drop(progress);
+        assert!(ownership.upgrade().is_none());
+        assert_eq!(buffer.contents(), output);
+    });
+}
+
+#[test]
+fn test_progress_render_columns_can_refresh_and_stop_the_display() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    progress_callback_completes(|| {
+        for stop_initial in [true, false] {
+            let buffer = SharedBuffer::new();
+            let console = lifecycle_console(&buffer);
+            assert!(console.is_interactive());
+            let progress = Arc::new(Progress::with_options(console.clone(), lifecycle_options()));
+            let callback_progress = Arc::downgrade(&progress);
+            let stop_next = Arc::new(AtomicBool::new(stop_initial));
+            let callback_stop = Arc::clone(&stop_next);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback_calls = Arc::clone(&calls);
+            progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                let handle = callback_progress.upgrade().unwrap();
+                handle.refresh().unwrap();
+                if callback_stop.swap(false, Ordering::SeqCst) {
+                    assert!(handle.is_started());
+                    handle.stop().unwrap();
+                }
+                Text::new("final work")
+            })]);
+            progress.add_task("job", Some(1));
+            progress.start().unwrap();
+            if !stop_initial {
+                stop_next.store(true, Ordering::SeqCst);
+                progress.refresh().unwrap();
+            }
+            assert!(!progress.is_started());
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if stop_initial { 2 } else { 3 }
+            );
+            assert!(buffer.contents().contains("final work"));
+            assert_eq!(buffer.contents().matches("\x1b[?25l").count(), 1);
+            assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+            let ownership = Arc::downgrade(&progress);
+            drop(progress);
+            assert!(ownership.upgrade().is_none());
+            buffer.clear();
+            console.print_plain("after");
+            assert_eq!(buffer.contents(), "after\n");
+        }
+    });
+}
+
+#[test]
+fn test_progress_final_column_restart_survives_outer_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        for interactive in [false, true] {
+            let buffer = SharedBuffer::new();
+            let console = Console::builder()
+                .force_terminal(interactive)
+                .width(60)
+                .file(Box::new(buffer.clone()))
+                .build()
+                .shared();
+            let progress = Arc::new(Progress::with_options(console.clone(), lifecycle_options()));
+            let callback_progress = Arc::downgrade(&progress);
+            let restart_once = AtomicBool::new(true);
+            progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                let handle = callback_progress.upgrade().unwrap();
+                if !handle.is_started() && restart_once.swap(false, Ordering::SeqCst) {
+                    handle.start().unwrap();
+                    handle.refresh().unwrap();
+                }
+                Text::new("restartable work")
+            })]);
+            progress.add_task("job", Some(1));
+            progress.start().unwrap();
+            progress.stop().unwrap();
+            assert!(progress.is_started(), "the final column's restart was lost");
+            if interactive {
+                assert_eq!(buffer.contents().matches("\x1b[?25l").count(), 2);
+                assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+            } else {
+                assert_eq!(buffer.contents().matches("restartable work").count(), 1);
+            }
+            progress.stop().unwrap();
+            assert!(!progress.is_started());
+            if interactive {
+                assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 2);
+            } else {
+                assert_eq!(buffer.contents().matches("restartable work").count(), 2);
+            }
+            let ownership = Arc::downgrade(&progress);
+            drop(progress);
+            assert!(ownership.upgrade().is_none());
+            buffer.clear();
+            console.print_plain("after");
+            assert_eq!(buffer.contents(), "after\n");
+        }
+    });
 }
 
 #[test]

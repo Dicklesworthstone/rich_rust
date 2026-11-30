@@ -15,7 +15,6 @@ use crate::text::{OverflowMethod, Text};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1108,31 +1107,135 @@ impl ProgressState {
     }
 }
 
+#[derive(Default)]
+struct ProgressLifecycle {
+    requested: bool,
+    active: bool,
+    driving: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy)]
+enum ProgressOperation {
+    Start,
+    Stop,
+    Refresh,
+}
+
+/// Release the driver slot even if a user-defined column panics.
+struct ProgressDriverGuard<'a> {
+    lifecycle: &'a Mutex<ProgressLifecycle>,
+    armed: bool,
+}
+
+impl Drop for ProgressDriverGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock_recover(self.lifecycle).driving = false;
+        }
+    }
+}
+
 struct ProgressInner {
     state: Arc<Mutex<ProgressState>>,
     console: Arc<Console>,
     live: Live,
-    lifecycle: Mutex<()>,
-    started: AtomicBool,
+    lifecycle: Mutex<ProgressLifecycle>,
     interactive: bool,
     transient: bool,
 }
 
 impl ProgressInner {
-    fn stop(&self) -> io::Result<()> {
-        let _lifecycle = lock_recover(&self.lifecycle);
-        if !self.started.swap(false, Ordering::SeqCst) {
-            return Ok(());
-        }
-        if self.interactive {
-            self.live.stop()
-        } else {
-            if !self.transient {
-                let display = lock_recover(&self.state).display();
-                self.console.print_renderable(&display);
+    fn request_started(&self, requested: bool) -> io::Result<()> {
+        {
+            let mut lifecycle = lock_recover(&self.lifecycle);
+            if lifecycle.requested != requested {
+                lifecycle.requested = requested;
+                lifecycle.revision = lifecycle.revision.wrapping_add(1);
             }
-            Ok(())
+            if lifecycle.driving || lifecycle.active == requested {
+                return Ok(());
+            }
+            lifecycle.driving = true;
         }
+        self.drive(false)
+    }
+
+    fn stop(&self) -> io::Result<()> {
+        self.request_started(false)
+    }
+
+    fn refresh(&self) -> io::Result<()> {
+        {
+            let mut lifecycle = lock_recover(&self.lifecycle);
+            if !self.interactive || !lifecycle.requested || lifecycle.driving {
+                return Ok(());
+            }
+            lifecycle.driving = true;
+        }
+        self.drive(true)
+    }
+
+    fn drive(&self, mut refresh: bool) -> io::Result<()> {
+        let mut guard = ProgressDriverGuard {
+            lifecycle: &self.lifecycle,
+            armed: true,
+        };
+        let mut first_error = None;
+        loop {
+            let (operation, revision) = {
+                let mut lifecycle = lock_recover(&self.lifecycle);
+                let operation = if lifecycle.active != lifecycle.requested {
+                    lifecycle.active = lifecycle.requested;
+                    refresh = false;
+                    if lifecycle.requested {
+                        ProgressOperation::Start
+                    } else {
+                        ProgressOperation::Stop
+                    }
+                } else if refresh {
+                    refresh = false;
+                    ProgressOperation::Refresh
+                } else {
+                    lifecycle.driving = false;
+                    guard.armed = false;
+                    break;
+                };
+                (operation, lifecycle.revision)
+            };
+
+            // Neither rendering nor Live's worker joins may hold lifecycle.
+            // A callback (including one on the worker being joined) can publish
+            // another request; this driver reconciles it after the operation.
+            let result = match operation {
+                ProgressOperation::Start if self.interactive => self.live.start(true),
+                ProgressOperation::Start => Ok(()),
+                ProgressOperation::Stop if self.interactive => self.live.stop(),
+                ProgressOperation::Stop => {
+                    if !self.transient {
+                        let display = lock_recover(&self.state).display();
+                        self.console.print_renderable(&display);
+                    }
+                    Ok(())
+                }
+                ProgressOperation::Refresh => self.live.refresh(),
+            };
+
+            if let Err(error) = result {
+                if matches!(operation, ProgressOperation::Start) {
+                    let _ = self.live.stop();
+                    let mut lifecycle = lock_recover(&self.lifecycle);
+                    lifecycle.active = false;
+                    // Preserve a newer restart requested during failed startup
+                    // or its cleanup; only cancel the attempt that failed.
+                    if lifecycle.revision == revision {
+                        lifecycle.requested = false;
+                    }
+                }
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1148,6 +1251,10 @@ impl Drop for ProgressInner {
 /// not stop other workers. The last handle stops the display automatically.
 /// All task updates and snapshots are thread-safe. Rendering happens after the
 /// task lock is released, so workers can keep reporting progress during output.
+/// Lifecycle requests during a render or another transition publish their desired
+/// state without waiting. The operation already in progress applies the latest
+/// start/stop request before returning; redundant refresh requests are coalesced.
+/// This also permits custom columns to stop or restart their own display.
 ///
 /// Start and stop control the display, independently of each task's clock.
 /// For files, pipes, and dumb terminals, refreshes are silent and stopping emits
@@ -1204,8 +1311,7 @@ impl Progress {
                 state,
                 console,
                 live,
-                lifecycle: Mutex::new(()),
-                started: AtomicBool::new(false),
+                lifecycle: Mutex::new(ProgressLifecycle::default()),
                 interactive,
                 transient,
             }),
@@ -1480,26 +1586,16 @@ impl Progress {
         &self.inner.console
     }
 
-    /// Whether the display is active (independent of individual task clocks).
+    /// Whether the display is requested to be active, independently of task clocks.
+    /// A request made during another lifecycle operation is applied by that operation.
     #[must_use]
     pub fn is_started(&self) -> bool {
-        self.inner.started.load(Ordering::SeqCst)
+        lock_recover(&self.inner.lifecycle).requested
     }
 
     /// Start rendering. Repeated starts are idempotent.
     pub fn start(&self) -> io::Result<()> {
-        let _lifecycle = lock_recover(&self.inner.lifecycle);
-        if self.is_started() {
-            return Ok(());
-        }
-        if self.inner.interactive
-            && let Err(error) = self.inner.live.start(true)
-        {
-            let _ = self.inner.live.stop();
-            return Err(error);
-        }
-        self.inner.started.store(true, Ordering::SeqCst);
-        Ok(())
+        self.inner.request_started(true)
     }
 
     /// Stop rendering, restoring terminal state or emitting the final pipe snapshot.
@@ -1510,12 +1606,7 @@ impl Progress {
 
     /// Refresh an active interactive display. This is a no-op for files and pipes.
     pub fn refresh(&self) -> io::Result<()> {
-        let _lifecycle = lock_recover(&self.inner.lifecycle);
-        if self.is_started() && self.inner.interactive {
-            self.inner.live.refresh()
-        } else {
-            Ok(())
-        }
+        self.inner.refresh()
     }
 }
 
@@ -1978,6 +2069,320 @@ impl Default for TransferSpeedColumn {
 mod tests {
     use super::*;
     use crate::style::Attributes;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct ProgressOutput(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for ProgressOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ProgressOutput {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    fn lifecycle_progress(interactive: bool, auto_refresh: bool) -> (Progress, ProgressOutput) {
+        let output = ProgressOutput::default();
+        let console = Console::builder()
+            .force_terminal(interactive)
+            .width(48)
+            .file(Box::new(output.clone()))
+            .build()
+            .shared();
+        let progress = Progress::with_options(
+            console,
+            LiveOptions {
+                auto_refresh,
+                refresh_per_second: 50.0,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        );
+        progress.add_task("work", Some(2));
+        (progress, output)
+    }
+
+    /// Run potentially reentrant operations away from the test thread so a
+    /// regression fails with a deadline instead of hanging the entire suite.
+    fn progress_lifecycle_finishes(test: impl FnOnce() + Send + 'static) {
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            test();
+            finished_tx.send(()).unwrap();
+        });
+        match finished_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                worker.join().unwrap();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("progress lifecycle callback deadlocked");
+            }
+        }
+    }
+
+    #[test]
+    fn test_progress_pipe_stop_callback_is_reentrant() {
+        progress_lifecycle_finishes(|| {
+            let (progress, output) = lifecycle_progress(false, false);
+            let weak = Arc::downgrade(&progress.inner);
+            progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                let handle = Progress {
+                    inner: weak.upgrade().unwrap(),
+                };
+                assert!(!handle.is_started());
+                handle.stop().unwrap();
+                handle.refresh().unwrap();
+                Text::new("completed work")
+            })]);
+            progress.start().unwrap();
+            progress.stop().unwrap();
+            assert!(!progress.is_started());
+            assert_eq!(output.text().matches("completed work").count(), 1);
+            progress.stop().unwrap();
+            drop(progress);
+            assert_eq!(output.text().matches("completed work").count(), 1);
+        });
+    }
+
+    #[test]
+    fn test_progress_initial_and_manual_refresh_callbacks_can_stop() {
+        progress_lifecycle_finishes(|| {
+            for stop_initial in [true, false] {
+                let (progress, output) = lifecycle_progress(true, false);
+                assert!(progress.console().is_interactive());
+                let weak = Arc::downgrade(&progress.inner);
+                let stop_next = Arc::new(AtomicBool::new(stop_initial));
+                let callback_stop = Arc::clone(&stop_next);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let callback_calls = Arc::clone(&calls);
+                progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                    callback_calls.fetch_add(1, Ordering::SeqCst);
+                    let handle = Progress {
+                        inner: weak.upgrade().unwrap(),
+                    };
+                    // Refreshing from a column must not recursively render it.
+                    handle.refresh().unwrap();
+                    if callback_stop.swap(false, Ordering::SeqCst) {
+                        assert!(handle.is_started());
+                        handle.stop().unwrap();
+                    }
+                    Text::new("final work")
+                })]);
+                progress.start().unwrap();
+                if !stop_initial {
+                    stop_next.store(true, Ordering::SeqCst);
+                    progress.refresh().unwrap();
+                }
+                assert!(!progress.is_started());
+                assert!(progress.console().live_stack_snapshot().is_empty());
+                assert!(progress.console().live_driver().is_none());
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    if stop_initial { 2 } else { 3 }
+                );
+                assert_eq!(output.text().matches("\x1b[?25h").count(), 1);
+                let before = output.text();
+                progress.console().print_plain("after");
+                assert_eq!(output.text(), format!("{before}after\n"));
+            }
+        });
+    }
+
+    #[test]
+    fn test_progress_final_callback_can_restart() {
+        progress_lifecycle_finishes(|| {
+            for interactive in [false, true] {
+                let (progress, output) = lifecycle_progress(interactive, false);
+                let weak = Arc::downgrade(&progress.inner);
+                let restart_once = AtomicBool::new(true);
+                progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                    let handle = Progress {
+                        inner: weak.upgrade().unwrap(),
+                    };
+                    if !handle.is_started() && restart_once.swap(false, Ordering::SeqCst) {
+                        handle.start().unwrap();
+                        handle.refresh().unwrap();
+                    }
+                    Text::new("restartable work")
+                })]);
+                progress.start().unwrap();
+                progress.stop().unwrap();
+                assert!(progress.is_started(), "the callback's restart was lost");
+                if interactive {
+                    assert_eq!(progress.console().live_stack_snapshot().len(), 1);
+                    assert_eq!(output.text().matches("\x1b[?25l").count(), 2);
+                    assert_eq!(output.text().matches("\x1b[?25h").count(), 1);
+                }
+                progress.stop().unwrap();
+                assert!(!progress.is_started());
+                assert!(progress.console().live_driver().is_none());
+                if interactive {
+                    assert_eq!(output.text().matches("\x1b[?25h").count(), 2);
+                } else {
+                    assert_eq!(output.text().matches("restartable work").count(), 2);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_progress_concurrent_requests_during_refresh_keep_latest_state() {
+        progress_lifecycle_finishes(|| {
+            let (progress, output) = lifecycle_progress(true, false);
+            let block_next = Arc::new(AtomicBool::new(false));
+            let callback_block = Arc::clone(&block_next);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                if callback_block.swap(false, Ordering::SeqCst) {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                }
+                Text::new("concurrent work")
+            })]);
+            progress.start().unwrap();
+            block_next.store(true, Ordering::SeqCst);
+            let refreshing = progress.clone();
+            let worker = std::thread::spawn(move || refreshing.refresh().unwrap());
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            progress.stop().unwrap();
+            assert!(!progress.is_started());
+            progress.start().unwrap();
+            assert!(progress.is_started());
+            release_tx.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(progress.console().live_stack_snapshot().len(), 1);
+            assert_eq!(output.text().matches("\x1b[?25l").count(), 1);
+            assert!(!output.text().contains("\x1b[?25h"));
+            progress.stop().unwrap();
+            assert!(progress.console().live_driver().is_none());
+            assert_eq!(output.text().matches("\x1b[?25h").count(), 1);
+        });
+    }
+
+    #[test]
+    fn test_progress_worker_callback_stop_during_concurrent_shutdown() {
+        progress_lifecycle_finishes(|| {
+            let (progress, output) = lifecycle_progress(true, true);
+            let weak = Arc::downgrade(&progress.inner);
+            let block_next = Arc::new(AtomicBool::new(false));
+            let callback_block = Arc::clone(&block_next);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                if callback_block.swap(false, Ordering::SeqCst) {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                    let handle = Progress {
+                        inner: weak.upgrade().unwrap(),
+                    };
+                    handle.stop().unwrap();
+                }
+                Text::new("worker finished")
+            })]);
+            progress.start().unwrap();
+            block_next.store(true, Ordering::SeqCst);
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let stopping = progress.clone();
+            let stopper = std::thread::spawn(move || stopping.stop().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while progress.is_started() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!progress.is_started());
+            release_tx.send(()).unwrap();
+            stopper.join().unwrap();
+            assert!(progress.console().live_driver().is_none());
+            assert_eq!(output.text().matches("\x1b[?25h").count(), 1);
+        });
+    }
+
+    #[test]
+    fn test_progress_start_error_releases_lifecycle_driver() {
+        struct FailOnce(ProgressOutput, bool);
+        impl io::Write for FailOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.1) {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "startup failure"));
+                }
+                io::Write::write(&mut self.0, bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        progress_lifecycle_finishes(|| {
+            let output = ProgressOutput::default();
+            let console = Console::builder()
+                .force_terminal(true)
+                .file(Box::new(FailOnce(output.clone(), true)))
+                .build()
+                .shared();
+            let progress = Progress::with_options(
+                console,
+                LiveOptions {
+                    auto_refresh: false,
+                    redirect_stdout: false,
+                    redirect_stderr: false,
+                    ..LiveOptions::default()
+                },
+            );
+            assert_eq!(
+                progress.start().unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert!(!progress.is_started());
+            progress.start().unwrap();
+            assert!(progress.is_started());
+            progress.stop().unwrap();
+            assert!(progress.console().live_driver().is_none());
+            assert_eq!(output.text().matches("\x1b[?25l").count(), 1);
+        });
+    }
+
+    #[test]
+    fn test_progress_column_panic_releases_lifecycle_driver() {
+        progress_lifecycle_finishes(|| {
+            let (progress, output) = lifecycle_progress(false, false);
+            progress.set_columns(vec![Arc::new(|_: &TaskSnapshot| -> Text {
+                panic!("column failed");
+            })]);
+            progress.start().unwrap();
+            let stopped =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| progress.stop()));
+            assert!(stopped.is_err());
+            progress.set_columns(vec![Arc::new(|_: &TaskSnapshot| {
+                Text::new("recovered work")
+            })]);
+            progress.start().unwrap();
+            progress.stop().unwrap();
+            assert!(!progress.is_started());
+            assert_eq!(output.text().matches("recovered work").count(), 1);
+        });
+    }
 
     fn task_at(now: Instant, total: Option<u64>) -> ProgressTask {
         ProgressTask::new(
