@@ -471,7 +471,7 @@ impl Json {
                         } else {
                             let mut entries: Vec<_> = items.iter().collect();
                             if self.sort_keys {
-                                entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                                entries.sort_unstable_by_key(|(key, _)| *key);
                             }
                             segments.push(Segment::new("{", self.style(&theme.bracket)));
                             stack.push(Frame::Object(entries.into_iter(), depth, true));

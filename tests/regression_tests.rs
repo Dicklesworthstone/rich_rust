@@ -2067,3 +2067,138 @@ fn regression_rendering_inspect_bounds_and_single_debug_evaluation() {
     assert_eq!(console.export_renderable_text(&fallback), ambiguous.repr);
     assert_eq!(ambiguous.calls.get(), 1);
 }
+
+#[cfg(feature = "json")]
+mod json_console_themes {
+    use rich_rust::console::Console;
+    use rich_rust::renderables::{Json, JsonTheme, Renderable};
+    use rich_rust::style::Style;
+    use rich_rust::theme::Theme;
+
+    #[test]
+    fn json_resolves_all_token_styles_from_the_active_console() {
+        let theme = Theme::from_style_definitions(
+            [
+                ("json.key", "red"),
+                ("json.str", "blue"),
+                ("json.number", "yellow"),
+                ("json.bool_true", "cyan"),
+                ("json.bool_false", "green"),
+                ("json.null", "magenta"),
+                ("json.brace", "underline"),
+                ("json.punctuation", "italic"),
+            ],
+            true,
+        )
+        .unwrap();
+        let console = Console::builder().width(80).theme(theme).build();
+        let json = Json::from_str(r#"{"key":["value",7,true,false,null]}"#).unwrap();
+        let original = Renderable::render(&json, &console, &console.options());
+        for (token, style_name) in [
+            ("\"key\"", "json.key"),
+            ("\"value\"", "json.str"),
+            ("7", "json.number"),
+            ("true", "json.bool_true"),
+            ("false", "json.bool_false"),
+            ("null", "json.null"),
+            ("{", "json.brace"),
+            (": ", "json.punctuation"),
+        ] {
+            let segment = original
+                .iter()
+                .find(|segment| segment.text == token)
+                .unwrap();
+            assert_eq!(
+                segment.style,
+                Some(console.get_style(style_name)),
+                "{token}"
+            );
+        }
+        {
+            let _guard = console.use_theme(
+                Theme::from_style_definitions([("json.str", "cyan")], false).unwrap(),
+                true,
+            );
+            let scoped = Renderable::render(&json, &console, &console.options());
+            assert!(scoped.iter().any(|segment| segment.text == "\"value\""
+                && segment.style == Some(Style::parse("cyan").unwrap())));
+        }
+        assert_eq!(
+            original,
+            Renderable::render(&json, &console, &console.options())
+        );
+
+        // Standalone rendering keeps its intrinsic palette; an explicit Json
+        // theme takes precedence over the console, including scoped themes.
+        let natural = json.render();
+        assert!(natural.iter().any(|segment| segment.text == "\"value\""
+            && segment.style == Some(JsonTheme::default().string)));
+        let explicit = json.clone().theme(JsonTheme {
+            string: Style::new().bold(),
+            ..JsonTheme::default()
+        });
+        let rendered = Renderable::render(&explicit, &console, &console.options());
+        assert!(rendered.iter().any(
+            |segment| segment.text == "\"value\"" && segment.style == Some(Style::new().bold())
+        ));
+        assert!(
+            Renderable::render(&json.highlight(false), &console, &console.options())
+                .iter()
+                .all(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .is_none_or(|style| style.is_null() || style == &Style::default())
+                })
+        );
+    }
+
+    #[test]
+    fn json_console_theme_links_survive_literal_wrapping_and_height_limits() {
+        let theme = Theme::from_style_definitions(
+            [("json.str", "underline red link https://example.org/json")],
+            true,
+        )
+        .unwrap();
+        let console = Console::builder().width(80).theme(theme).build();
+        let value = "aa            bb  界界 e\u{301}  trailing  ";
+        let json = Json::new(serde_json::Value::String(value.to_owned()));
+        for width in [1, 2, 3, 4, 5, 8, 80] {
+            let options = console.options().update_width(width);
+            let segments = Renderable::render(&json, &console, &options);
+            let linked: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .and_then(|style| style.link.as_deref())
+                        == Some("https://example.org/json")
+                })
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<String>(&linked).unwrap(),
+                value,
+                "width={width}"
+            );
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(
+                plain
+                    .lines()
+                    .all(|line| rich_rust::cells::cell_len(line) <= width)
+            );
+            let clipped = Renderable::render(&json, &console, &options.update_height(3));
+            assert_eq!(
+                clipped
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect::<String>(),
+                plain.lines().take(3).collect::<Vec<_>>().join("\n"),
+            );
+        }
+    }
+}

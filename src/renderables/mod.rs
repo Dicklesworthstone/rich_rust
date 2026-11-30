@@ -267,7 +267,18 @@ impl Renderable for Json {
             return Vec::new();
         }
 
-        let tokens = self.render_for_viewport(console.tab_size(), width, height);
+        let theme = JsonTheme {
+            key: console.get_style("json.key"),
+            string: console.get_style("json.str"),
+            number: console.get_style("json.number"),
+            bool_true: console.get_style("json.bool_true"),
+            bool_false: console.get_style("json.bool_false"),
+            null: console.get_style("json.null"),
+            bracket: console.get_style("json.brace"),
+            punctuation: console.get_style("json.punctuation"),
+        };
+        let tokens =
+            self.render_for_viewport_with_theme(console.tab_size(), width, height, Some(&theme));
         let mut output = Vec::new();
         let mut rows = 0;
         for tokens in crate::segment::split_lines(tokens.into_iter()) {

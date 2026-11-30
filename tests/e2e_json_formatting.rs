@@ -505,6 +505,42 @@ fn deeply_nested_mixed_data_round_trips_through_console() {
     }
 }
 
+#[test]
+fn deeply_nested_json_renders_on_a_small_call_stack() {
+    let depth = 512;
+    let mut value = serde_json::Value::Bool(true);
+    for level in 0..depth {
+        value = if level % 2 == 0 {
+            serde_json::Value::Array(vec![value])
+        } else {
+            serde_json::Value::Object(serde_json::Map::from_iter([("k".to_string(), value)]))
+        };
+    }
+    let json = Json::new(value).compact();
+
+    // Construct the fixture on the caller's stack, and return it to the caller
+    // for destruction: serde_json's Value destructor is itself recursive.
+    let (_json, rendered) = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let rendered = json.to_plain_string();
+            (json, rendered)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    let mut expected = String::new();
+    for level in (0..depth).rev() {
+        expected.push_str(if level % 2 == 0 { "[" } else { "{\"k\": " });
+    }
+    expected.push_str("true");
+    for level in 0..depth {
+        expected.push(if level % 2 == 0 { ']' } else { '}' });
+    }
+    assert_eq!(rendered, expected);
+}
+
 // ============================================================================
 // 7. Theme customization
 // ============================================================================
