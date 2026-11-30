@@ -157,6 +157,8 @@ pub struct Syntax {
     source_lines: Option<Range<usize>>,
     /// Displayed line numbers to mark in the gutter.
     highlight_lines: BTreeSet<usize>,
+    /// Additional styles for selected portions of the highlighted source.
+    stylized_ranges: Vec<SyntaxStyleRange>,
     /// The theme name to use.
     theme_name: String,
     /// Optional background color override.
@@ -188,6 +190,7 @@ impl Default for Syntax {
             start_line: 1,
             source_lines: None,
             highlight_lines: BTreeSet::new(),
+            stylized_ranges: Vec::new(),
             theme_name: String::from(PYTHON_RICH_THEME),
             background_color: None,
             indent_guides: false,
@@ -227,12 +230,20 @@ impl Syntax {
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, SyntaxError> {
         let path = path.as_ref();
         let code = fs::read_to_string(path).map_err(|e| SyntaxError::IoError(e.to_string()))?;
+        Ok(Self::from_source_path(code, path))
+    }
 
+    /// Highlight in-memory source using its filename and first line for
+    /// language detection. The path is used as metadata and is never opened.
+    #[must_use]
+    pub fn from_source_path(code: impl Into<String>, path: impl AsRef<Path>) -> Self {
+        let code = code.into();
+        let path = path.as_ref();
         let language = Self::detect_language(&SYNTAX_SET, path, &code);
-        Ok(Self {
+        Self {
             source_path: Some(path.to_owned()),
             ..Self::new(code, language)
-        })
+        }
     }
 
     fn detect_language<'a>(set: &'a SyntaxSet, path: &Path, code: &str) -> &'a str {
@@ -406,6 +417,36 @@ impl Syntax {
     #[must_use]
     pub fn highlight_lines(mut self, lines: impl IntoIterator<Item = usize>) -> Self {
         self.highlight_lines = lines.into_iter().collect();
+        self
+    }
+
+    /// Overlay a style on a half-open range of code, for example to underline
+    /// an error while keeping the colors supplied by the lexer.
+    ///
+    /// Coordinates are (one-based physical line, zero-based Unicode character
+    /// index) after dedenting and expanding tabs, before wrapping or cropping.
+    /// Displayed line numbers and gutters do not affect these coordinates.
+    /// Columns beyond the line clamp to its end. A range referencing a missing
+    /// line is ignored. Later overlays take precedence where styles conflict.
+    #[must_use]
+    pub fn stylize_range(mut self, style: Style, range: Range<(usize, usize)>) -> Self {
+        self.stylized_ranges.push(SyntaxStyleRange {
+            range,
+            style,
+            before: false,
+        });
+        self
+    }
+
+    /// Apply a range style underneath existing styles, using the same
+    /// coordinates as [`Self::stylize_range`].
+    #[must_use]
+    pub fn stylize_range_before(mut self, style: Style, range: Range<(usize, usize)>) -> Self {
+        self.stylized_ranges.push(SyntaxStyleRange {
+            range,
+            style,
+            before: true,
+        });
         self
     }
 
@@ -586,6 +627,21 @@ impl Syntax {
         let source_lines = self.source_lines.clone().unwrap_or(0..usize::MAX);
         let trailing_blank =
             self.source_lines.is_some() && (code.is_empty() || code.ends_with('\n'));
+        let ranges = if self.stylized_ranges.is_empty() {
+            Vec::new()
+        } else {
+            let last_line = code.split('\n').count();
+            self.stylized_ranges
+                .iter()
+                .filter(|mark| {
+                    mark.range.start.0 > 0
+                        && !mark.range.is_empty()
+                        && mark.range.end.0 <= last_line
+                        && mark.range.end.0 > source_lines.start
+                        && mark.range.start.0 <= source_lines.end
+                })
+                .collect()
+        };
         let line_num_width = if self.line_numbers {
             let line_count = code.lines().count() + usize::from(trailing_blank);
             self.start_line
@@ -690,6 +746,9 @@ impl Syntax {
             }
             if self.indent_guides {
                 line_text = apply_indent_guides(&line_text, self.tab_size, &guide_style);
+            }
+            for mark in &ranges {
+                mark.apply(idx + 1, &mut line_text);
             }
 
             let visual_lines: Vec<Text> = if let Some(wrap_width) = wrap_width {
@@ -1291,6 +1350,34 @@ fn token_is_quote_literal(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c == '"' || c == '\'')
 }
 
+#[derive(Debug, Clone)]
+struct SyntaxStyleRange {
+    range: Range<(usize, usize)>,
+    style: Style,
+    before: bool,
+}
+
+impl SyntaxStyleRange {
+    fn apply(&self, line: usize, text: &mut Text) {
+        let (first_line, first_column) = self.range.start;
+        let (last_line, last_column) = self.range.end;
+        if !(first_line..=last_line).contains(&line) {
+            return;
+        }
+        let start = if line == first_line { first_column } else { 0 };
+        let end = if line == last_line {
+            last_column
+        } else {
+            text.len()
+        };
+        if self.before {
+            text.stylize_before(start, end, self.style.clone());
+        } else {
+            text.stylize(start, end, self.style.clone());
+        }
+    }
+}
+
 fn dedent_code(code: &str) -> String {
     let mut common_indent: Option<&str> = None;
     for line in code.lines() {
@@ -1496,6 +1583,82 @@ mod tests {
         assert_eq!(syntax.code, "let x = 1;");
         assert_eq!(syntax.language, "rust");
         assert!(!syntax.line_numbers);
+    }
+
+    #[test]
+    fn source_ranges_follow_characters_across_excerpt_wrapping_and_tab_stops() {
+        use crate::style::Attributes;
+
+        let syntax = Syntax::new("    omitted\r\n    界\tabcd\r\n    e\u{301}nd", "text")
+            .line_numbers(true)
+            .start_line(50)
+            .line_range(2..=3)
+            .word_wrap(Some(4))
+            .dedent(true)
+            .stylize_range(Style::new().underline(), (2, 1)..(3, 2));
+        let segments = syntax.render(None).unwrap();
+        let underlined: String = segments
+            .iter()
+            .filter(|seg| {
+                seg.style
+                    .as_ref()
+                    .is_some_and(|s| s.attributes.contains(Attributes::UNDERLINE))
+            })
+            .map(|seg| seg.text.as_ref())
+            .collect();
+        // The wide character consumes two cells before the tab stop. The
+        // combining accent is its own Unicode scalar and remains in range.
+        assert_eq!(underlined, "  abcde\u{301}");
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert!(plain.contains("51 界  \n"));
+        assert!(plain.contains("52 e\u{301}nd"));
+    }
+
+    #[test]
+    fn range_styles_combine_below_tokens_and_above_them_in_application_order() {
+        let syntax = Syntax::new("let answer = 42;", "rust")
+            .stylize_range_before(Style::parse("bold red").unwrap(), (1, 0)..(1, 100))
+            .stylize_range(Style::parse("green").unwrap(), (1, 3)..(1, 15))
+            .stylize_range(Style::parse("blue").unwrap(), (1, 0)..(1, 7));
+        let segments = syntax.render(None).unwrap();
+        let styles: Vec<_> = segments
+            .iter()
+            .flat_map(|seg| {
+                let style = seg.style.as_ref().unwrap();
+                assert!(style.attributes.contains(crate::style::Attributes::BOLD));
+                seg.text.chars().map(move |_| style.color.clone())
+            })
+            .collect();
+        let blue = Color::parse("blue").unwrap();
+        let green = Color::parse("green").unwrap();
+        assert!(styles[..7].iter().all(|c| c.as_ref() == Some(&blue)));
+        assert!(styles[7..15].iter().all(|c| c.as_ref() == Some(&green)));
+        assert_ne!(styles[15], Some(Color::parse("red").unwrap()));
+    }
+
+    #[test]
+    fn range_endpoints_clamp_columns_and_ignore_missing_lines() {
+        let style = Style::new().underline();
+        let source = Syntax::new("first\nlast", "text");
+        let invalid = source
+            .clone()
+            .stylize_range(style.clone(), (0, 1)..(1, 3))
+            .stylize_range(style.clone(), (1, 0)..(3, 0))
+            .stylize_range(style.clone(), (2, 2)..(1, 1))
+            .stylize_range(style.clone(), (1, 7)..(1, 30));
+        assert_eq!(invalid.render(None).unwrap(), source.render(None).unwrap());
+        let bounded = source.stylize_range(style, (1, 3)..(2, usize::MAX));
+        let rendered = bounded.render(None).unwrap();
+        let marked: String = rendered
+            .iter()
+            .filter(|seg| {
+                seg.style
+                    .as_ref()
+                    .is_some_and(|s| s.attributes.contains(crate::style::Attributes::UNDERLINE))
+            })
+            .map(|seg| seg.text.as_ref())
+            .collect();
+        assert_eq!(marked, "stlast");
     }
 
     #[test]
