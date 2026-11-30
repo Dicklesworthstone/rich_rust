@@ -4,7 +4,7 @@
 //! structured [`Text`] with styles. This module implements the subset required for
 //! parity with Rich 13.9.4:
 //! - SGR (`ESC[...m`) for attributes and colors
-//! - OSC 8 hyperlinks (`ESC]8;...;urlESC\\`) to set/clear links
+//! - OSC 8 hyperlinks to set/clear links (ST or BEL termination)
 //!
 //! The implementation is intentionally lenient: invalid / incomplete sequences are ignored.
 
@@ -37,10 +37,27 @@ impl AnsiDecoder {
     /// Mirrors Python Rich's `AnsiDecoder.decode`, which splits with `splitlines()`.
     #[must_use]
     pub fn decode(&mut self, terminal_text: &str) -> Vec<Text> {
-        terminal_text
-            .lines()
-            .map(|line| self.decode_line(line))
-            .collect()
+        // Python str.splitlines() recognizes standalone CR and Unicode line
+        // boundaries. Treat CRLF as one separator and omit the final empty line.
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for (end, sep) in terminal_text.match_indices([
+            '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+            '\u{2029}',
+        ]) {
+            if end < start {
+                continue;
+            }
+            lines.push(self.decode_line(&terminal_text[start..end]));
+            start = end + sep.len();
+            if sep == "\r" && terminal_text[start..].starts_with('\n') {
+                start += 1;
+            }
+        }
+        if start < terminal_text.len() {
+            lines.push(self.decode_line(&terminal_text[start..]));
+        }
+        lines
     }
 
     /// Decode a single line containing ANSI escapes into [`Text`].
@@ -60,72 +77,61 @@ impl AnsiDecoder {
         // Python's decoder uses `Style.null()` as the "no style" baseline.
         text.set_style(Style::null());
 
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        let mut plain_start = 0usize;
-
-        while i < bytes.len() {
-            if bytes[i] != 0x1b {
-                i += 1;
-                continue;
-            }
-
-            // Flush any plain text before the escape.
-            if plain_start < i {
-                self.append_plain(&mut text, &line[plain_start..i]);
-            }
-
-            if i + 1 >= bytes.len() {
-                break;
-            }
-
-            match bytes[i + 1] {
-                // Character set escape: ESC ( <char>. Python skips the selector byte too.
-                b'(' => {
-                    if i + 2 < bytes.len() {
-                        i += 3;
+        let mut rest = line;
+        while let Some((plain, after_esc)) = rest.split_once('\x1b') {
+            self.append_plain(&mut text, plain);
+            rest = match after_esc.as_bytes().first() {
+                Some(b'[') => {
+                    let csi = &after_esc[1..];
+                    // Parameters and intermediates are ASCII. Stop at the first
+                    // other byte so a broken CSI can't swallow Unicode or a new ESC.
+                    let end = csi
+                        .bytes()
+                        .position(|b| !(0x20..=0x3f).contains(&b))
+                        .unwrap_or(csi.len());
+                    match csi.as_bytes().get(end) {
+                        Some(b'm') => {
+                            self.apply_sgr(&csi[..end]);
+                            &csi[end + 1..]
+                        }
+                        Some(0x40..=0x7e) => &csi[end + 1..],
+                        _ => &csi[end..],
+                    }
+                }
+                Some(b']') => {
+                    let osc = &after_esc[1..];
+                    let end = osc.find(['\x07', '\x1b']).unwrap_or(osc.len());
+                    let tail = &osc[end..];
+                    if let Some(after) = tail
+                        .strip_prefix('\x07')
+                        .or_else(|| tail.strip_prefix("\x1b\\"))
+                    {
+                        self.apply_osc(&osc[..end]);
+                        after
                     } else {
-                        i = bytes.len();
+                        // Discard incomplete OSC contents and resume at the
+                        // next control sequence (or end of line).
+                        tail
                     }
-                    plain_start = i;
                 }
-                // CSI
-                b'[' => {
-                    let Some((next_i, final_byte, params)) = parse_csi(line, i) else {
-                        // Incomplete sequence: treat as literal.
-                        i += 1;
-                        plain_start = i;
-                        continue;
-                    };
-                    if final_byte == b'm' {
-                        self.apply_sgr(params);
+                Some(0x20..=0x2f) => {
+                    // Character-set designators such as ESC ( B have one or
+                    // more ASCII intermediate bytes before their final byte.
+                    let end = after_esc
+                        .bytes()
+                        .take_while(|b| (0x20..=0x2f).contains(b))
+                        .count();
+                    if matches!(after_esc.as_bytes().get(end), Some(0x30..=0x7e)) {
+                        &after_esc[end + 1..]
+                    } else {
+                        &after_esc[end..]
                     }
-                    i = next_i;
-                    plain_start = i;
                 }
-                // OSC (only `ESC]...ESC\\` terminator is supported, matching Python Rich's regex).
-                b']' => {
-                    let Some((next_i, content)) = parse_osc(line, i) else {
-                        i += 1;
-                        plain_start = i;
-                        continue;
-                    };
-                    self.apply_osc(content);
-                    i = next_i;
-                    plain_start = i;
-                }
-                // Other escapes: skip ESC + one byte (lenient).
-                _ => {
-                    i += 2;
-                    plain_start = i;
-                }
-            }
+                Some(0x30..=0x7e) => &after_esc[1..],
+                _ => after_esc,
+            };
         }
-
-        // Flush remainder.
-        if plain_start < bytes.len() {
-            self.append_plain(&mut text, &line[plain_start..]);
-        }
+        self.append_plain(&mut text, rest);
 
         text
     }
@@ -418,40 +424,6 @@ fn style_with_bg(color: Color) -> Style {
     style
 }
 
-fn parse_csi(line: &str, esc_pos: usize) -> Option<(usize, u8, &str)> {
-    let bytes = line.as_bytes();
-    debug_assert_eq!(bytes.get(esc_pos), Some(&0x1b));
-    debug_assert_eq!(bytes.get(esc_pos + 1), Some(&b'['));
-
-    let mut j = esc_pos + 2;
-    while j < bytes.len() {
-        let b = bytes[j];
-        if (0x40..=0x7e).contains(&b) {
-            // Final byte in CSI.
-            let params = &line[esc_pos + 2..j];
-            return Some((j + 1, b, params));
-        }
-        j += 1;
-    }
-    None
-}
-
-fn parse_osc(line: &str, esc_pos: usize) -> Option<(usize, &str)> {
-    let bytes = line.as_bytes();
-    debug_assert_eq!(bytes.get(esc_pos), Some(&0x1b));
-    debug_assert_eq!(bytes.get(esc_pos + 1), Some(&b']'));
-
-    let mut j = esc_pos + 2;
-    while j + 1 < bytes.len() {
-        if bytes[j] == 0x1b && bytes[j + 1] == b'\\' {
-            let content = &line[esc_pos + 2..j];
-            return Some((j + 2, content));
-        }
-        j += 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +459,66 @@ mod tests {
                 .any(|style| style.link.as_deref() == Some("https://example.com")),
             "expected a segment style with OSC8 link"
         );
+    }
+
+    #[test]
+    fn from_ansi_preserves_line_boundaries_and_style_state() {
+        let text = Text::from_ansi("\x1b[31m赤\rred\r\n\r\n\x1b[0mplain\u{2028}last\n");
+        assert_eq!(text.plain(), "赤\nred\n\nplain\nlast");
+        let spans = text.spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!((spans[0].start, spans[0].end), (0, 1));
+        assert_eq!((spans[1].start, spans[1].end), (2, 5));
+        assert!(
+            spans
+                .iter()
+                .all(|s| s.style.color == Some(Color::from_ansi(1)))
+        );
+
+        for separator in [
+            "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{85}",
+            "\u{2028}", "\u{2029}",
+        ] {
+            let input = format!("{separator}a{separator}{separator}");
+            assert_eq!(Text::from_ansi(&input).plain(), "\na\n");
+        }
+        assert!(AnsiDecoder::new().decode("").is_empty());
+        // Line-buffered streaming clients still get the last carriage-return update.
+        assert_eq!(AnsiDecoder::new().decode_line("old\rnew").plain(), "new");
+    }
+
+    #[test]
+    fn bell_and_st_terminated_commands_preserve_displayed_content() {
+        for (open, close) in [("\x07", "\x1b\\"), ("\x1b\\", "\x07")] {
+            let text = Text::from_ansi(&format!(
+                "\x1b]0;unprinted title\x07pre \x1b[1m\x1b]8;id=1;https://example.org/a;b{open}文\x1b]8;;{close}x\x1b[0m!"
+            ));
+            assert_eq!(text.plain(), "pre 文x!");
+            let spans = text.spans();
+            assert_eq!(spans.len(), 2);
+            assert_eq!((spans[0].start, spans[0].end), (4, 5));
+            assert_eq!(
+                spans[0].style.link.as_deref(),
+                Some("https://example.org/a;b")
+            );
+            assert_eq!((spans[1].start, spans[1].end), (5, 6));
+            assert!(spans[1].style.link.is_none());
+            assert!(
+                spans
+                    .iter()
+                    .all(|s| s.style.attributes.contains(Attributes::BOLD))
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_escapes_recover_at_unicode_or_the_next_sequence() {
+        let text = Text::from_ansi("a\x1b界\x1b(🐱\x1b[12;ε\x1b]8;;aborted\x1b[34mblue\x1b");
+        assert_eq!(text.plain(), "a界🐱εblue");
+        assert_eq!(text.spans().len(), 1);
+        assert_eq!(text.spans()[0].style.color, Some(Color::from_ansi(4)));
+        assert!(text.spans()[0].style.link.is_none());
+        assert_eq!(Text::from_ansi("once\x1b").plain(), "once");
+        assert_eq!(Text::from_ansi("x\x1b[12;\x1b[2Ky\x1b(Bz").plain(), "xyz");
     }
 }
