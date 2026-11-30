@@ -39,6 +39,108 @@ fn render_syntax_to_text(syntax: &Syntax) -> String {
     console.export_renderable_text(syntax)
 }
 
+#[test]
+fn fixed_code_column_crops_or_wraps_independently_of_line_numbers() {
+    let console = Console::builder().width(20).force_terminal(false).build();
+    let syntax = Syntax::new("abcdef\nx", "text")
+        .code_width(3)
+        .start_line(9)
+        .line_numbers(true);
+
+    // Rich 13.9.4 Syntax(code_width=3, line_numbers=True, start_line=9).
+    assert_eq!(console.measure(&syntax, None), Measurement::new(4, 8));
+    assert_eq!(
+        console.export_renderable_text(&syntax),
+        "   9 abc\n  10 x  \n"
+    );
+    let wrapped = syntax.word_wrap(Some(usize::MAX));
+    assert_eq!(
+        console.export_renderable_text(&wrapped),
+        "   9 abc\n     def\n  10 x  \n"
+    );
+    let padded = Syntax::new("abcdef\nx", "text").code_width(3).padding(0, 1);
+    assert_eq!(
+        console.export_renderable_text(&padded),
+        " abc                \n x                  \n"
+    );
+
+    let dedented = Syntax::new("a\n \t", "text")
+        .code_width(1)
+        .start_line(9)
+        .line_numbers(true)
+        .dedent(true);
+    assert_eq!(console.measure(&dedented, None), Measurement::new(3, 5));
+    assert_eq!(console.export_renderable_text(&dedented), "  9 a\n");
+
+    let zero = Syntax::new("x\ny", "text").code_width(0);
+    assert_eq!(console.export_renderable_text(&zero), "");
+    assert_eq!(
+        console.export_renderable_text(&zero.clone().padding(0, 1)),
+        ""
+    );
+    assert_eq!(
+        console.export_renderable_text(&zero.clone().padding(1, 1)),
+        "                    \n                    \n"
+    );
+    assert_eq!(
+        console.export_renderable_text(&zero.line_numbers(true)),
+        "  1 \n  2 \n"
+    );
+}
+
+#[test]
+fn fitting_panel_measures_displayed_source_and_reflows_without_losing_code() {
+    let console = Console::builder().width(40).force_terminal(false).build();
+    let syntax = Syntax::new("    long hidden heading\r\n    界\tXY\r\n    end", "text")
+        .dedent(true)
+        .tab_size(4)
+        .line_range(2..=2);
+    // A two-cell glyph, two cells to the next tab stop, and two ASCII letters.
+    assert_eq!(console.measure(&syntax, None), Measurement::new(0, 6));
+    let panel = Panel::default()
+        .padding(0)
+        .expand(false)
+        .with_measurable(&syntax);
+    let output = console.export_renderable_text(&panel);
+    assert_eq!(console.measure(&panel, None), Measurement::exact(8));
+    assert!(
+        output
+            .lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 8)
+    );
+    assert!(output.contains("界  XY"));
+
+    let narrow = Console::builder().width(6).force_terminal(false).build();
+    let code = Syntax::new("abcdef", "text")
+        .code_width(32)
+        .word_wrap(Some(32));
+    let panel = Panel::default()
+        .padding(0)
+        .expand(false)
+        .with_measurable(code);
+    let output = narrow.export_renderable_text(&panel);
+    assert!(
+        output
+            .lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 6)
+    );
+    assert!(output.contains("abcd"));
+    assert!(output.contains("ef  "));
+}
+
+#[test]
+fn measuring_syntax_avoids_lexing_and_expanding_extreme_tab_stops() {
+    let console = Console::builder().width(12).build();
+    let syntax = Syntax::new("\tX", "unknown-lexer")
+        .theme("unknown-theme")
+        .tab_size(usize::MAX);
+    assert_eq!(console.measure(&syntax, None), Measurement::new(0, 12));
+    assert_eq!(
+        console.measure(&syntax.word_wrap(Some(3)), None),
+        Measurement::new(0, 3)
+    );
+}
+
 // =============================================================================
 // Multiple Languages
 // =============================================================================

@@ -86,6 +86,8 @@
 
 use crate::cells;
 use crate::color::Color;
+use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::segment::Segment;
 use crate::style::Style;
 use crate::text::Text;
@@ -169,6 +171,8 @@ pub struct Syntax {
     tab_size: usize,
     /// Optional word wrap width.
     word_wrap: Option<usize>,
+    /// Width of the code column, excluding line numbers and outer padding.
+    code_width: Option<usize>,
     /// Style for the line number column.
     line_number_style: Style,
     /// Padding around the code block.
@@ -196,6 +200,7 @@ impl Default for Syntax {
             indent_guides: false,
             tab_size: 4,
             word_wrap: None,
+            code_width: None,
             line_number_style: Style::new().color_str("bright_black").unwrap_or_default(),
             padding: (0, 0),
             custom_syntax_set: None,
@@ -488,6 +493,15 @@ impl Syntax {
         self
     }
 
+    /// Set a fixed code-column width in terminal cells, excluding the number
+    /// gutter and horizontal padding. A narrower parent shrinks the column.
+    /// Long lines are cropped unless [`Self::word_wrap`] is enabled.
+    #[must_use]
+    pub fn code_width(mut self, width: impl Into<Option<usize>>) -> Self {
+        self.code_width = width.into();
+        self
+    }
+
     /// Set the style for line numbers.
     #[must_use]
     pub fn line_number_style(mut self, style: Style) -> Self {
@@ -643,12 +657,14 @@ impl Syntax {
         // Direct rendering retains width zero as the natural-width mode used
         // by inline code. Console adapters reject empty viewports separately.
         let wrapping_cap = max_width.unwrap_or(usize::MAX);
-        let max_width = max_width.filter(|width| *width > 0);
-        let horizontal_padding =
-            max_width.map_or(self.padding.1, |width| self.padding.1.min(width));
+        let viewport_width = max_width.filter(|width| *width > 0);
 
-        // Calculate line number width (digits only).
-        let source_lines = self.source_lines.clone().unwrap_or(0..usize::MAX);
+        // A zero-width code column without a gutter emits only outer padding.
+        let source_lines = if self.code_width == Some(0) && !self.line_numbers {
+            0..0
+        } else {
+            self.source_lines.clone().unwrap_or(0..usize::MAX)
+        };
         let trailing_blank =
             self.source_lines.is_some() && (code.is_empty() || code.ends_with('\n'));
         let ranges = if self.stylized_ranges.is_empty() {
@@ -666,36 +682,41 @@ impl Syntax {
                 })
                 .collect()
         };
-        let line_num_width = if self.line_numbers {
-            let line_count = code.lines().count() + usize::from(trailing_blank);
-            self.start_line
-                .saturating_add(line_count.saturating_sub(1))
-                .to_string()
-                .len()
-        } else {
-            0
-        };
-        let line_number_padding = 2usize; // Rich-style line number gutter
-        let line_prefix_width = if self.line_numbers {
-            line_number_padding + line_num_width + 1 // +1 for trailing space after number
-        } else {
-            0
-        };
+        let line_prefix_width = self.gutter_width();
+        let line_num_width = line_prefix_width.saturating_sub(3);
         let line_number_style = base_bg_style.combine(&self.line_number_style);
+        let side_padding = self.padding.1.saturating_mul(2);
+        let frame_width = self.code_width.map(|width| {
+            width
+                .saturating_add(line_prefix_width)
+                .saturating_add(side_padding)
+        });
+        let max_width = match (viewport_width, frame_width) {
+            (Some(viewport), Some(frame)) => Some(viewport.min(frame)),
+            (viewport, frame) => viewport.or(frame),
+        };
+        let horizontal_padding =
+            max_width.map_or(self.padding.1, |width| self.padding.1.min(width));
 
         // If enabled, wrap the *code content* to this cell width (excluding gutter).
         //
         // Python Rich's `Syntax` wraps to the full available console width (minus any line number
         // gutter) and then applies padding externally, which can crop a character that no longer
-        // fits once padding is added. To match that behavior, we *do not* subtract horizontal
-        // padding here; instead we crop/pad the final segment stream to `max_width` below.
+        // fits once padding is added. Preserve that automatic-width behavior; an explicit
+        // code column takes its width from the space inside both the padding and gutter.
         //
         // Wrapping is whitespace-preserving (tuned for code rather than prose reflow).
         let wrap_width = self.word_wrap.and_then(|w| {
             if w == 0 {
                 return None;
             }
-            let available = wrapping_cap.saturating_sub(line_prefix_width);
+            let available = if let Some(frame) = max_width.filter(|_| self.code_width.is_some()) {
+                frame
+                    .saturating_sub(line_prefix_width)
+                    .saturating_sub(side_padding)
+            } else {
+                wrapping_cap.saturating_sub(line_prefix_width)
+            };
             if available == 0 {
                 None
             } else {
@@ -857,7 +878,7 @@ impl Syntax {
                 content_line.extend(visual_line.render("").into_iter().map(Segment::into_owned));
 
                 if let Some(cap) = max_width
-                    && horizontal_padding > 0
+                    && (horizontal_padding > 0 || self.code_width.is_some())
                 {
                     let inner_width = cap.saturating_sub(horizontal_padding.saturating_mul(2));
                     content_line = crate::segment::adjust_line_length(
@@ -892,7 +913,14 @@ impl Syntax {
             segments.push(Segment::line());
         }
 
-        if let Some(width) = max_width {
+        // Rich's outer Padding fills the parent allocation; the fixed code
+        // column inside it has already been cropped to its own width.
+        let output_width = if self.padding == (0, 0) {
+            max_width
+        } else {
+            viewport_width.or(max_width)
+        };
+        if let Some(width) = output_width {
             pad_segments_to_width(segments, width, Some(&base_bg_style))
         } else {
             segments
@@ -1211,6 +1239,63 @@ impl Syntax {
     pub fn plain_text(&self) -> String {
         self.code.clone()
     }
+
+    fn gutter_width(&self) -> usize {
+        if !self.line_numbers {
+            return 0;
+        }
+        // Dedenting drops a final whitespace-only line without a newline.
+        // A selected excerpt explicitly retains the resulting trailing blank.
+        let source = if self.dedent {
+            self.code.trim_end_matches([' ', '\t'])
+        } else {
+            &self.code
+        };
+        let trailing_blank =
+            self.source_lines.is_some() && (source.is_empty() || source.ends_with('\n'));
+        let line_count = source
+            .lines()
+            .count()
+            .saturating_add(usize::from(trailing_blank));
+        // Pointer (two cells), right-aligned number, then a separating space.
+        let last_line = self.start_line.saturating_add(line_count.saturating_sub(1));
+        let digits = last_line.ilog10() as usize + 1;
+        digits + 3
+    }
+}
+
+impl RichMeasure for Syntax {
+    fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
+        let gutter = self.gutter_width();
+        let code_width = self.code_width.unwrap_or_else(|| {
+            let prefix = self.dedent.then(|| common_indent(&self.code));
+            let range = self.source_lines.clone().unwrap_or(0..usize::MAX);
+            let natural = self
+                .code
+                .lines()
+                .take(range.end)
+                .skip(range.start)
+                .map(|line| {
+                    let line = prefix.map_or(line, |prefix| strip_indent(line, prefix));
+                    line.chars().fold(0usize, |column, ch| {
+                        column.saturating_add(if ch == '\t' {
+                            self.tab_size - column % self.tab_size
+                        } else {
+                            cells::get_character_cell_size(ch)
+                        })
+                    })
+                })
+                .max()
+                .unwrap_or(0);
+            self.word_wrap
+                .filter(|&width| width > 0)
+                .map_or(natural, |width| width.min(natural))
+        });
+        let width = code_width
+            .saturating_add(gutter)
+            .saturating_add(self.padding.1.saturating_mul(2));
+        Measurement::new(gutter.saturating_sub(1), width).with_maximum(options.max_width)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1437,7 +1522,7 @@ impl SyntaxStyleRange {
     }
 }
 
-fn dedent_code(code: &str) -> String {
+fn common_indent(code: &str) -> &str {
     let mut common_indent: Option<&str> = None;
     for line in code.lines() {
         let indent_len = line
@@ -1461,7 +1546,19 @@ fn dedent_code(code: &str) -> String {
         });
     }
 
-    let prefix = common_indent.unwrap_or("");
+    common_indent.unwrap_or("")
+}
+
+fn strip_indent<'a>(line: &'a str, prefix: &str) -> &'a str {
+    if line.bytes().all(|c| matches!(c, b' ' | b'\t')) {
+        ""
+    } else {
+        line.strip_prefix(prefix).unwrap_or(line)
+    }
+}
+
+fn dedent_code(code: &str) -> String {
+    let prefix = common_indent(code);
     let mut out = String::with_capacity(code.len());
     for line in LinesWithEndings::from(code) {
         let body = line.strip_suffix('\n').unwrap_or(line);
@@ -1470,9 +1567,7 @@ fn dedent_code(code: &str) -> String {
         } else {
             body
         };
-        if !body.bytes().all(|c| matches!(c, b' ' | b'\t')) {
-            out.push_str(body.strip_prefix(prefix).unwrap_or(body));
-        }
+        out.push_str(strip_indent(body, prefix));
         if line.ends_with('\n') {
             out.push('\n');
         }
