@@ -338,13 +338,26 @@ impl Text {
         }
     }
 
-    /// Append another Text object, merging spans.
+    /// Append another Text object, retaining its base style underneath its spans.
     pub fn append_text(&mut self, other: &Text) {
+        if other.is_empty() {
+            return;
+        }
         let offset = self.length;
         self.plain.push_str(&other.plain);
         self.length += other.length;
 
-        // Adjust and add spans from other text
+        // Text::styled already represents the base as a full-length first
+        // span. Text::set_style and FromAnsiOptions can supply a base alone.
+        if !other.style.is_null()
+            && other.style != Style::default()
+            && !other.spans.first().is_some_and(|span| {
+                span.start == 0 && span.end == other.length && span.style == other.style
+            })
+        {
+            self.spans
+                .push(Span::new(offset, self.length, other.style.clone()));
+        }
         for span in &other.spans {
             self.spans.push(span.move_right(offset, self.length));
         }
@@ -562,10 +575,27 @@ impl Text {
         }
     }
 
+    /// Make empty text with the same base style and rendering options.
+    #[must_use]
+    pub fn blank_copy(&self) -> Self {
+        Self {
+            plain: String::new(),
+            spans: Vec::new(),
+            length: 0,
+            style: self.style.clone(),
+            justify: self.justify,
+            overflow: self.overflow,
+            no_wrap: self.no_wrap,
+            end: self.end.clone(),
+            tab_size: self.tab_size,
+        }
+    }
+
     /// Join an iterator of Text objects with this text as separator.
     ///
     /// Creates a new Text by concatenating all items with this text inserted
-    /// between each pair. Similar to `str::join()` but for styled Text.
+    /// between each pair. The result inherits the separator's base style and
+    /// rendering options. The separator's spans apply only between items.
     ///
     /// # Examples
     ///
@@ -580,7 +610,7 @@ impl Text {
     where
         I: IntoIterator<Item = &'a Self>,
     {
-        let mut result = Self::new("");
+        let mut result = self.blank_copy();
         let mut first = true;
 
         for item in items {
@@ -1128,17 +1158,7 @@ impl Text {
                 .fold(self.style.clone(), |style, span| style.combine(&span.style))
         };
 
-        let mut justified = Self {
-            plain: String::new(),
-            spans: Vec::new(),
-            length: 0,
-            style: self.style.clone(),
-            justify: self.justify,
-            overflow: self.overflow,
-            no_wrap: self.no_wrap,
-            end: self.end.clone(),
-            tab_size: self.tab_size,
-        };
+        let mut justified = self.blank_copy();
         for (index, word) in words.iter().enumerate() {
             justified.append_text(word);
             if index >= gaps {
@@ -2424,6 +2444,67 @@ mod tests {
         // Second span should be offset
         assert_eq!(a.spans()[1].start, 5);
         assert_eq!(a.spans()[1].end, 10);
+    }
+
+    #[test]
+    fn composed_text_retains_base_links_and_nested_overrides() {
+        let outer = Style::parse("bold on green").unwrap();
+        let inner = Style::parse("italic red")
+            .unwrap()
+            .link("https://example.org");
+        let child = Text::from_ansi_with_options(
+            "a\x1b[22;34m界",
+            &FromAnsiOptions {
+                style: inner.clone(),
+                ..FromAnsiOptions::default()
+            },
+        );
+        let mut text = Text::new("左");
+        text.set_style(outer.clone());
+        text += child;
+        text.append("右");
+        let segments = text.render("");
+        assert_eq!(
+            segments.iter().map(|s| s.text.as_ref()).collect::<Vec<_>>(),
+            ["左", "a", "界", "右"]
+        );
+        assert_eq!(segments[0].style.as_ref(), Some(&outer));
+        let combined = outer.combine(&inner);
+        assert_eq!(segments[1].style.as_ref(), Some(&combined));
+        let sgr = Style::parse("not dim not bold color(4)").unwrap();
+        assert_eq!(segments[2].style.as_ref(), Some(&combined.combine(&sgr)));
+        assert_eq!(segments[3].style.as_ref(), Some(&outer));
+    }
+
+    #[test]
+    fn join_inherits_separator_options_and_keeps_overlays_local() {
+        let base = Style::new().italic();
+        let mut separator = Text::new("|");
+        separator.set_style(base.clone());
+        separator.stylize_all(Style::new().bold());
+        separator.end = "!".to_string();
+        separator.tab_size = 3;
+        separator.justify = JustifyMethod::Right;
+        separator.overflow = OverflowMethod::Ellipsis;
+        separator.no_wrap = true;
+
+        let mut child = Text::new("文");
+        let link = Style::new().link("https://example.org");
+        child.set_style(link.clone());
+        let joined = separator.join([&child, &Text::new("x")]);
+        let segments = joined.render("");
+        assert_eq!(joined.plain(), "文|x");
+        assert_eq!(segments[0].style.as_ref(), Some(&base.combine(&link)));
+        assert_eq!(segments[1].style.as_ref(), Some(&base.clone().bold()));
+        assert_eq!(segments[2].style.as_ref(), Some(&base));
+        for result in [joined, separator.join([])] {
+            assert_eq!(result.style(), &base);
+            assert_eq!(result.end, "!");
+            assert_eq!(result.tab_size, 3);
+            assert_eq!(result.justify, JustifyMethod::Right);
+            assert_eq!(result.overflow, OverflowMethod::Ellipsis);
+            assert!(result.no_wrap);
+        }
     }
 
     #[test]
