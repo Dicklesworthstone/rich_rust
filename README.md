@@ -964,6 +964,16 @@ let syntax = Syntax::new(code, "rust")
 console.print_renderable(&syntax);
 ```
 
+Choose `.theme("ansi_dark")` or `.theme("ansi_light")` to use the terminal's
+native standard/bright colors with a transparent background. Comments are dim,
+unclassified text keeps the terminal's foreground, and unpadded rows retain their
+natural width. Explicit padding creates a rectangular block, and
+`background_color(...)` supplies a background when desired. Both themes work
+with `highlight`, source excerpts, line numbers, and Markdown's block/inline
+theme builders. A custom theme registry containing the same name takes
+precedence. Token colors follow Syntect's lexical scopes, so classifications can
+differ from Pygments for some languages.
+
 Rust highlighting preserves nested block comments, quoted strings, and raw
 strings across lines, including when `line_range` starts inside a token. Syntect
 receives the source tabs and line endings before display formatting, preserving

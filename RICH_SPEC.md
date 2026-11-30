@@ -2899,6 +2899,14 @@ for subsequent visible lines. Direct `Syntax::render(None)` and
 `Syntax::render(Some(0))` retain natural-width output. Clipping preserves styles
 and hyperlinks on retained segments in both renderables.
 
+Syntax's `ansi_dark` and `ansi_light` themes preserve terminal-native color
+indices and absent backgrounds rather than converting an RGB theme. Unpadded
+transparent rows retain their natural width. Explicit padding, background
+overrides, custom gutter styles, and custom registries remain available. The
+scope parser retains multiline lexical state through source excerpts, and
+Markdown's block/inline theme builders use the same palettes. Token families
+follow Syntect scopes; full Pygments classification parity is not established.
+
 `Progress` separates display lifetime from task timing. Starting or stopping the
 display does not start or stop task clocks. Pausing a task excludes the paused
 interval from its active elapsed time; completion freezes that time. Changing a

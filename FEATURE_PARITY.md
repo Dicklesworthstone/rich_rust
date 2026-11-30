@@ -132,6 +132,16 @@ lists, and blockquotes share Text's full-justification behavior; headings, code,
 and table-cell alignments remain independent. Focused Markdown regressions cover
 hard breaks, final lines, nested gutters, styling, hyperlinks, and narrow widths.
 
+Syntax supports `ansi_dark` and `ansi_light` as terminal-native palettes with
+transparent backgrounds, native standard/bright token colors, dim comments and
+line numbers, and natural row widths when no padding is requested. Explicit
+backgrounds, padding, and gutter styles remain supported. Scope parsing retains
+multiline state through excerpts; source-range styles and links survive wrapping.
+Markdown block and inline code use these palettes through their existing theme
+builders. Custom theme registries take precedence for matching names. The public
+E2E cases include independent Python Rich 13.9.4 token-style references; Syntect
+and Pygments token classifications are not claimed to match for every language.
+
 Markdown's nested quote/list regressions in `tests/e2e_markdown.rs` cover restored
 outer quote context, ordered marker widths, styled links, and available-width
 accounting for contained code, tables, and rules. The tests check structure and

@@ -39,6 +39,289 @@ fn render_syntax_to_text(syntax: &Syntax) -> String {
     console.export_renderable_text(syntax)
 }
 
+fn syntax_style_at(text: &Text, needle: &str) -> Style {
+    let byte = text.plain().find(needle).expect("highlighted token exists");
+    let index = text.plain()[..byte].chars().count();
+    text.slice(index, index + 1)
+        .render("")
+        .first()
+        .and_then(|segment| segment.style.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn ansi_themes_render_without_an_opaque_background_or_width_fill() {
+    // Python Rich 13.9.4: Syntax("x = 1\ny = 2", "python", theme=theme)
+    // at width 24 yields these two natural-width rows for both ANSI themes.
+    let console = Console::builder()
+        .width(24)
+        .force_terminal(true)
+        .color_system(ColorSystem::TrueColor)
+        .build();
+    for theme in ["ansi_dark", "ansi_light"] {
+        assert!(Syntax::available_themes().iter().any(|name| name == theme));
+        let syntax = Syntax::new("x = 1\ny = 2", "python").theme(theme);
+        let segments = syntax.render(Some(24)).expect("built-in ANSI theme");
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "x = 1\ny = 2\n");
+        assert!(segments.iter().all(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_none_or(|style| style.bgcolor.is_none())
+        }));
+        assert_eq!(console.export_renderable_text(&syntax), plain);
+        assert_eq!(
+            console.export_renderable_text(&syntax.clone().code_width(12)),
+            plain
+        );
+
+        let mut ansi = Vec::new();
+        console.print_segments_to(&mut ansi, &segments).unwrap();
+        let ansi = String::from_utf8(ansi).unwrap();
+        assert!(
+            !ansi.contains("38;2;"),
+            "ANSI theme emitted RGB colors: {ansi:?}"
+        );
+        assert!(
+            !ansi.contains("48;"),
+            "ANSI theme forced a background: {ansi:?}"
+        );
+    }
+    assert!(matches!(
+        Syntax::new("x", "python")
+            .theme("no-such-theme")
+            .render(Some(24)),
+        Err(SyntaxError::UnknownTheme(_))
+    ));
+}
+
+#[test]
+fn ansi_highlight_token_styles_match_python_rich_reference() {
+    use rich_rust::style::Attributes;
+    use rich_rust::text::JustifyMethod;
+
+    // Reference: Rich 13.9.4 Syntax.highlight and Text.get_style_at_offset.
+    let source = "def hello():\n    return 42 # note\nprint(\"hi\")";
+    for (theme, blue, green, cyan) in [("ansi_dark", 12, 10, 14), ("ansi_light", 4, 2, 6)] {
+        let highlighted = Syntax::new("", "python").theme(theme).highlight(source);
+        assert_eq!(highlighted.plain(), format!("{source}\n"));
+        assert_eq!(highlighted.style().bgcolor, None);
+        assert_eq!(highlighted.justify, JustifyMethod::Default);
+        for (token, color) in [
+            ("def", blue),
+            ("hello", green),
+            ("return", blue),
+            ("42", blue),
+            ("print", cyan),
+            ("\"hi\"", 3),
+        ] {
+            let style = syntax_style_at(&highlighted, token);
+            assert_eq!(
+                style.color,
+                Some(Color::from_ansi(color)),
+                "{theme}: {token}"
+            );
+            assert_eq!(style.bgcolor, None);
+        }
+        let comment = syntax_style_at(&highlighted, "# note");
+        assert!(comment.attributes.contains(Attributes::DIM));
+        assert!(!comment.attributes.contains(Attributes::ITALIC));
+        assert_eq!(comment.color, None);
+        assert_eq!(comment.bgcolor, None);
+    }
+}
+
+#[test]
+fn ansi_line_numbers_use_dim_default_and_preserve_explicit_styles() {
+    use rich_rust::style::Attributes;
+
+    for theme in ["ansi_dark", "ansi_light"] {
+        let syntax = Syntax::new("x = 1\ny = 2", "python")
+            .theme(theme)
+            .line_numbers(true)
+            .highlight_lines([2]);
+        let segments = syntax.render(Some(24)).expect("ANSI gutter");
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "  1 x = 1\n❱ 2 y = 2\n");
+        let first = segments
+            .iter()
+            .find(|segment| segment.text.contains("1 "))
+            .unwrap();
+        assert!(
+            first
+                .style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::DIM)
+        );
+        assert_eq!(first.style.as_ref().unwrap().color, None);
+        let marked = segments
+            .iter()
+            .find(|segment| segment.text == "2 ")
+            .unwrap();
+        assert!(!marked.style.as_ref().is_some_and(|style| {
+            style
+                .attributes
+                .intersects(Attributes::DIM | Attributes::BOLD)
+        }));
+
+        let custom = Style::new().bold().color(Color::from_ansi(5));
+        let syntax = syntax.line_number_style(custom.clone());
+        let segments = syntax.render(Some(24)).unwrap();
+        let first = segments
+            .iter()
+            .find(|segment| segment.text.contains("1 "))
+            .unwrap();
+        assert_eq!(first.style.as_ref().unwrap().color, custom.color);
+        assert!(
+            first
+                .style
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD)
+        );
+    }
+}
+
+#[test]
+fn ansi_background_overrides_and_padding_remain_explicit() {
+    use rich_rust::renderables::Renderable;
+
+    let background = Color::from_rgb(16, 32, 48);
+    let console = Console::builder().width(24).force_terminal(false).build();
+    for theme in ["ansi_dark", "ansi_light"] {
+        let syntax = Syntax::new("x = 1\ny = 2", "python").theme(theme);
+        let padded = syntax.clone().padding(1, 1);
+        let expected = "                        \n x = 1                  \n y = 2                  \n                        \n";
+        assert_eq!(console.export_renderable_text(&padded), expected);
+        for height in 0..=4 {
+            let mut options = console.options();
+            options.height = Some(height);
+            let visible: String = Renderable::render(&padded, &console, &options)
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(
+                visible.lines().collect::<Vec<_>>(),
+                expected.lines().take(height).collect::<Vec<_>>(),
+                "theme={theme}, height={height}"
+            );
+        }
+        let opaque = syntax.clone().background_color(background.clone());
+        assert_eq!(
+            console.export_renderable_text(&opaque),
+            "x = 1                   \ny = 2                   \n"
+        );
+        assert_eq!(
+            opaque.highlight("x = 1").style().bgcolor,
+            Some(background.clone())
+        );
+        for segment in opaque.render(Some(24)).unwrap() {
+            if !segment.text.trim_end_matches('\n').is_empty() {
+                assert_eq!(segment.style.unwrap().bgcolor, Some(background.clone()));
+            }
+        }
+        assert_eq!(
+            console
+                .export_renderable_text(&syntax.background_color(Color::parse("default").unwrap())),
+            "x = 1\ny = 2\n"
+        );
+    }
+}
+
+#[test]
+fn ansi_excerpt_wrapping_keeps_multiline_context_and_source_links() {
+    use rich_rust::style::Attributes;
+
+    let link = "https://example.com/source";
+    let syntax = Syntax::new("\"\"\"open\nhidden\nclose\"\"\"\nvalue = 7", "python")
+        .theme("ansi_dark")
+        .line_range(2..=3)
+        .word_wrap(Some(8))
+        .stylize_range(Style::new().underline().link(link), (2, 0)..(2, 6));
+    let segments = syntax.render(Some(8)).expect("ANSI excerpt");
+    let plain: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(plain, "hidden\nclose\"\"\"\n");
+    assert!(
+        segments.iter().any(|segment| {
+            segment.text.contains("hidden")
+                && segment.style.as_ref().is_some_and(|style| {
+                    style.color == Some(Color::from_ansi(3))
+                        && style.bgcolor.is_none()
+                        && style.attributes.contains(Attributes::UNDERLINE)
+                        && style.link.as_deref() == Some(link)
+                })
+        }),
+        "segments: {segments:#?}"
+    );
+    for width in [1, 3, 5, 8] {
+        let console = Console::builder().width(width).build();
+        let output = console.export_renderable_text(&syntax);
+        assert!(
+            output
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) <= width)
+        );
+    }
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn ansi_themes_flow_through_markdown_block_and_inline_code() {
+    use rich_rust::renderables::{Markdown, Renderable};
+
+    let console = Console::builder().width(24).force_terminal(false).build();
+    for (theme, blue) in [("ansi_dark", 12), ("ansi_light", 4)] {
+        let markdown = Markdown::new("```python\nx = 1\n```").code_theme(theme);
+        let segments = Renderable::render(&markdown, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(
+            plain,
+            "                        \n x = 1                  \n                        \n"
+        );
+        assert!(segments.iter().all(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_none_or(|style| style.bgcolor.is_none())
+        }));
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains('1')
+                && segment
+                    .style
+                    .as_ref()
+                    .and_then(|style| style.color.as_ref())
+                    == Some(&Color::from_ansi(blue))
+        }));
+
+        let inline = Markdown::new("Use `x = 1` now.")
+            .code_theme("python-rich-default")
+            .inline_code_lexer("python")
+            .inline_code_theme(theme)
+            .code_style(Style::new().bold());
+        let segments = Renderable::render(&inline, &console, &console.options());
+        assert!(segments.iter().any(|segment| segment.text.contains('1')
+            && segment.style.as_ref().is_some_and(|style| {
+                style.color == Some(Color::from_ansi(blue)) && style.bgcolor.is_none()
+            })));
+    }
+}
+
 #[test]
 fn highlight_returns_composable_text_with_source_styles_and_no_frame() {
     let syntax = Syntax::new("other code", "rust")

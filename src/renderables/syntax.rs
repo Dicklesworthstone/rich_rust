@@ -101,8 +101,8 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet, SyntaxSetBuilder};
+use syntect::highlighting::{ScopeSelectors, Theme, ThemeSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet, SyntaxSetBuilder};
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -110,6 +110,170 @@ static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 const PYTHON_RICH_THEME: &str = "python-rich-default";
 const PYTHON_RICH_FALLBACK_THEME: &str = "base16-ocean.dark";
+
+static ANSI_DARK_THEME: LazyLock<AnsiSyntaxTheme> = LazyLock::new(|| AnsiSyntaxTheme::new(true));
+static ANSI_LIGHT_THEME: LazyLock<AnsiSyntaxTheme> = LazyLock::new(|| AnsiSyntaxTheme::new(false));
+
+/// Rich's terminal-native palettes mapped to Syntect lexical scope families.
+/// Keeping the styles separate from RGB themes preserves absent foregrounds,
+/// dim comments, and the terminal's own standard/bright color definitions.
+struct AnsiSyntaxTheme {
+    styles: Vec<(ScopeSelectors, Style)>,
+}
+
+impl AnsiSyntaxTheme {
+    fn new(dark: bool) -> Self {
+        let brightness = u8::from(dark) * 8;
+        let color = |index: u8| Style::new().color(Color::from_ansi(index + brightness));
+        let styles = [
+            (
+                "text.whitespace",
+                Style::new().color(Color::from_ansi(if dark { 8 } else { 7 })),
+            ),
+            ("comment", Style::new().dim()),
+            ("comment.line.preprocessor, meta.preprocessor", color(6)),
+            ("keyword, storage", color(4)),
+            ("keyword.operator", Style::new()),
+            ("keyword.operator.word, keyword.operator.logical.python", color(5)),
+            ("storage.type, support.type, entity.name.type", color(6)),
+            (
+                "storage.type.function, storage.type.class, storage.type.struct, storage.type.enum, storage.type.trait",
+                color(4),
+            ),
+            ("support.function, support.constant", color(6)),
+            ("entity.name.function", color(2)),
+            ("entity.name.namespace, entity.name.module", color(6).underline()),
+            ("entity.name.class, entity.name.type.class", color(2).underline()),
+            ("entity.name.exception", color(6)),
+            (
+                "entity.name.function.decorator, entity.name.tag.decorator, meta.function.decorator",
+                color(5).bold(),
+            ),
+            ("variable, constant.other", color(1)),
+            ("variable.parameter", Style::new()),
+            ("variable.other.member", color(6)),
+            ("constant.language", color(4)),
+            (
+                "entity.name.tag",
+                Style::new().color(Color::from_ansi(12)),
+            ),
+            (
+                // Syntect classifies Python docstrings as documentation
+                // comments; Rich's Python lexer keeps them in String.Doc.
+                "string, constant.character, comment.block.documentation.python",
+                Style::new().color(Color::from_ansi(3)),
+            ),
+            ("constant.numeric", color(4)),
+            (
+                "markup.deleted",
+                Style::new().color(Color::from_ansi(9)),
+            ),
+            ("markup.inserted", color(2)),
+            ("markup.heading", Style::new().bold()),
+            ("markup.heading.2", color(5).bold()),
+            ("markup.prompt", Style::new().bold()),
+            (
+                "invalid",
+                Style::new().color(Color::from_ansi(1)).underline(),
+            ),
+        ]
+        .into_iter()
+        .map(|(selector, style)| {
+            (
+                selector.parse().expect("valid built-in ANSI scope selector"),
+                style,
+            )
+        })
+        .collect();
+        Self { styles }
+    }
+
+    fn style_for(&self, scopes: &ScopeStack) -> Style {
+        self.styles
+            .iter()
+            .filter_map(|(selector, style)| {
+                selector
+                    .does_match(scopes.as_slice())
+                    .map(|power| (power, style))
+            })
+            .max_by(|(left, _), (right, _)| left.cmp(right))
+            .map_or_else(Style::new, |(_, style)| style.clone())
+    }
+}
+
+/// A scope parser has to outlive each physical line and seed source excerpts,
+/// just like the RGB highlighter. No color quantization is involved.
+struct AnsiSyntaxHighlighter<'a> {
+    theme: &'static AnsiSyntaxTheme,
+    state: ParseState,
+    scopes: ScopeStack,
+    background: Option<&'a Color>,
+    keep_newlines: bool,
+}
+
+impl<'a> AnsiSyntaxHighlighter<'a> {
+    fn new(
+        syntax: &SyntaxReference,
+        theme: &'static AnsiSyntaxTheme,
+        background: Option<&'a Color>,
+        keep_newlines: bool,
+    ) -> Self {
+        Self {
+            theme,
+            state: ParseState::new(syntax),
+            scopes: ScopeStack::new(),
+            background,
+            keep_newlines,
+        }
+    }
+
+    fn append_token(&self, token: &str, output: &mut Text) {
+        let token = if self.keep_newlines {
+            token
+        } else {
+            token.strip_suffix('\n').unwrap_or(token)
+        };
+        if token.is_empty() {
+            return;
+        }
+        let mut style = self.theme.style_for(&self.scopes);
+        if let Some(background) = self.background {
+            style = style.bgcolor(background.clone());
+        }
+        output.append_styled(token, style);
+    }
+
+    fn highlight_line(
+        &mut self,
+        line: &str,
+        syntax_set: &SyntaxSet,
+        mut output: Option<&mut Text>,
+    ) {
+        let Ok(operations) = self.state.parse_line(line, syntax_set) else {
+            if let Some(output) = output {
+                self.append_token(line, output);
+            }
+            return;
+        };
+        let mut start = 0;
+        for (end, operation) in operations {
+            if start < end
+                && let Some(output) = output.as_deref_mut()
+            {
+                self.append_token(&line[start..end], output);
+            }
+            // Parser-generated scope operations are normally valid. A malformed
+            // custom grammar must not discard the source or panic rendering.
+            let _ = self.scopes.apply(&operation);
+            start = end;
+        }
+        if start < line.len()
+            && let Some(output) = output
+        {
+            self.append_token(&line[start..], output);
+        }
+    }
+}
 
 /// Error type for syntax highlighting operations.
 #[derive(Debug, Clone)]
@@ -174,7 +338,7 @@ pub struct Syntax {
     /// Width of the code column, excluding line numbers and outer padding.
     code_width: Option<usize>,
     /// Style for the line number column.
-    line_number_style: Style,
+    line_number_style: Option<Style>,
     /// Padding around the code block.
     padding: (usize, usize),
     /// Optional custom syntax set (loaded from user paths).
@@ -201,7 +365,7 @@ impl Default for Syntax {
             tab_size: 4,
             word_wrap: None,
             code_width: None,
-            line_number_style: Style::new().color_str("bright_black").unwrap_or_default(),
+            line_number_style: None,
             padding: (0, 0),
             custom_syntax_set: None,
             custom_theme_set: None,
@@ -448,7 +612,12 @@ impl Syntax {
     /// Set the theme for syntax highlighting.
     ///
     /// Common themes: "python-rich-default", "base16-ocean.dark", "base16-ocean.light",
-    /// `InspiredGitHub`, `Solarized (dark)`, `Solarized (light)`
+    /// `InspiredGitHub`, `Solarized (dark)`, `Solarized (light)`.
+    ///
+    /// `ansi_dark` and `ansi_light` use the terminal's native colors and leave
+    /// the background unset. Their token styles follow Syntect lexical scopes.
+    /// An explicit background override still applies to tokens and padding.
+    /// A supplied theme registry containing the same name takes precedence.
     #[must_use]
     pub fn theme(mut self, theme_name: impl Into<String>) -> Self {
         self.theme_name = theme_name.into();
@@ -495,7 +664,7 @@ impl Syntax {
     /// Set the style for line numbers.
     #[must_use]
     pub fn line_number_style(mut self, style: Style) -> Self {
-        self.line_number_style = style;
+        self.line_number_style = Some(style);
         self
     }
 
@@ -510,7 +679,7 @@ impl Syntax {
     #[must_use]
     pub fn available_themes() -> Vec<String> {
         let mut themes: Vec<String> = THEME_SET.themes.keys().cloned().collect();
-        themes.push(PYTHON_RICH_THEME.to_string());
+        themes.extend([PYTHON_RICH_THEME, "ansi_dark", "ansi_light"].map(str::to_string));
         themes.sort();
         themes.dedup();
         themes
@@ -558,6 +727,11 @@ impl Syntax {
     }
 
     fn resolve_theme(&self) -> Option<&Theme> {
+        if self.ansi_theme().is_some() {
+            // The ANSI path reads lexical scopes directly; this theme is not
+            // used for its colors, but keeps existing resolution paths shared.
+            return THEME_SET.themes.get(PYTHON_RICH_FALLBACK_THEME);
+        }
         let themes = self.custom_theme_set.as_deref().unwrap_or(&THEME_SET);
         let name = if self.uses_python_rich_theme() {
             PYTHON_RICH_FALLBACK_THEME
@@ -650,8 +824,14 @@ impl Syntax {
         let background = self.theme_background(theme, rich_theme);
         let mut tokenize = self.line_tokenizer(syntax, theme, rich_theme, &background, true);
         let mut text = Text::new("");
-        text.set_style(Style::new().bgcolor(background.clone()));
-        text.justify = crate::text::JustifyMethod::Left;
+        let base_style = self.base_style(theme, rich_theme);
+        let transparent = base_style.bgcolor.as_ref().is_none_or(Color::is_default);
+        text.set_style(base_style);
+        text.justify = if transparent {
+            crate::text::JustifyMethod::Default
+        } else {
+            crate::text::JustifyMethod::Left
+        };
         text.no_wrap = self.word_wrap.unwrap_or(0) == 0;
         text.tab_size = self.tab_size;
 
@@ -730,7 +910,8 @@ impl Syntax {
         let bg = self.theme_background(theme, use_python_rich_theme);
         let mut tokenize =
             self.line_tokenizer((ps, syntax), theme, use_python_rich_theme, &bg, false);
-        let base_bg_style = Style::new().bgcolor(bg.clone());
+        let base_bg_style = self.base_style(theme, use_python_rich_theme);
+        let transparent_background = base_bg_style.bgcolor.as_ref().is_none_or(Color::is_default);
         let guide_style = base_bg_style.combine(&Style::new().dim());
         // Direct rendering retains width zero as the natural-width mode used
         // by inline code. Console adapters reject empty viewports separately.
@@ -762,7 +943,25 @@ impl Syntax {
         };
         let line_prefix_width = self.gutter_width();
         let line_num_width = line_prefix_width.saturating_sub(3);
-        let line_number_style = base_bg_style.combine(&self.line_number_style);
+        let ansi_theme = self.ansi_theme().is_some();
+        let number_style = self.line_number_style.clone().unwrap_or_else(|| {
+            if ansi_theme {
+                if transparent_background {
+                    Style::new().dim()
+                } else {
+                    Style::new().color(Color::parse("default").expect("valid default color"))
+                }
+            } else {
+                Style::new().color_str("bright_black").unwrap_or_default()
+            }
+        });
+        let line_number_style = base_bg_style.combine(&number_style);
+        let highlight_number_style =
+            if ansi_theme && transparent_background && self.line_number_style.is_none() {
+                base_bg_style.clone()
+            } else {
+                line_number_style.clone().bold()
+            };
         let side_padding = self.padding.1.saturating_mul(2);
         let frame_width = self.code_width.map(|width| {
             width
@@ -902,7 +1101,7 @@ impl Syntax {
                         ));
                         content_line.push(Segment::styled(
                             format!("{line_num:>line_num_width$} "),
-                            line_number_style.clone().bold(),
+                            highlight_number_style.clone(),
                         ));
                     } else {
                         let gutter = if visual_idx == 0 {
@@ -925,7 +1124,7 @@ impl Syntax {
                         content_line,
                         inner_width,
                         Some(base_bg_style.clone()),
-                        true,
+                        !transparent_background,
                     );
                 }
 
@@ -939,12 +1138,18 @@ impl Syntax {
                     ));
                 }
 
-                // Newline between wrapped visual lines; preserve the original newline if present.
+                // A final source row must end before bottom padding starts.
+                // Natural-width rendering without vertical padding still keeps
+                // the source's original trailing-newline behavior.
                 let is_last_visual = visual_idx + 1 == visual_lines.len();
-                if !is_last_visual || had_newline || self.source_lines.is_some() {
+                if !is_last_visual
+                    || had_newline
+                    || self.source_lines.is_some()
+                    || self.padding.0 > 0
+                {
                     segments.push(Segment::line());
-                    completed_rows += 1;
                 }
+                completed_rows += 1;
             }
         }
 
@@ -961,9 +1166,41 @@ impl Syntax {
             viewport_width.or(max_width)
         };
         if let Some(width) = output_width {
-            pad_segments_to_width(segments, width, Some(&base_bg_style))
+            fit_segments_to_width(
+                segments,
+                width,
+                Some(&base_bg_style),
+                !transparent_background || self.padding != (0, 0),
+            )
         } else {
             segments
+        }
+    }
+
+    fn ansi_theme(&self) -> Option<&'static AnsiSyntaxTheme> {
+        // An explicitly supplied registry may already use one of these names.
+        // Preserve its existing custom-theme behavior.
+        if self
+            .custom_theme_set
+            .as_ref()
+            .is_some_and(|themes| themes.themes.contains_key(&self.theme_name))
+        {
+            return None;
+        }
+        match self.theme_name.as_str() {
+            "ansi_dark" => Some(&ANSI_DARK_THEME),
+            "ansi_light" => Some(&ANSI_LIGHT_THEME),
+            _ => None,
+        }
+    }
+
+    fn base_style(&self, theme: &Theme, use_python_rich_theme: bool) -> Style {
+        if self.ansi_theme().is_some() {
+            self.background_color
+                .as_ref()
+                .map_or_else(Style::new, |color| Style::new().bgcolor(color.clone()))
+        } else {
+            Style::new().bgcolor(self.theme_background(theme, use_python_rich_theme))
         }
     }
 
@@ -993,9 +1230,14 @@ impl Syntax {
     ) -> impl FnMut(&str, Option<&mut Text>) + 'a {
         let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&syntax.name);
         let mut highlighter = HighlightLines::new(syntax, theme);
+        let mut ansi_highlighter = self.ansi_theme().map(|theme| {
+            AnsiSyntaxHighlighter::new(syntax, theme, self.background_color.as_ref(), keep_newlines)
+        });
         let mut rust_state = RustLexState::Normal;
         move |line, output| {
-            if use_python_rich_rust {
+            if let Some(highlighter) = &mut ansi_highlighter {
+                highlighter.highlight_line(line, ps, output);
+            } else if use_python_rich_rust {
                 let source = if keep_newlines {
                     line
                 } else {
@@ -1845,21 +2087,23 @@ fn fit_syntax_line(
     line: Vec<Segment<'static>>,
     width: usize,
     fill_style: Option<Style>,
+    pad: bool,
 ) -> Vec<Segment<'static>> {
-    let mut line = crate::segment::adjust_line_length(line, width, fill_style.clone(), true);
-    // Cropping a wide character can leave a cell unused. Fill that gap after
-    // cropping so even a one-cell viewport retains its row and background.
+    let mut line = crate::segment::adjust_line_length(line, width, fill_style.clone(), pad);
+    // Cropping a wide character can leave a cell unused. When padding is
+    // requested, fill that gap so a one-cell viewport retains its background.
     let used = line.iter().map(Segment::cell_length).sum::<usize>();
-    if used < width {
+    if pad && used < width {
         line.push(Segment::new(" ".repeat(width - used), fill_style));
     }
     line
 }
 
-fn pad_segments_to_width(
+fn fit_segments_to_width(
     segments: Vec<Segment<'static>>,
     width: usize,
     fill_style: Option<&Style>,
+    pad: bool,
 ) -> Vec<Segment<'static>> {
     let fill_style = fill_style.cloned();
     let mut out: Vec<Segment<'static>> = Vec::new();
@@ -1887,7 +2131,7 @@ fn pad_segments_to_width(
                 // has the effect of cropping any characters that no longer fit once padding is
                 // applied. We replicate that here by truncating/padding each final line to width.
                 let adjusted =
-                    fit_syntax_line(std::mem::take(&mut line), width, fill_style.clone());
+                    fit_syntax_line(std::mem::take(&mut line), width, fill_style.clone(), pad);
                 out.extend(adjusted);
                 out.push(Segment::line());
                 start = idx + 1;
@@ -1903,7 +2147,7 @@ fn pad_segments_to_width(
     // If there's a trailing partial line (no newline), match prior behavior by padding/truncating
     // it to width and emitting a final newline.
     if !line.is_empty() {
-        let adjusted = fit_syntax_line(line, width, fill_style);
+        let adjusted = fit_syntax_line(line, width, fill_style, pad);
         out.extend(adjusted);
         out.push(Segment::line());
     }
@@ -2823,6 +3067,8 @@ contexts:
         assert!(
             syntax
                 .line_number_style
+                .as_ref()
+                .expect("explicit style")
                 .attributes
                 .contains(Attributes::BOLD)
         );
