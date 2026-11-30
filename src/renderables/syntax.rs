@@ -577,10 +577,27 @@ impl Syntax {
         let theme = self
             .resolve_theme()
             .ok_or_else(|| SyntaxError::UnknownTheme(self.theme_name.clone()))?;
-        Ok(self.render_resolved(max_width, syntax, theme, self.uses_python_rich_theme()))
+        Ok(self.render_resolved(
+            max_width,
+            usize::MAX,
+            syntax,
+            theme,
+            self.uses_python_rich_theme(),
+        ))
     }
 
     pub(super) fn render_for_console(&self, width: usize) -> Vec<Segment<'static>> {
+        self.render_for_console_with_height(width, usize::MAX)
+    }
+
+    pub(super) fn render_for_console_with_height(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Vec<Segment<'static>> {
+        if height == 0 {
+            return Vec::new();
+        }
         let syntax = self
             .resolve_syntax()
             .unwrap_or_else(|| self.plain_text_syntax());
@@ -588,12 +605,13 @@ impl Syntax {
             Some(theme) => (theme, self.uses_python_rich_theme()),
             None => (&THEME_SET.themes[PYTHON_RICH_FALLBACK_THEME], true),
         };
-        self.render_resolved(Some(width), syntax, theme, use_python_rich_theme)
+        self.render_resolved(Some(width), height, syntax, theme, use_python_rich_theme)
     }
 
     fn render_resolved(
         &self,
         max_width: Option<usize>,
+        max_height: usize,
         (ps, syntax): (&SyntaxSet, &SyntaxReference),
         theme: &Theme,
         use_python_rich_theme: bool,
@@ -622,6 +640,12 @@ impl Syntax {
         };
         let base_bg_style = Style::new().bgcolor(bg.clone());
         let guide_style = base_bg_style.combine(&Style::new().dim());
+        // Direct rendering retains width zero as the natural-width mode used
+        // by inline code. Console adapters reject empty viewports separately.
+        let wrapping_cap = max_width.unwrap_or(usize::MAX);
+        let max_width = max_width.filter(|width| *width > 0);
+        let horizontal_padding =
+            max_width.map_or(self.padding.1, |width| self.padding.1.min(width));
 
         // Calculate line number width (digits only).
         let source_lines = self.source_lines.clone().unwrap_or(0..usize::MAX);
@@ -671,8 +695,7 @@ impl Syntax {
             if w == 0 {
                 return None;
             }
-            let cap = max_width.unwrap_or(usize::MAX);
-            let available = cap.saturating_sub(line_prefix_width);
+            let available = wrapping_cap.saturating_sub(line_prefix_width);
             if available == 0 {
                 None
             } else {
@@ -680,8 +703,10 @@ impl Syntax {
             }
         });
 
-        // Add top padding
-        for _ in 0..self.padding.0 {
+        // Count completed visual rows before constructing padding or wrapping
+        // source. An explicit height must bound allocations as well as output.
+        let mut completed_rows = self.padding.0.min(max_height);
+        for _ in 0..completed_rows {
             segments.push(Segment::line());
         }
 
@@ -691,6 +716,9 @@ impl Syntax {
             .take(source_lines.end)
             .enumerate()
         {
+            if completed_rows == max_height {
+                break;
+            }
             let line_num = self.start_line.saturating_add(idx);
 
             let normalized = line.replace("\r\n", "\n");
@@ -741,27 +769,57 @@ impl Syntax {
                 }
             }
 
-            if line_text.plain().contains('\t') {
-                line_text = line_text.expand_tabs(self.tab_size);
-            }
+            let source_indent = line_text
+                .plain()
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .fold(0usize, |column, byte| {
+                    column.saturating_add(if byte == b'\t' {
+                        self.tab_size - column % self.tab_size
+                    } else {
+                        1
+                    })
+                });
+            let remaining_rows = max_height - completed_rows;
+            let display_cells = match wrap_width {
+                Some(width) if max_height < usize::MAX => {
+                    // Include lookahead so a clipped last row still wraps at
+                    // the same word boundary as the full source line. A wide
+                    // character can consume two cells even in a one-cell row.
+                    Some(
+                        width
+                            .max(2)
+                            .saturating_mul(remaining_rows)
+                            .saturating_add(2),
+                    )
+                }
+                Some(_) => None,
+                None => max_width.map(|width| {
+                    width
+                        .saturating_sub(horizontal_padding.saturating_mul(2))
+                        .saturating_sub(line_prefix_width)
+                }),
+            };
+            line_text = expand_tabs_for_display(&line_text, self.tab_size, display_cells);
             if self.indent_guides {
-                line_text = apply_indent_guides(&line_text, self.tab_size, &guide_style);
+                line_text =
+                    apply_indent_guides(&line_text, self.tab_size, source_indent, &guide_style);
             }
             for mark in &ranges {
                 mark.apply(idx + 1, &mut line_text);
             }
 
             let visual_lines: Vec<Text> = if let Some(wrap_width) = wrap_width {
-                wrap_text_preserving_whitespace(&line_text, wrap_width)
+                wrap_text_preserving_whitespace(&line_text, wrap_width, remaining_rows)
             } else {
                 vec![line_text]
             };
 
             for (visual_idx, visual_line) in visual_lines.iter().cloned().enumerate() {
                 // Left padding (styled with background so the block background is continuous).
-                if self.padding.1 > 0 {
+                if horizontal_padding > 0 {
                     segments.push(Segment::new(
-                        " ".repeat(self.padding.1),
+                        " ".repeat(horizontal_padding),
                         Some(base_bg_style.clone()),
                     ));
                 }
@@ -798,10 +856,10 @@ impl Syntax {
                 // Highlighted code for this visual line.
                 content_line.extend(visual_line.render("").into_iter().map(Segment::into_owned));
 
-                if let Some(cap) = max_width.filter(|value| *value > 0)
-                    && self.padding.1 > 0
+                if let Some(cap) = max_width
+                    && horizontal_padding > 0
                 {
-                    let inner_width = cap.saturating_sub(self.padding.1.saturating_mul(2));
+                    let inner_width = cap.saturating_sub(horizontal_padding.saturating_mul(2));
                     content_line = crate::segment::adjust_line_length(
                         content_line,
                         inner_width,
@@ -813,9 +871,9 @@ impl Syntax {
                 segments.extend(content_line);
 
                 // Right padding
-                if self.padding.1 > 0 {
+                if horizontal_padding > 0 {
                     segments.push(Segment::new(
-                        " ".repeat(self.padding.1),
+                        " ".repeat(horizontal_padding),
                         Some(base_bg_style.clone()),
                     ));
                 }
@@ -824,16 +882,17 @@ impl Syntax {
                 let is_last_visual = visual_idx + 1 == visual_lines.len();
                 if !is_last_visual || had_newline || self.source_lines.is_some() {
                     segments.push(Segment::line());
+                    completed_rows += 1;
                 }
             }
         }
 
         // Add bottom padding
-        for _ in 0..self.padding.0 {
+        for _ in 0..self.padding.0.min(max_height - completed_rows) {
             segments.push(Segment::line());
         }
 
-        if let Some(width) = max_width.filter(|value| *value > 0) {
+        if let Some(width) = max_width {
             pad_segments_to_width(segments, width, Some(&base_bg_style))
         } else {
             segments
@@ -1421,9 +1480,64 @@ fn dedent_code(code: &str) -> String {
     out
 }
 
-fn apply_indent_guides(line: &Text, tab_size: usize, guide_style: &Style) -> Text {
+fn expand_tabs_for_display(line: &Text, tab_size: usize, max_cells: Option<usize>) -> Text {
+    let Some(max_cells) = max_cells else {
+        return line.expand_tabs(tab_size);
+    };
+
+    // A tab stop may be much larger than the viewport. Expand only the prefix
+    // that can affect visible rows, retaining the original character index of
+    // each displayed space so token styles survive partial tab expansion.
+    let mut plain = String::new();
+    let mut source_indices = Vec::new();
+    let mut column = 0usize;
+    for (source_index, character) in line.plain().chars().enumerate() {
+        let available = max_cells - column;
+        if character == '\t' {
+            let spaces = tab_size - column % tab_size;
+            let visible = spaces.min(available);
+            plain.extend(std::iter::repeat_n(' ', visible));
+            source_indices.extend(std::iter::repeat_n(source_index, visible));
+            column += visible;
+            if visible < spaces {
+                break;
+            }
+        } else {
+            let cells = cells::get_character_cell_size(character);
+            if cells > available {
+                // Keep the character that crosses the edge for the segment
+                // cropper: a partially visible wide character occupies blank
+                // cells rather than making an otherwise empty row disappear.
+                plain.push(character);
+                source_indices.push(source_index);
+                break;
+            }
+            plain.push(character);
+            source_indices.push(source_index);
+            column += cells;
+        }
+    }
+
+    let mut expanded = Text::new(plain);
+    expanded.set_style(line.style().clone());
+    for span in line.spans() {
+        let start = source_indices.partition_point(|index| *index < span.start);
+        let end = source_indices.partition_point(|index| *index < span.end);
+        if start < end {
+            expanded.stylize(start, end, span.style.clone());
+        }
+    }
+    expanded
+}
+
+fn apply_indent_guides(
+    line: &Text,
+    tab_size: usize,
+    source_indent: usize,
+    guide_style: &Style,
+) -> Text {
     let leading_spaces = line.plain().bytes().take_while(|c| *c == b' ').count();
-    if tab_size == 0 || leading_spaces < tab_size {
+    if tab_size == 0 || source_indent < tab_size {
         return line.clone();
     }
 
@@ -1452,7 +1566,7 @@ fn apply_indent_guides(line: &Text, tab_size: usize, guide_style: &Style) -> Tex
     out
 }
 
-fn wrap_text_preserving_whitespace(line: &Text, width: usize) -> Vec<Text> {
+fn wrap_text_preserving_whitespace(line: &Text, width: usize, max_lines: usize) -> Vec<Text> {
     if width == 0 {
         return vec![Text::new("")];
     }
@@ -1465,7 +1579,7 @@ fn wrap_text_preserving_whitespace(line: &Text, width: usize) -> Vec<Text> {
     let mut out = Vec::new();
     let mut start = 0usize;
 
-    while start < chars.len() {
+    while start < chars.len() && out.len() < max_lines {
         let mut cell_width = 0usize;
         let mut i = start;
         let mut last_whitespace: Option<usize> = None;
@@ -1513,6 +1627,21 @@ fn wrap_text_preserving_whitespace(line: &Text, width: usize) -> Vec<Text> {
     out
 }
 
+fn fit_syntax_line(
+    line: Vec<Segment<'static>>,
+    width: usize,
+    fill_style: Option<Style>,
+) -> Vec<Segment<'static>> {
+    let mut line = crate::segment::adjust_line_length(line, width, fill_style.clone(), true);
+    // Cropping a wide character can leave a cell unused. Fill that gap after
+    // cropping so even a one-cell viewport retains its row and background.
+    let used = line.iter().map(Segment::cell_length).sum::<usize>();
+    if used < width {
+        line.push(Segment::new(" ".repeat(width - used), fill_style));
+    }
+    line
+}
+
 fn pad_segments_to_width(
     segments: Vec<Segment<'static>>,
     width: usize,
@@ -1543,12 +1672,8 @@ fn pad_segments_to_width(
                 // Python Rich uses `Segment.split_and_crop_lines(...)` downstream of padding; that
                 // has the effect of cropping any characters that no longer fit once padding is
                 // applied. We replicate that here by truncating/padding each final line to width.
-                let adjusted = crate::segment::adjust_line_length(
-                    std::mem::take(&mut line),
-                    width,
-                    fill_style.clone(),
-                    true,
-                );
+                let adjusted =
+                    fit_syntax_line(std::mem::take(&mut line), width, fill_style.clone());
                 out.extend(adjusted);
                 out.push(Segment::line());
                 start = idx + 1;
@@ -1564,7 +1689,7 @@ fn pad_segments_to_width(
     // If there's a trailing partial line (no newline), match prior behavior by padding/truncating
     // it to width and emitting a final newline.
     if !line.is_empty() {
-        let adjusted = crate::segment::adjust_line_length(line, width, fill_style, true);
+        let adjusted = fit_syntax_line(line, width, fill_style);
         out.extend(adjusted);
         out.push(Segment::line());
     }
