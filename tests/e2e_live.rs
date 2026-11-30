@@ -672,6 +672,7 @@ fn test_progress_pipe_final_column_can_reenter_stop() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_progress_render_columns_can_refresh_and_stop_the_display() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -721,6 +722,7 @@ fn test_progress_render_columns_can_refresh_and_stop_the_display() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_progress_final_column_restart_survives_outer_stop() {
     use std::sync::atomic::{AtomicBool, Ordering};
 

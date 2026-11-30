@@ -339,25 +339,25 @@ impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
         }
 
         let repr = format!("{:?}", self.value);
-        if self.options.show_fields {
-            if let Some(fields) = struct_fields(&repr, self.expand_fields) {
-                let mut table = Table::new()
-                    .header_style(console.get_style("table.header"))
-                    .with_column(Column::new("Field"))
-                    .with_column(Column::new("Value"));
-                for (name, value) in fields {
-                    let name = Text::styled(name, console.get_style("inspect.attr"));
-                    let mut value = Text::new(value);
-                    console.apply_highlighter_to_text(options, &mut value);
-                    table.add_row_cells([name, value]);
-                }
-                output.extend(
-                    Renderable::render(&table, console, &child_options)
-                        .into_iter()
-                        .map(Segment::into_owned),
-                );
-                return truncate_inspect_height(output, height);
+        if self.options.show_fields
+            && let Some(fields) = struct_fields(&repr, self.expand_fields)
+        {
+            let mut table = Table::new()
+                .header_style(console.get_style("table.header"))
+                .with_column(Column::new("Field"))
+                .with_column(Column::new("Value"));
+            for (name, value) in fields {
+                let name = Text::styled(name, console.get_style("inspect.attr"));
+                let mut value = Text::new(value);
+                console.apply_highlighter_to_text(options, &mut value);
+                table.add_row_cells([name, value]);
             }
+            output.extend(
+                Renderable::render(&table, console, &child_options)
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
+            return truncate_inspect_height(output, height);
         }
 
         output.extend(Pretty::new(self.value).render_repr(&repr, console, &child_options));
@@ -537,9 +537,42 @@ fn wrap_styled_line_preserving_indent(line: Text, width: usize) -> Vec<Text> {
     let (indent, _) = chop_cells(indent, width.saturating_sub(2));
     let available = width - indent.len();
     let indent = line.slice(0, indent.len());
-    rest.wrap(available)
+    let chars: Vec<_> = rest.plain().chars().collect();
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let mut end = start;
+        let mut cells = 0;
+        let mut word_break = None;
+        while let Some(&character) = chars.get(end) {
+            let character_width = get_character_cell_size(character);
+            if character_width > available - cells {
+                break;
+            }
+            cells += character_width;
+            end += 1;
+            if character.is_whitespace() {
+                word_break = Some(end);
+            }
+        }
+        if end == start {
+            // A two-cell glyph cannot fit a one-cell allocation. Retain the
+            // existing crop-and-pad behavior without dropping its neighbors.
+            end += 1;
+        } else if end < chars.len() && !chars[end].is_whitespace() {
+            end = word_break.unwrap_or(end);
+        }
+        // Unlike prose wrapping, every space is significant in Debug output.
+        ranges.push(start..end);
+        start = end;
+    }
+    if ranges.is_empty() {
+        return vec![indent];
+    }
+    ranges
         .into_iter()
-        .map(|mut part| {
+        .map(|range| {
+            let mut part = rest.slice(range.start, range.end);
             if part.cell_len() > available {
                 part.truncate(available, OverflowMethod::Crop, true);
             }
@@ -1010,6 +1043,53 @@ mod tests {
     }
 
     #[test]
+    fn pretty_wrapping_preserves_significant_spaces() {
+        let value = "a     b";
+        let pretty = Pretty::new(&value);
+        let console = test_console(5);
+        assert_eq!(console.export_renderable_text(&pretty), "\"a   \n  b\"");
+        assert_eq!(console.measure(&pretty, None), Measurement::exact(5));
+        for width in 1..=9 {
+            let segments = pretty.render(&console, &console.options().update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.replace('\n', ""), format!("{value:?}"));
+            assert!(
+                split_lines(segments.into_iter())
+                    .iter()
+                    .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() <= width })
+            );
+        }
+    }
+
+    #[test]
+    fn pretty_wrapping_retains_styles_on_spaces_and_bounds_wide_glyphs() {
+        let source = "    \"a     界 e\u{301}\"";
+        let style = Style::parse("green on blue")
+            .unwrap()
+            .link("https://example.org/value");
+        for width in [3_usize, 5, 8] {
+            let lines =
+                wrap_styled_line_preserving_indent(Text::styled(source, style.clone()), width);
+            let indent = " ".repeat(4.min(width.saturating_sub(2)));
+            let plain: String = lines
+                .iter()
+                .map(|line| line.plain().strip_prefix(&indent).unwrap())
+                .collect();
+            assert_eq!(plain, source.trim_start_matches(' '));
+            for line in lines {
+                assert!(line.cell_len() <= width);
+                for segment in line.render("") {
+                    assert_eq!(segment.style.as_ref(), Some(&style));
+                }
+            }
+        }
+        assert_eq!(wrap_line_preserving_indent("界a", 1), [" ", "a"]);
+    }
+
+    #[test]
     fn adaptive_layout_refits_nested_groups_to_allocated_width() {
         let console = test_console(80);
         let value = [[1, 2], [3, 4]];
@@ -1306,15 +1386,13 @@ mod tests {
         let console = test_console(8);
         let inspect = Inspect::new(&value);
         let options = console.options();
-        assert!(
-            inspect
-                .render(&console, &options.update_width(0))
-                .is_empty()
+        assert_eq!(
+            inspect.render(&console, &options.update_width(0)),
+            Vec::<Segment<'_>>::new()
         );
-        assert!(
-            inspect
-                .render(&console, &options.update_height(0))
-                .is_empty()
+        assert_eq!(
+            inspect.render(&console, &options.update_height(0)),
+            Vec::<Segment<'_>>::new()
         );
         let header_only = inspect.render(&console, &options.update_height(1));
         assert_eq!(split_lines(header_only.into_iter()).len(), 1);

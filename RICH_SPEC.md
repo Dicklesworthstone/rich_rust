@@ -2902,8 +2902,10 @@ output was requested.
 an immutable `TaskSnapshot` outside the task mutex and returns a text or renderable
 table entry. Visible tasks share the table's column allocations; renderable cells
 receive the active console. `with_table_column` controls width, ratio, alignment,
-and wrapping. Closures `Fn(&TaskSnapshot) -> Text` are also columns. Callbacks must
-not call display lifecycle methods while rendering.
+and wrapping. Closures `Fn(&TaskSnapshot) -> Text` are also columns. Callbacks run
+outside the lifecycle lock and may stop or restart their display. Requests made
+during an active lifecycle operation return after publishing the desired state;
+the active operation reconciles the latest request before finishing.
 
 Snapshots include `fields: BTreeMap<String, Text>`. `set_field`, `update_fields`,
 and `remove_field` change metadata without altering counts or timing; multi-field

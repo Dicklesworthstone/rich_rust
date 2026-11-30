@@ -482,7 +482,7 @@ mod tests {
             let input = format!("{separator}a{separator}{separator}");
             assert_eq!(Text::from_ansi(&input).plain(), "\na\n");
         }
-        assert!(AnsiDecoder::new().decode("").is_empty());
+        assert_eq!(AnsiDecoder::new().decode(""), Vec::<Text>::new());
         // Line-buffered streaming clients still get the last carriage-return update.
         assert_eq!(AnsiDecoder::new().decode_line("old\rnew").plain(), "new");
     }
