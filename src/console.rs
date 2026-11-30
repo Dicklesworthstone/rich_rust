@@ -421,7 +421,7 @@ struct CaptureScope;
 
 impl Drop for CaptureScope {
     fn drop(&mut self) {
-        CAPTURES.with_borrow_mut(|stack| stack.pop());
+        CAPTURES.with_borrow_mut(Vec::pop);
     }
 }
 

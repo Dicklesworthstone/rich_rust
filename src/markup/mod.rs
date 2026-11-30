@@ -415,7 +415,7 @@ mod tests {
                 let literal = format!("界{slash}{tag} {slash}");
                 let escaped = render(&escape(&literal)).unwrap();
                 assert_eq!(escaped.plain(), literal);
-                assert!(escaped.spans().is_empty());
+                assert_eq!(escaped.spans(), []);
 
                 let markup = format!("[bold]{}[/bold]!", escape_before_tag(&literal));
                 let enclosed = render(&markup).unwrap();
@@ -453,7 +453,7 @@ mod tests {
             plain.plain(),
             "[link=https://example.test/Some/🚀]界🚀[/link]!"
         );
-        assert!(plain.spans().is_empty());
+        assert_eq!(plain.spans(), []);
         let raw = Console::builder()
             .emoji(false)
             .highlight(false)
