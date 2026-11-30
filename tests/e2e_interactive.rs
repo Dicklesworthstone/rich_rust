@@ -103,6 +103,181 @@ fn test_prompt_trims_trailing_whitespace() {
     assert_eq!(result, "hello");
 }
 
+#[test]
+fn test_prompt_validates_the_normalized_value_it_returns() {
+    let console = interactive_console();
+    let prompt = Prompt::new("Count").validate(|value| {
+        value
+            .parse::<u32>()
+            .map(|_| ())
+            .map_err(|_| "Enter a number".to_string())
+    });
+    let mut reader = input("42 \t\n");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), "42");
+}
+
+#[test]
+fn test_prompt_does_not_return_empty_after_trimming_required_input() {
+    let console = interactive_console();
+    let prompt = Prompt::new("Required");
+    let mut reader = input(" \t\naccepted\n");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), "accepted");
+}
+
+#[test]
+fn test_prompt_validates_normalized_defaults_without_changing_default_selection() {
+    let console = interactive_console();
+    let prompt = Prompt::new("Count").default("42  ").validate(|value| {
+        value
+            .parse::<u32>()
+            .map(|_| ())
+            .map_err(|_| "Enter a number".to_string())
+    });
+    let mut reader = input("\n");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), "42");
+}
+
+// =============================================================================
+// Password Prompt: Injected Input
+// =============================================================================
+
+#[test]
+fn test_password_reader_preserves_exact_whitespace_through_validation() {
+    let console = interactive_console();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let validated = Arc::clone(&seen);
+    let secret = "  界😀\t\u{2003}  ";
+    let prompt = Prompt::new("Password")
+        .password(true)
+        .validate(move |value| {
+            validated.lock().unwrap().push(value.to_string());
+            if value == secret {
+                Ok(())
+            } else {
+                Err("Try again".to_string())
+            }
+        });
+    let mut reader = input(&format!("wrong\n{secret}\n"));
+    console.begin_capture();
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), secret);
+    let output: String = console
+        .end_capture()
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(&*seen.lock().unwrap(), &["wrong", secret]);
+    assert!(output.contains("Try again"));
+    assert!(!output.contains(secret));
+    assert!(!output.contains("wrong"));
+}
+
+#[test]
+fn test_password_defaults_are_literal_and_hidden_from_prompt_and_debug() {
+    let console = interactive_console();
+    let secret = "  hidden-default-731\t ";
+    let prompt = Prompt::new("Password")
+        .password(true)
+        .default(secret)
+        .show_default(true);
+    assert!(!format!("{prompt:?}").contains(secret));
+    assert!(format!("{prompt:?}").contains("<redacted>"));
+
+    console.begin_capture();
+    let mut reader = input("\n");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), secret);
+    let output: String = console
+        .end_capture()
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(output, "Password: ");
+
+    let ordinary = prompt.password(false);
+    assert!(format!("{ordinary:?}").contains("hidden-default-731"));
+}
+
+#[test]
+fn test_password_reader_counts_utf8_bytes_without_line_terminators() {
+    let console = interactive_console();
+    let secret = "界😀";
+    for terminator in ["\n", "\r\n", ""] {
+        let prompt = Prompt::new("Password")
+            .password(true)
+            .max_length(secret.len());
+        let mut reader = input(&format!("{secret}{terminator}"));
+        assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), secret);
+
+        let prompt = prompt.max_length(secret.len() - 1);
+        let mut reader = input(&format!("{secret}{terminator}"));
+        let error = prompt.ask_from(&console, &mut reader).unwrap_err();
+        assert_eq!(error.input_limit(), Some(secret.len() - 1));
+        assert!(matches!(
+            error,
+            rich_rust::interactive::PromptError::InputTooLong { received, .. }
+                if received >= secret.len()
+        ));
+    }
+
+    // The ordinary prompt's established newline-inclusive limit is unchanged.
+    let mut reader = input("a\n");
+    assert!(
+        Prompt::new("Ordinary")
+            .max_length(1)
+            .ask_from(&console, &mut reader)
+            .unwrap_err()
+            .is_input_too_long()
+    );
+    let mut reader = input("a\r\n");
+    assert_eq!(
+        Prompt::new("Password")
+            .password(true)
+            .max_length(1)
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        "a"
+    );
+}
+
+#[test]
+fn test_password_reader_removes_one_line_ending_only() {
+    let console = interactive_console();
+    let prompt = Prompt::new("Password").password(true);
+    let mut reader = input("secret\r\r\n");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), "secret\r");
+    let mut reader = input("secret\r");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), "secret\r");
+}
+
+#[test]
+fn test_password_reader_accepts_whitespace_and_optional_empty_values() {
+    let console = interactive_console();
+    let prompt = Prompt::new("Password").password(true);
+    let mut reader = input(" \t \n");
+    assert_eq!(prompt.ask_from(&console, &mut reader).unwrap(), " \t ");
+    let mut reader = input("\n");
+    assert_eq!(
+        prompt
+            .allow_empty(true)
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        ""
+    );
+}
+
+#[test]
+fn test_password_non_terminal_default_never_reads_or_prints_input() {
+    let console = non_interactive_console();
+    let prompt = Prompt::new("Password").password(true).default(" secret \t");
+    let mut reader = input("unused input\n");
+    console.begin_capture();
+    assert_eq!(
+        prompt.ask_from(&console, &mut reader).unwrap(),
+        " secret \t"
+    );
+    assert_eq!(reader.position(), 0);
+    assert!(console.end_capture().is_empty());
+}
+
 // =============================================================================
 // Text Prompt: Validation
 // =============================================================================

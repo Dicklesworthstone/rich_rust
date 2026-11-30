@@ -195,11 +195,14 @@
 //! - **bd-1jm0**: Add `max_length` to `Prompt` builder
 //! - **bd-fal7**: Wire `read_line_limited` into `Prompt::ask_from`
 
-use std::io;
 use std::io::Write as _;
+use std::io::{self, IsTerminal};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
 
 use crate::console::Console;
 use crate::console::PrintOptions;
@@ -451,6 +454,7 @@ pub struct Prompt {
     allow_empty: bool,
     show_default: bool,
     markup: bool,
+    password: bool,
     validator: Option<PromptValidator>,
     max_length: usize,
 }
@@ -459,10 +463,18 @@ impl std::fmt::Debug for Prompt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Prompt")
             .field("label", &self.label)
-            .field("default", &self.default)
+            .field(
+                "default",
+                &self.default.as_deref().map(
+                    |value| {
+                        if self.password { "<redacted>" } else { value }
+                    },
+                ),
+            )
             .field("allow_empty", &self.allow_empty)
             .field("show_default", &self.show_default)
             .field("markup", &self.markup)
+            .field("password", &self.password)
             .field("max_length", &self.max_length)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .finish()
@@ -479,6 +491,7 @@ impl Prompt {
             allow_empty: false,
             show_default: true,
             markup: true,
+            password: false,
             validator: None,
             max_length: DEFAULT_MAX_INPUT_LENGTH,
         }
@@ -512,6 +525,26 @@ impl Prompt {
         self
     }
 
+    /// Read a password without displaying the entered characters.
+    ///
+    /// Passwords retain their leading and trailing whitespace. Defaults are
+    /// never displayed in this mode, including when `show_default(true)` is set,
+    /// and are redacted from this prompt's Debug representation.
+    ///
+    /// [`Self::ask`] requires a terminal for secret input and never falls back to
+    /// an echoing reader. Enter submits, Backspace removes one Unicode scalar,
+    /// Ctrl-C cancels with an interrupted I/O error, and Ctrl-D submits existing
+    /// text or returns [`PromptError::Eof`] when empty. The byte limit counts
+    /// the password's UTF-8 bytes, excluding its line terminator. Input that
+    /// exceeds the limit is discarded through the end of the line before returning
+    /// [`PromptError::InputTooLong`]. Raw mode enabled by the prompt is released
+    /// on return or unwind; preexisting raw mode remains enabled.
+    #[must_use]
+    pub const fn password(mut self, password: bool) -> Self {
+        self.password = password;
+        self
+    }
+
     /// Add validation for user input. Returning `Err(message)` prints the message and re-prompts.
     #[must_use]
     pub fn validate<F>(mut self, validator: F) -> Self
@@ -525,6 +558,8 @@ impl Prompt {
     /// Set maximum input length in bytes.
     ///
     /// If input exceeds this limit, `ask()` returns `PromptError::InputTooLong`.
+    /// Password prompts exclude the line terminator from this limit; ordinary
+    /// prompts retain their newline-inclusive byte limit.
     /// Defaults to [`DEFAULT_MAX_INPUT_LENGTH`] (64 KiB).
     #[must_use]
     pub const fn max_length(mut self, max_bytes: usize) -> Self {
@@ -535,30 +570,96 @@ impl Prompt {
     /// Ask for input using stdin.
     pub fn ask(&self, console: &Console) -> Result<String, PromptError> {
         let stdin = io::stdin();
+        if self.password {
+            return self.ask_with(console, || {
+                // Keep another password read from borrowing our temporary raw
+                // mode and then continuing after we have restored echo. The
+                // lock is released before invoking any validation callback.
+                let _input_lock = stdin.lock();
+                if !stdin.is_terminal() {
+                    return Err(PromptError::NotInteractive);
+                }
+                // Disable echo before the prompt becomes visible: a user may
+                // start typing as soon as they see it.
+                let mut raw_mode = PasswordRawMode::enter()?;
+                let newline = if raw_mode.owned { "\n" } else { "\r\n" };
+                self.print_prompt(console, true);
+                let result = read_password_events(self.max_length, event::read);
+                raw_mode.restore()?;
+                console.write_rendered_segments(vec![Segment::plain(newline)])?;
+                result
+            });
+        }
         let mut reader = stdin.lock();
         self.ask_from(console, &mut reader)
     }
 
     /// Ask for input from a provided reader (useful for tests).
+    ///
+    /// This method never changes terminal mode or echoes reader contents. For
+    /// password prompts, the caller is responsible for the reader's echo and
+    /// confidentiality; use [`Self::ask`] for protected terminal input.
     pub fn ask_from<R: io::BufRead>(
         &self,
         console: &Console,
         reader: &mut R,
+    ) -> Result<String, PromptError> {
+        self.ask_with(console, || {
+            self.print_prompt(console, false);
+            if self.password {
+                // Allow one CRLF terminator without charging it to the secret's
+                // byte budget. Storage remains bounded to at most limit + 2.
+                let line = read_line_limited(reader, self.max_length.saturating_add(2)).map_err(
+                    |error| match error {
+                        PromptError::InputTooLong { received, .. } => PromptError::InputTooLong {
+                            limit: self.max_length,
+                            received: received.saturating_sub(2),
+                        },
+                        error => error,
+                    },
+                )?;
+                let received = trim_password_newline(&line).len();
+                if received > self.max_length {
+                    return Err(PromptError::InputTooLong {
+                        limit: self.max_length,
+                        received,
+                    });
+                }
+                Ok(line)
+            } else {
+                read_line_limited(reader, self.max_length)
+            }
+        })
+    }
+
+    fn ask_with(
+        &self,
+        console: &Console,
+        mut read_line: impl FnMut() -> Result<String, PromptError>,
     ) -> Result<String, PromptError> {
         if !console.is_terminal() {
             return self.default.clone().ok_or(PromptError::NotInteractive);
         }
 
         loop {
-            self.print_prompt(console);
-
-            let line = read_line_limited(reader, self.max_length)?;
-            let input = trim_newline(&line);
+            let line = read_line()?;
+            let input = if self.password {
+                trim_password_newline(&line)
+            } else {
+                trim_newline(&line)
+            };
             let mut value = if input.is_empty() {
                 self.default.clone().unwrap_or_default()
             } else {
                 input.to_string()
             };
+
+            // Validation must inspect the same value the caller receives.
+            // Ordinary prompts historically trim trailing whitespace; secret
+            // input is literal and must retain every entered space.
+            if !self.password {
+                value.truncate(value.trim_end().len());
+            }
 
             if value.is_empty() && !self.allow_empty && self.default.is_none() {
                 self.print_error(console, "Input required.");
@@ -572,14 +673,14 @@ impl Prompt {
                 continue;
             }
 
-            value = value.trim_end().to_string();
             return Ok(value);
         }
     }
 
-    fn print_prompt(&self, console: &Console) {
+    fn print_prompt(&self, console: &Console, raw_mode: bool) {
         let mut prompt = self.label.clone();
         if self.show_default
+            && !self.password
             && let Some(default) = &self.default
         {
             let default = if self.markup {
@@ -593,22 +694,174 @@ impl Prompt {
         }
         prompt.push_str(": ");
 
+        // Raw mode disables newline translation. Let the terminal perform soft
+        // wrapping and explicitly return to column zero at label newlines.
+        if raw_mode {
+            prompt = prompt.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
         console.print_with_options(
             &prompt,
             &PrintOptions::new()
                 .with_markup(self.markup)
                 .with_no_newline(true)
-                .with_highlight(self.markup),
+                .with_highlight(self.markup)
+                .with_soft_wrap(raw_mode),
         );
     }
 
     fn print_error(&self, console: &Console, message: &str) {
         let style = Style::parse("bold red").unwrap_or_default();
+        let raw_mode = self.password && terminal::is_raw_mode_enabled().unwrap_or(false);
+        let message = if raw_mode {
+            message.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            message.to_string()
+        };
         console.print_with_options(
-            message,
-            &PrintOptions::new().with_markup(false).with_style(style),
+            &message,
+            &PrintOptions::new()
+                .with_markup(false)
+                .with_style(style)
+                .with_soft_wrap(raw_mode)
+                .with_end(if raw_mode { "\r\n" } else { "\n" }),
         );
     }
+}
+
+/// Remove one LF or CRLF terminator, retaining all other secret whitespace.
+fn trim_password_newline(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+/// Own only the raw-mode transition made for this password read.
+struct PasswordRawMode {
+    owned: bool,
+}
+
+impl PasswordRawMode {
+    fn enter() -> io::Result<Self> {
+        let owned = !terminal::is_raw_mode_enabled()?;
+        if owned {
+            terminal::enable_raw_mode()?;
+        }
+        Ok(Self { owned })
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        if self.owned {
+            terminal::disable_raw_mode()?;
+            self.owned = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PasswordRawMode {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// Read a secret without writing any of its characters to the console.
+fn read_password_events(
+    max_bytes: usize,
+    mut next_event: impl FnMut() -> io::Result<Event>,
+) -> Result<String, PromptError> {
+    let mut value = String::with_capacity(max_bytes.min(1024));
+    let mut overflow = None;
+    loop {
+        let event = next_event()?;
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let control = key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Char('c' | 'C') if control => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "password input cancelled",
+                        )
+                        .into());
+                    }
+                    KeyCode::Char('d' | 'D') if control => {
+                        if value.is_empty() && overflow.is_none() {
+                            return Err(PromptError::Eof);
+                        }
+                        return finish_password_line(value, overflow, max_bytes, false);
+                    }
+                    KeyCode::Enter => {
+                        return finish_password_line(value, overflow, max_bytes, true);
+                    }
+                    KeyCode::Backspace if overflow.is_none() => {
+                        let _ = value.pop();
+                    }
+                    KeyCode::Char('h' | 'H') if control && overflow.is_none() => {
+                        let _ = value.pop();
+                    }
+                    KeyCode::Char('u' | 'U') if control && overflow.is_none() => {
+                        value.clear();
+                    }
+                    KeyCode::Char(character) if !control => {
+                        append_password_character(&mut value, &mut overflow, max_bytes, character);
+                    }
+                    KeyCode::Tab => {
+                        append_password_character(&mut value, &mut overflow, max_bytes, '\t');
+                    }
+                    _ => {}
+                }
+            }
+            Event::Paste(paste) => {
+                // Crossterm may deliver a paste event if bracketed paste was
+                // enabled by the application. Do not make another copy of it.
+                for character in paste.chars() {
+                    if matches!(character, '\n' | '\r') {
+                        return finish_password_line(value, overflow, max_bytes, true);
+                    }
+                    append_password_character(&mut value, &mut overflow, max_bytes, character);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn append_password_character(
+    value: &mut String,
+    overflow: &mut Option<usize>,
+    max_bytes: usize,
+    character: char,
+) {
+    let received = overflow
+        .unwrap_or(value.len())
+        .saturating_add(character.len_utf8());
+    if overflow.is_some() || received > max_bytes {
+        // Retain only the count once over limit. Continue consuming events
+        // until submission so queued secret characters cannot reach a later
+        // prompt after echo has been restored.
+        *overflow = Some(received);
+    } else {
+        value.push(character);
+    }
+}
+
+fn finish_password_line(
+    mut value: String,
+    overflow: Option<usize>,
+    max_bytes: usize,
+    newline: bool,
+) -> Result<String, PromptError> {
+    let received = overflow.unwrap_or(value.len());
+    if overflow.is_some() || received > max_bytes {
+        return Err(PromptError::InputTooLong {
+            limit: max_bytes,
+            received,
+        });
+    }
+    if newline {
+        value.push('\n');
+    }
+    Ok(value)
 }
 
 /// Pager support with a deterministic fallback when a pager isn't available.

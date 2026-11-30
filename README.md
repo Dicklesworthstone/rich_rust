@@ -791,6 +791,28 @@ On the alternate screen, `layout.refresh_screen(&console, "right")?` redraws
 the named pane after a content update. Redraw the full layout when the terminal
 size or split geometry changes.
 
+### Prompts and Password Input
+
+```rust
+use rich_rust::console::Console;
+use rich_rust::interactive::{Prompt, PromptError};
+
+fn read_password(console: &Console) -> Result<String, PromptError> {
+    Prompt::new("Password")
+        .password(true)
+        .max_length(1024)
+        .ask(console)
+}
+```
+
+Password mode reads from an actual terminal with echo disabled, preserves
+leading and trailing spaces, and never displays configured defaults. Input
+limits apply during entry. Raw mode enabled by the prompt is released after
+submission, cancellation, or an error; a raw mode already owned by the caller
+remains active.
+`ask_from` accepts a caller-provided buffered reader without changing terminal
+settings, so the caller owns that reader's echo behavior.
+
 ### Logging
 
 ```rust

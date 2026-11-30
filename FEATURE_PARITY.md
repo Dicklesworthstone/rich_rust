@@ -210,6 +210,20 @@ Python Rich conformance fixture harness (51 cases).
 
 ---
 
+## Interactive Input
+
+| Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
+|---|---|---|---|---|
+| Password input | Hidden `Prompt` input | Implemented | `Prompt::password(true)` in `src/interactive.rs` | Requires real terminal input, disables echo before showing the prompt, preserves password whitespace, hides defaults in prompts and Debug, bounds input, and releases only the raw mode it enables. Caller-provided `ask_from` readers do not change terminal modes. Integration regressions cover validation and reader boundaries; Unix PTY regressions exercise entry, editing, cancellation, overflow and terminal restoration. |
+
+Password validation passed 123 interactive tests and 81 input-limit tests.
+`tests/password_prompt_terminal.rs` verifies seven Unix PTY scenarios and
+refusal of piped stdin even when terminal output is forced. Ordinary prompts
+validate the normalized value they return; required whitespace-only input
+re-prompts instead of returning an empty value after validation.
+
+---
+
 ## Conformance Testing Status
 
 | Topic | Status | Notes |

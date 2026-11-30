@@ -2867,6 +2867,7 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Columns composition | Implemented (responsive renderables, multiline cells, measured children, automatic packing, column-first ordering, and right-to-left layouts); unmeasured entries need an explicit column count for side-by-side placement, and equal-width expanded spacing retains Rust conventions |
 | Logging handler integration | Implemented (`RichLogger` for `log` crate; optional Rich-style tracebacks for error logs) |
 | Console export (HTML/SVG) | Implemented (Rich-style templates + optional window chrome; `export_html_with_options` / `export_svg_with_options` for advanced knobs) |
+| Password prompts | Implemented (`Prompt::password(true)`; terminal echo suppression, bounded input, exact password whitespace, hidden defaults, and release of owned raw mode). `ask_from` accepts caller-controlled buffered input and does not manage its terminal echo. |
 
 ### 15.3 Implemented (No Longer Excluded)
 
