@@ -9,7 +9,7 @@
 [![codecov](https://codecov.io/gh/Dicklesworthstone/rich_rust/graph/badge.svg)](https://codecov.io/gh/Dicklesworthstone/rich_rust)
 [![Crates.io](https://img.shields.io/crates/v/rich_rust.svg)](https://crates.io/crates/rich_rust)
 [![Documentation](https://docs.rs/rich_rust/badge.svg)](https://docs.rs/rich_rust)
-[![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](https://github.com/Dicklesworthstone/rich_rust/blob/master/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](https://github.com/Dicklesworthstone/rich_rust/blob/main/LICENSE)
 
 </div>
 
@@ -651,6 +651,30 @@ side-by-side placement, or use `push_measurable` with a `RichMeasure` implementa
 for automatic packing. Packing reevaluates unequal-width groups as the available
 width changes. The existing `equal_width(true).expand(true)` spacing follows this
 crate's established behavior; complete Python Rich layout parity is not claimed.
+
+### Render Groups
+
+```rust
+use rich_rust::renderables::{Group, Panel};
+use rich_rust::Text;
+
+let body = Group::new()
+    .push_measurable(Text::new("Download complete"))
+    .push_measurable(Text::new("Ready to install"));
+let panel = Panel::default().expand(false).with_measurable(body);
+console.print_renderable(&panel);
+```
+
+Groups stack children vertically, preserve styles and hyperlinks, and avoid
+adding a blank row after an already terminated panel or table. Explicit height
+limits apply to the combined flow. Owned groups support Live and Layout;
+borrowed children work when their lifetimes permit them.
+
+`fit(true)` is now the default and controls natural-width measurement, matching
+Python Rich's meaning of the option. It no longer concatenates children inline.
+Use `push_measurable` for natural widths and `push` for unmeasured children,
+which conservatively use the available width. `fit(false)` reports the full
+available width. Boxed children must implement `Send + Sync`, as with Columns.
 
 ### Responsive Padding and Alignment
 

@@ -1,50 +1,81 @@
 //! Group renderable for combining multiple renderables.
 //!
 //! A `Group` combines multiple renderables into a single unit that can be
-//! passed to containers like Panel or Layout. This is useful when you want
-//! to pass multiple renderables as panel content.
+//! passed to containers like Panel or Layout.
 //!
-//! # Examples
+//! # Example
 //!
-//! ```rust,ignore
-//! use rich_rust::renderables::{Group, Panel, Rule};
-//! use rich_rust::text::Text;
+//! ```
+//! use rich_rust::{Console, Text};
+//! use rich_rust::renderables::{Group, Panel};
 //!
-//! // Combine multiple renderables into a group
 //! let group = Group::new()
-//!     .push("First paragraph of text")
-//!     .push(Rule::new())
-//!     .push("Second paragraph");
-//!
-//! // Use the group as panel content
-//! let panel = Panel::from_renderable(&group, 80)
-//!     .title("Grouped Content");
-//!
-//! // Or render directly
-//! console.print_renderable(&group);
+//!     .push_measurable(Text::new("First paragraph of text"))
+//!     .push_measurable(Text::new("Second paragraph"));
+//! let panel = Panel::default()
+//!     .title("Grouped Content")
+//!     .expand(false)
+//!     .with_measurable(group);
+//! Console::new().print_renderable(&panel);
 //! ```
 //!
 //! # Fit Option
 //!
-//! By default, each renderable is rendered on its own lines. Use `fit(true)`
-//! to attempt to render items inline when they fit.
+//! Children always occupy successive lines. `fit(true)` (the default) measures
+//! the group from its children; `fit(false)` reports the full available width.
+//! Use [`Group::push_measurable`] to retain a child's natural width without
+//! rendering it during measurement. Unmeasured children use the available width.
 
 use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::segment::Segment;
 
 use super::Renderable;
 
+trait MeasurableRenderable: Renderable + RichMeasure {}
+impl<T: Renderable + RichMeasure> MeasurableRenderable for T {}
+
+enum GroupChild<'a> {
+    Renderable(Box<dyn Renderable + Send + Sync + 'a>),
+    Measurable(Box<dyn MeasurableRenderable + Send + Sync + 'a>),
+}
+
+impl GroupChild<'_> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        match self {
+            Self::Renderable(child) => child.render(console, options),
+            Self::Measurable(child) => child.render(console, options),
+        }
+    }
+
+    fn measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        match self {
+            Self::Renderable(_) => Measurement::get(console, options, None),
+            Self::Measurable(child) => Measurement::get(console, options, Some(&**child)),
+        }
+    }
+}
+
 /// A container that groups multiple renderables together.
 ///
 /// Group implements the Renderable trait, allowing you to combine
-/// multiple renderables into a single unit. Each child is rendered
-/// in sequence with optional separators.
-#[derive(Default)]
+/// multiple renderables into a single unit. Children are rendered vertically
+/// using the active console and width. Owned groups can be used in Live and
+/// Layout; borrowed children are supported when their lifetimes permit it.
 pub struct Group<'a> {
     /// The renderables in this group.
-    children: Vec<Box<dyn Renderable + 'a>>,
-    /// Whether to fit items inline when possible.
+    children: Vec<GroupChild<'a>>,
+    /// Whether measurement fits the children instead of the available width.
     fit: bool,
+}
+
+impl Default for Group<'_> {
+    fn default() -> Self {
+        Self {
+            children: Vec::new(),
+            fit: true,
+        }
+    }
 }
 
 impl<'a> Group<'a> {
@@ -57,24 +88,40 @@ impl<'a> Group<'a> {
     /// Add a renderable to the group.
     ///
     /// The renderable is boxed and stored. You can add any type that
-    /// implements the Renderable trait.
+    /// implements the Renderable trait and is safe to share across threads.
+    /// Use [`Self::push_measurable`] when the child's natural width is known.
     #[must_use]
-    pub fn push<R: Renderable + 'a>(mut self, renderable: R) -> Self {
-        self.children.push(Box::new(renderable));
+    pub fn push<R: Renderable + Send + Sync + 'a>(mut self, renderable: R) -> Self {
+        self.children
+            .push(GroupChild::Renderable(Box::new(renderable)));
+        self
+    }
+
+    /// Add an owned or borrowed child with a natural width measurement.
+    ///
+    /// Measurement uses the active console and never renders the child. This
+    /// allows fitting panels and automatic Columns layouts to size the group.
+    #[must_use]
+    pub fn push_measurable<R: Renderable + RichMeasure + Send + Sync + 'a>(
+        mut self,
+        renderable: R,
+    ) -> Self {
+        self.children
+            .push(GroupChild::Measurable(Box::new(renderable)));
         self
     }
 
     /// Add a boxed renderable to the group.
     #[must_use]
-    pub fn push_boxed(mut self, renderable: Box<dyn Renderable + 'a>) -> Self {
-        self.children.push(renderable);
+    pub fn push_boxed(mut self, renderable: Box<dyn Renderable + Send + Sync + 'a>) -> Self {
+        self.children.push(GroupChild::Renderable(renderable));
         self
     }
 
-    /// Set whether to fit items inline when possible.
+    /// Fit the measured width to the children (default: true).
     ///
-    /// When `fit` is true, items that fit on the same line are
-    /// rendered together. When false (default), each item gets its own line.
+    /// With false, the group measures as the entire available width. This does
+    /// not change line breaks: children are always rendered vertically.
     #[must_use]
     pub fn fit(mut self, fit: bool) -> Self {
         self.fit = fit;
@@ -96,20 +143,69 @@ impl<'a> Group<'a> {
 
 impl Renderable for Group<'_> {
     fn render(&self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'_>> {
-        let mut segments = Vec::new();
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if options.max_width == 0 || height == 0 {
+            return Vec::new();
+        }
 
-        for (i, child) in self.children.iter().enumerate() {
-            // Add newline between items unless fit mode is on
-            if i > 0 && !self.fit {
-                segments.push(Segment::new("\n".to_string(), None));
+        let mut segments = Vec::new();
+        let mut row = 0usize;
+        let mut needs_separator = false;
+
+        for child in &self.children {
+            let remaining = height - row;
+            if remaining <= usize::from(needs_separator) {
+                break;
+            }
+            let mut child_options = options.clone();
+            // Flow children retain their natural height; a panel must not
+            // stretch to consume the entire group's allocation.
+            child_options.height = None;
+            child_options.max_height = remaining - usize::from(needs_separator);
+            child_options.size.height = options.size.height.min(child_options.max_height);
+            let child_segments = child.render(console, &child_options);
+
+            let has_text = child_segments
+                .iter()
+                .any(|segment| !segment.is_control() && !segment.text.is_empty());
+            if has_text && needs_separator {
+                segments.push(Segment::line());
+                row += 1;
             }
 
-            // Render the child
-            let child_segments = child.render(console, options);
-            segments.extend(child_segments.into_iter().map(Segment::into_owned));
+            for mut segment in child_segments {
+                if !segment.is_control() && !segment.text.is_empty() {
+                    // Clip the combined flow, not every child independently.
+                    // Keep spans and hyperlinks intact when the last visible
+                    // row ends part-way through a styled multiline segment.
+                    if let Some((end, _)) = segment.text.match_indices('\n').nth(height - row - 1) {
+                        if end > 0 {
+                            segment.text = segment.text[..end].to_owned().into();
+                            segments.push(segment.into_owned());
+                        }
+                        return segments;
+                    }
+                    row += segment.text.bytes().filter(|&byte| byte == b'\n').count();
+                    needs_separator = !segment.text.ends_with('\n');
+                }
+                segments.push(segment.into_owned());
+            }
         }
 
         segments
+    }
+}
+
+impl RichMeasure for Group<'_> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if !self.fit {
+            return Measurement::exact(options.max_width);
+        }
+        self.children.iter().fold(Measurement::zero(), |width, child| {
+            width.union(&child.measure(console, options))
+        })
     }
 }
 
@@ -117,18 +213,19 @@ impl Renderable for Group<'_> {
 ///
 /// This is a convenience function for creating groups from iterators.
 ///
-/// # Examples
+/// # Example
 ///
-/// ```rust,ignore
+/// ```
 /// use rich_rust::renderables::group::group;
 ///
 /// let items = vec!["Item 1", "Item 2", "Item 3"];
-/// let g = group(items.into_iter());
+/// let g = group(items);
+/// assert_eq!(g.len(), 3);
 /// ```
 pub fn group<'a, I, R>(iter: I) -> Group<'a>
 where
     I: IntoIterator<Item = R>,
-    R: Renderable + 'a,
+    R: Renderable + Send + Sync + 'a,
 {
     let mut g = Group::new();
     for item in iter {
@@ -188,8 +285,8 @@ mod tests {
 
         assert!(text.contains("Part1"));
         assert!(text.contains("Part2"));
-        // In fit mode, no newlines between items
-        assert!(!text.contains('\n'));
+        // Fit controls measurement; it never joins independent renderables.
+        assert_eq!(text, "Part1\nPart2");
     }
 
     #[test]
@@ -253,7 +350,7 @@ mod tests {
 
     #[test]
     fn test_group_push_boxed() {
-        let boxed: Box<dyn Renderable> = Box::new("Boxed content");
+        let boxed: Box<dyn Renderable + Send + Sync> = Box::new("Boxed content");
         let g = Group::new().push_boxed(boxed);
         assert_eq!(g.len(), 1);
 
@@ -282,7 +379,7 @@ mod tests {
         let g: Group = Group::default();
         assert!(g.is_empty());
         assert_eq!(g.len(), 0);
-        assert!(!g.fit);
+        assert!(g.fit);
     }
 
     #[test]
@@ -335,10 +432,7 @@ mod tests {
         let segments = g.render(&console, &options);
         let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
 
-        // In fit mode, all items should be on same conceptual line
-        assert!(!text.contains('\n'));
-        assert!(text.contains('A'));
-        assert!(text.contains('D'));
+        assert_eq!(text, "A\nB\nC\nD");
     }
 
     #[test]
@@ -440,8 +534,8 @@ mod tests {
     fn test_group_boxed_mixed_types() {
         use crate::text::Text;
 
-        let boxed_str: Box<dyn Renderable> = Box::new("boxed str");
-        let boxed_text: Box<dyn Renderable> = Box::new(Text::new("boxed text"));
+        let boxed_str: Box<dyn Renderable + Send + Sync> = Box::new("boxed str");
+        let boxed_text: Box<dyn Renderable + Send + Sync> = Box::new(Text::new("boxed text"));
 
         let g = Group::new().push_boxed(boxed_str).push_boxed(boxed_text);
         assert_eq!(g.len(), 2);
@@ -551,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn test_group_no_newline_in_fit_mode() {
+    fn test_group_fit_preserves_line_boundaries() {
         let g = Group::new().push("A").push("B").push("C").fit(true);
 
         let console = Console::builder()
@@ -564,8 +658,8 @@ mod tests {
 
         let newline_count = segments.iter().filter(|s| s.text.as_ref() == "\n").count();
         assert_eq!(
-            newline_count, 0,
-            "Fit mode should have no newlines, got {newline_count}"
+            newline_count, 2,
+            "Fit mode must preserve both child boundaries, got {newline_count}"
         );
     }
 
@@ -634,7 +728,7 @@ mod tests {
 
     #[test]
     fn test_group_nested_fit_modes() {
-        // Outer group: no fit (newlines). Inner group: fit (no newlines).
+        // Both sizing modes preserve the children's vertical composition.
         let inner = Group::new().push("A").push("B").fit(true);
         let outer = Group::new().push("Before").push(inner).push("After");
 
@@ -651,11 +745,9 @@ mod tests {
         assert!(output.contains('B'));
         assert!(output.contains("After"));
 
-        // Inner group rendered in fit mode, so A and B should be adjacent (no newline between them)
-        // But outer group adds newlines between its children
+        assert_eq!(output, "Before\nA\nB\nAfter");
         let newlines_in_outer = segments.iter().filter(|s| s.text.as_ref() == "\n").count();
-        // Outer has 3 children → 2 newlines from outer
-        assert_eq!(newlines_in_outer, 2);
+        assert_eq!(newlines_in_outer, 3);
     }
 
     #[test]
@@ -757,9 +849,270 @@ mod tests {
 
         let segments = g.render(&console, &options);
         let output: String = segments.iter().map(|s| s.text.as_ref()).collect();
-        // fit was set to true, so no newlines
-        assert!(!output.contains('\n'));
-        assert!(output.contains("Before fit"));
-        assert!(output.contains("After fit"));
+        assert_eq!(output, "Before fit\nAfter fit");
+    }
+
+    #[test]
+    fn fitting_groups_match_python_reference_inside_panels() {
+        use crate::renderables::Panel;
+
+        // Independently obtained from Python Rich 13.9.4:
+        // Console(width=20).print(Panel(Group("small", "much longer", fit=fit),
+        //                              expand=False)).
+        let console = Console::builder().width(20).highlight(false).build();
+        for (fit, measurement, expected) in [
+            (
+                true,
+                Measurement::new(6, 11),
+                "╭─────────────╮\n│ small       │\n│ much longer │\n╰─────────────╯\n",
+            ),
+            (
+                false,
+                Measurement::exact(20),
+                "╭──────────────────╮\n│ small            │\n│ much longer      │\n╰──────────────────╯\n",
+            ),
+        ] {
+            let group = Group::new()
+                .push_measurable("small")
+                .push_measurable("much longer")
+                .fit(fit);
+            assert_eq!(
+                group.rich_measure(&console, &console.options()),
+                measurement
+            );
+            let panel = Panel::default().expand(false).with_measurable(group);
+            let output: String = Renderable::render(&panel, &console, &console.options())
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(output, expected, "fit={fit}");
+        }
+    }
+
+    #[test]
+    fn group_measurement_never_renders_and_respects_console_settings() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Probe(AtomicUsize);
+        impl Renderable for Probe {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("measurement must not render children");
+            }
+        }
+        impl RichMeasure for Probe {
+            fn rich_measure(&self, _: &Console, options: &ConsoleOptions) -> Measurement {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert!(!options.markup.unwrap());
+                Measurement::new(3, 5)
+            }
+        }
+
+        let probe = Probe(AtomicUsize::new(0));
+        let console = Console::builder()
+            .width(12)
+            .markup(false)
+            .tab_size(4)
+            .build();
+        let text = String::from("界\tx");
+        let group = Group::new().push_measurable(&probe).push_measurable(&text);
+        assert_eq!(
+            group.rich_measure(&console, &console.options()),
+            Measurement::new(3, 5)
+        );
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+
+        let expanded = group.fit(false);
+        assert_eq!(
+            expanded.rich_measure(&console, &console.options()),
+            Measurement::exact(12)
+        );
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+
+        let mixed = Group::new().push_measurable("ab").push("unmeasured");
+        assert_eq!(
+            mixed.rich_measure(&console, &console.options()),
+            Measurement::new(2, 12)
+        );
+        assert_eq!(
+            Measurement::get(&console, &console.options().update_width(0), Some(&mixed)),
+            Measurement::zero()
+        );
+        assert_eq!(
+            Group::new().rich_measure(&console, &console.options()),
+            Measurement::zero()
+        );
+    }
+
+    #[test]
+    fn groups_preserve_panel_boundaries_blank_rows_and_links() {
+        use crate::renderables::Panel;
+        use crate::style::Style;
+        use crate::text::Text;
+
+        let console = Console::builder().width(12).highlight(false).build();
+        let linked = Text::styled(
+            "a\n\nb",
+            Style::new().bold().link("https://example.com"),
+        );
+        let first = Panel::default().with_renderable(&linked);
+        let second = Panel::from_text("next");
+        let expected: String = [&first as &dyn Renderable, &second]
+            .into_iter()
+            .flat_map(|child| child.render(&console, &console.options()))
+            .map(|segment| segment.text.into_owned())
+            .collect();
+        let group = Group::new().push(&first).push(Group::new()).push(&second);
+        let rendered = group.render(&console, &console.options());
+        let plain: String = rendered
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, expected);
+        assert_eq!(plain.lines().count(), 8);
+        for character in ["a", "b"] {
+            let segment = rendered
+                .iter()
+                .find(|segment| segment.text == character)
+                .expect("styled text remains in the composed panels");
+            assert_eq!(
+                segment.style.as_ref().unwrap().link.as_deref(),
+                Some("https://example.com")
+            );
+        }
+    }
+
+    #[test]
+    fn groups_clip_the_combined_flow_before_rendering_hidden_children() {
+        use crate::style::Style;
+        use crate::text::Text;
+
+        struct Hidden;
+        impl Renderable for Hidden {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("hidden children should not be rendered");
+            }
+        }
+
+        let console = Console::builder().width(20).build();
+        let group = Group::new()
+            .push(Text::styled(
+                "first\nsecond\nthird",
+                Style::new().italic().link("https://example.com"),
+            ))
+            .push(Hidden);
+        let rendered = group.render(&console, &console.options().update_height(2));
+        let plain: String = rendered
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "first\nsecond");
+        for segment in rendered
+            .iter()
+            .filter(|segment| !segment.text.contains('\n'))
+        {
+            assert_eq!(
+                segment.style.as_ref().unwrap().link.as_deref(),
+                Some("https://example.com")
+            );
+        }
+        assert!(
+            group
+                .render(&console, &console.options().update_height(0))
+                .is_empty()
+        );
+        assert!(
+            group
+                .render(&console, &console.options().update_width(0))
+                .is_empty()
+        );
+
+        let last_row = Group::new().push("one").push("two").push(Hidden);
+        let output: String = last_row
+            .render(&console, &console.options().update_height(2))
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(output, "one\ntwo");
+    }
+
+    #[test]
+    fn group_children_receive_the_active_console_and_remaining_flow_height() {
+        struct Probe {
+            remaining: usize,
+            content: &'static str,
+        }
+        impl Renderable for Probe {
+            fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert_eq!(console.tab_size(), 3);
+                assert_eq!(options.max_width, 8);
+                assert_eq!(options.max_height, self.remaining);
+                assert_eq!(options.size.height, self.remaining);
+                assert_eq!(options.height, None);
+                assert_eq!(options.markup, Some(false));
+                vec![Segment::new(self.content, None)]
+            }
+        }
+        let console = Console::builder()
+            .width(8)
+            .height(3)
+            .tab_size(3)
+            .markup(false)
+            .build();
+        let group = Group::new()
+            .push(Probe {
+                remaining: 3,
+                content: "a\nb",
+            })
+            .push(Probe {
+                remaining: 1,
+                content: "c\nd",
+            });
+        let rendered = group.render(&console, &console.options().update_height(3));
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            "a\nb\nc"
+        );
+
+        let mut scrolling_options = console.options();
+        scrolling_options.max_height = 1;
+        let scrolling = Group::new().push("one").push("two").push("three");
+        assert_eq!(
+            scrolling
+                .render(&console, &scrolling_options)
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            "one\ntwo\nthree"
+        );
+    }
+
+    #[test]
+    fn groups_compose_in_layouts_and_live_displays() {
+        use crate::live::Live;
+        use crate::renderables::Layout;
+        use std::sync::Arc;
+
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Group<'static>>();
+        let console = Arc::new(
+            Console::builder()
+                .width(8)
+                .height(3)
+                .highlight(false)
+                .build(),
+        );
+        let layout = Layout::from_renderable(Group::new().push("first").push("second"));
+        let rendered = layout.render(&console, &console.options());
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            "first   \nsecond  \n        "
+        );
+        let _live = Live::new(console).renderable(Group::new().push(layout).push("status"));
     }
 }
