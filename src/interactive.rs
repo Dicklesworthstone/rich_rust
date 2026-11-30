@@ -913,7 +913,7 @@ impl Pager {
     ///
     /// Returns the console writer's error if fallback output fails.
     pub fn show(&self, console: &Console, content: &str) -> io::Result<()> {
-        if console.is_terminal() {
+        if console.is_terminal() && !console.is_capturing_prints() {
             let (command, args) = self.resolve_command();
             if spawn_pager(&command, &args, content).is_ok() {
                 return Ok(());
@@ -921,6 +921,29 @@ impl Pager {
         }
 
         console.write_rendered_segments(vec![Segment::plain(content.to_owned())])
+    }
+
+    /// Page a group of Console prints as one document. Tables, panels, and
+    /// other renderables receive the active console's width and theme. Cursor
+    /// controls are omitted, and `allow_color` controls styles and hyperlinks.
+    ///
+    /// On a pipe, inside a capture, or after a pager failure, the formatted
+    /// segments are written once through the console's regular output path.
+    pub fn page(&self, console: &Console, print: impl FnOnce(&Console)) -> io::Result<()> {
+        let mut segments = console.capture_segments(print);
+        segments.retain(|segment| !segment.is_control());
+        if !self.allow_color {
+            for segment in &mut segments {
+                segment.style = None;
+            }
+        }
+        if console.is_terminal() && !console.is_capturing_prints() {
+            let (command, args) = self.resolve_command();
+            if spawn_pager(&command, &args, &console.encode_to_string(&segments)).is_ok() {
+                return Ok(());
+            }
+        }
+        console.write_rendered_segments(segments)
     }
 
     fn resolve_command(&self) -> (String, Vec<String>) {
@@ -1520,6 +1543,42 @@ mod tests {
             assert_eq!(*buffer.0.lock().unwrap(), content.as_bytes());
             assert_eq!(console.end_capture(), vec![Segment::plain(content)]);
         }
+    }
+
+    #[test]
+    fn page_captures_renderables_filters_controls_and_replays_once() {
+        use crate::renderables::Rule;
+        use crate::segment::{ControlCode, ControlType};
+        let (console, buffer) = pager_fallback_console(true);
+        let pager = Pager::new().command("rich-rust-test-pager-does-not-exist");
+        for color in [false, true] {
+            let pager = pager.clone().allow_color(color);
+            console.begin_capture();
+            pager
+                .page(&console, |c| {
+                    c.print_styled("head", Style::new().bold());
+                    c.print_renderable(&Rule::new().character("-"));
+                    c.print_segments(&[Segment::control(vec![ControlCode::new(
+                        ControlType::Bell,
+                    )])]);
+                })
+                .unwrap();
+            let recorded = console.end_capture();
+            let text: String = recorded.iter().map(|s| s.text.as_ref()).collect();
+            assert_eq!(text, "head\n-----\n");
+            assert!(recorded.iter().all(|s| !s.is_control()));
+            assert_eq!(recorded.iter().any(|s| s.style.is_some()), color);
+        }
+        let visible = buffer.0.lock().unwrap().clone();
+        let outer = console.capture(|c| {
+            Pager::new()
+                .command("true")
+                .allow_color(false)
+                .page(c, |c| c.print("page"))
+                .unwrap();
+        });
+        assert_eq!(outer, "page\n");
+        assert_eq!(*buffer.0.lock().unwrap(), visible);
     }
 
     #[test]

@@ -34,7 +34,7 @@ This document is the source of truth. If code or docs change, update this file, 
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Console | Console print/render pipeline | Implemented | `src/console.rs` | `print_items` joins adjacent strings and styled Text before wrapping, forwards per-call layout options to block renderables, and runs output hooks once per call. String and prepared Text printing share width-aware rendering. Default wrapping, narrower per-print widths, tab settings, terminators, soft-wrap overrides, final cropping, and hooks/capture have regression cases in `tests/e2e_text.rs` and inline Console tests. |
-| Console | Capture output segments | Implemented | `Console::begin_capture/end_capture` | `src/console.rs` tests |
+| Console | Capture and page printed output | Implemented | `Console::capture`, `capture_segments`, `Pager::page` | Scoped capture diverts formatted prints on the calling thread. The `scoped_capture` and `page_captures` regressions exercise nested scopes, unwinding, explicit writers, recording, hyperlinks, and paging fallback. `begin_capture/end_capture` records output sent to writers for export. |
 | Console | Plain text export | Implemented | `Console::export_text*` | `src/console.rs` tests |
 | Style | Style attributes, combine | Implemented | `src/style.rs` | Unit tests + regression tests |
 | Color | Named/ANSI/8-bit/truecolor | Implemented | `src/color.rs` | Unit tests + property tests |

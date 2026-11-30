@@ -855,6 +855,28 @@ is parsed as optional Rich markup; span names and structured fields stay literal
 Use the layer with a subscriber supporting span lookup, such as
 `tracing_subscriber::registry()`.
 
+### Capturing and paging a report
+
+`Console::capture` returns the formatted output from a group of print calls.
+It uses the console's width, colors, and theme. `capture_segments` returns
+the individual styled segments. Other threads can keep writing to the same
+console during either capture.
+
+```rust
+use rich_rust::prelude::*;
+
+let console = Console::new();
+let summary = console.capture(|c| {
+    c.print("[bold]Build complete[/]");
+    c.print_plain("3 targets passed");
+});
+Pager::new().allow_color(false).page(&console, |c| {
+    c.print_renderable(&Rule::with_title("Results"));
+    c.print_plain("3 targets passed");
+})?;
+# Ok::<(), std::io::Error>(())
+```
+
 ### HTML/SVG Export
 
 Export terminal output to shareable files:

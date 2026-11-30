@@ -78,6 +78,7 @@
 //!
 //! You can override these with the builder pattern or by setting explicit values.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
@@ -403,6 +404,25 @@ struct LiveState {
 struct PreparedRenderHooks {
     hooks: Vec<Arc<dyn RenderHook>>,
     driver: Option<(Arc<LiveInner>, usize)>,
+}
+
+// A Console is borrowed for the entire callback, so its address is stable.
+// Keeping the stack thread-local lets background writers use a shared console.
+struct CaptureFrame {
+    console: *const Console,
+    segments: Vec<Segment<'static>>,
+}
+
+thread_local! {
+    static CAPTURES: RefCell<Vec<CaptureFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CaptureScope;
+
+impl Drop for CaptureScope {
+    fn drop(&mut self) {
+        CAPTURES.with_borrow_mut(|stack| stack.pop());
+    }
 }
 
 /// The main Console for rendering styled output.
@@ -876,6 +896,46 @@ impl Console {
         std::mem::take(&mut *lock_recover(&self.buffer))
     }
 
+    /// Collect formatted print output on the calling thread without writing it
+    /// to the terminal. Styles and hyperlinks follow this console's color system.
+    ///
+    /// Nested captures on this console each own the output of their innermost
+    /// scope. Explicit writer APIs and terminal management commands retain their
+    /// destinations. Recording and Live display output continue independently.
+    ///
+    /// ```
+    /// use rich_rust::Console;
+    /// let console = Console::builder().force_terminal(false).width(40).build();
+    /// let report = console.capture(|c| {
+    ///     c.print("[bold]Build[/]");
+    ///     c.print_plain("ready");
+    /// });
+    /// assert_eq!(report, "Build\nready\n");
+    /// ```
+    pub fn capture(&self, print: impl FnOnce(&Self)) -> String {
+        self.encode_to_string(&self.capture_segments(print))
+    }
+
+    /// Capture printed segments with their original styles and controls.
+    /// The scope is restored on return and during panic unwinding.
+    pub fn capture_segments(&self, print: impl FnOnce(&Self)) -> Vec<Segment<'static>> {
+        CAPTURES.with_borrow_mut(|stack| {
+            stack.push(CaptureFrame {
+                console: std::ptr::from_ref(self),
+                segments: Vec::new(),
+            });
+        });
+        let _scope = CaptureScope;
+        print(self);
+        CAPTURES.with_borrow_mut(|stack| {
+            std::mem::take(&mut stack.last_mut().expect("active capture").segments)
+        })
+    }
+
+    pub(crate) fn is_capturing_prints(&self) -> bool {
+        CAPTURES.with_borrow(|stack| stack.iter().any(|frame| std::ptr::eq(frame.console, self)))
+    }
+
     /// Print styled text to the console.
     ///
     /// # Examples
@@ -942,7 +1002,7 @@ impl Console {
     }
 
     pub(crate) fn refresh_live(&self) -> io::Result<()> {
-        self.write_rendered_segments(Vec::new())
+        self.write_display_segments(Vec::new())
     }
 
     /// Print prepared segments to a specific writer.
@@ -1401,6 +1461,25 @@ impl Console {
         &self,
         segments: Vec<Segment<'static>>,
     ) -> io::Result<()> {
+        let output = CAPTURES.with_borrow_mut(|stack| {
+            if let Some(frame) = stack
+                .iter_mut()
+                .rev()
+                .find(|frame| std::ptr::eq(frame.console, self))
+            {
+                frame.segments.extend(segments);
+                None
+            } else {
+                Some(segments)
+            }
+        });
+        match output {
+            Some(segments) => self.write_display_segments(segments),
+            None => Ok(()),
+        }
+    }
+
+    fn write_display_segments(&self, segments: Vec<Segment<'static>>) -> io::Result<()> {
         // Live factories may stop or restart a display. Prepare them before
         // locking the writer, then finalize cursor controls under that lock
         // so frame placement and output remain one serialized operation.
@@ -1443,7 +1522,22 @@ impl Console {
         if self.record.load(Ordering::Relaxed) {
             lock_recover(&self.buffer).extend(segments.iter().cloned().map(Segment::into_owned));
         }
+        self.encode_segments(writer, segments, console_output)
+    }
 
+    pub(crate) fn encode_to_string(&self, segments: &[Segment<'_>]) -> String {
+        let mut bytes = Vec::new();
+        self.encode_segments(&mut bytes, segments, false)
+            .expect("writing to Vec cannot fail");
+        String::from_utf8(bytes).expect("console emits UTF-8")
+    }
+
+    fn encode_segments<W: Write>(
+        &self,
+        writer: &mut W,
+        segments: &[Segment<'_>],
+        console_output: bool,
+    ) -> io::Result<()> {
         let color_system = self.color_system();
 
         for segment in segments {
@@ -2632,6 +2726,75 @@ mod tests {
 
         assert_eq!(options.markup, Some(true));
         assert!(options.style.is_some());
+    }
+
+    #[test]
+    fn scoped_capture_isolates_nested_consoles_threads_and_recording() {
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(40)
+            .file(Box::new(io::sink()))
+            .build();
+        let other = Console::builder()
+            .force_terminal(false)
+            .file(Box::new(io::sink()))
+            .build();
+        console.begin_capture();
+        let text = console.capture(|c| {
+            c.print("outside");
+            let second = other.capture(|other| {
+                other.print("second");
+                c.print("still outside");
+                assert_eq!(c.capture(|inner| inner.print("nested")), "nested\n");
+            });
+            assert_eq!(second, "second\n");
+            std::thread::scope(|scope| {
+                scope.spawn(|| c.print("worker")).join().unwrap();
+            });
+            let mut explicit = Vec::new();
+            c.print_to(&mut explicit, "explicit", &PrintOptions::new())
+                .unwrap();
+            assert_eq!(explicit, b"explicit\n");
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.capture(|inner| {
+                    inner.print("discarded");
+                    panic!("abandon inner capture");
+                });
+            }));
+            assert!(panicked.is_err());
+            c.print("restored");
+        });
+        assert_eq!(text, "outside\nstill outside\nrestored\n");
+        assert_eq!(
+            Console::segments_to_plain(&console.end_capture()),
+            "worker\nexplicit\n"
+        );
+    }
+
+    #[test]
+    fn scoped_capture_preserves_terminal_encoding_and_skips_the_device() {
+        let console = Console::builder()
+            .width(32)
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .file(Box::new(io::Cursor::new([0_u8; 0])))
+            .build();
+        let segments = vec![
+            Segment::styled("link", Style::new().bold().link("https://example.org")),
+            Segment::control(vec![ControlCode::new(ControlType::EnableAltScreen)]),
+            Segment::line(),
+        ];
+        let mut expected = Vec::new();
+        console.print_segments_to(&mut expected, &segments).unwrap();
+        assert_eq!(
+            console.capture(|c| c.print_segments(&segments)).as_bytes(),
+            expected
+        );
+        assert!(console.screen_session().is_err());
+        assert_eq!(
+            console.capture_segments(|c| c.print_segments(&segments)),
+            segments
+        );
     }
 
     #[test]
