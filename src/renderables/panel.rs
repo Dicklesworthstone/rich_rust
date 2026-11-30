@@ -341,12 +341,13 @@ impl<'a> Panel<'a> {
     /// Render the panel to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'a>> {
-        self.render_lines(max_width, self.height, false, self.content_lines.clone())
+        self.render_lines(max_width, None, self.height, false, self.content_lines.clone())
     }
 
     fn render_lines<'s>(
         &self,
         max_width: usize,
+        measured_width: Option<usize>,
         height: Option<usize>,
         default_safe: bool,
         mut content_lines: Vec<Vec<Segment<'s>>>,
@@ -358,12 +359,14 @@ impl<'a> Panel<'a> {
             .max()
             .unwrap_or(0);
 
-        // Calculate panel width
+        // A measured child may reserve width without emitting padding. Keep
+        // that allocation when drawing the frame, including an empty child.
+        let requested_width = self.width.or(measured_width);
         let panel_width = if self.expand {
-            self.width.unwrap_or(max_width).min(max_width)
+            requested_width.unwrap_or(max_width).min(max_width)
         } else {
             let min_width = self.natural_width(max_content_width);
-            self.width.unwrap_or(min_width).min(max_width)
+            requested_width.unwrap_or(min_width).min(max_width)
         };
 
         if panel_width == 0 {
@@ -765,6 +768,7 @@ impl Renderable for Panel<'_> {
     fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
         self.render_lines(
             options.max_width,
+            None,
             self.height,
             console.safe_box(),
             self.content_lines.clone(),
@@ -819,6 +823,7 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
             .width
             .unwrap_or(options.max_width)
             .min(options.max_width);
+        let mut measured_width = None;
         if width > 0
             && !frame.expand
             && frame.width.is_none()
@@ -840,6 +845,7 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
                     .maximum
             };
             width = frame.natural_width(child_width).min(width);
+            measured_width = Some(width);
         }
         let inner_width = width.saturating_sub(2);
         let child_width = inner_width
@@ -859,7 +865,13 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
             interior_height(options.max_height).min(child_options.height.unwrap_or(usize::MAX));
 
         if child_width == 0 || child_options.height == Some(0) {
-            return frame.render_lines(options.max_width, height, console.safe_box(), Vec::new());
+            return frame.render_lines(
+                options.max_width,
+                measured_width,
+                height,
+                console.safe_box(),
+                Vec::new(),
+            );
         }
         let child_segments = self.child.render(console, &child_options);
         let mut lines = split_lines(child_segments.into_iter());
@@ -867,7 +879,13 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
         if lines.last().is_some_and(Vec::is_empty) {
             lines.pop();
         }
-        frame.render_lines(options.max_width, height, console.safe_box(), lines)
+        frame.render_lines(
+            options.max_width,
+            measured_width,
+            height,
+            console.safe_box(),
+            lines,
+        )
     }
 }
 
@@ -1026,6 +1044,57 @@ mod tests {
                     .all(|line| crate::cells::cell_len(line) == width.min(9))
             );
             assert!(plain.contains('x'));
+        }
+    }
+
+    #[test]
+    fn fitting_measured_panel_preserves_width_for_short_or_empty_output() {
+        struct Reserved(&'static str);
+        impl Renderable for Reserved {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                if self.0.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Segment::new(self.0, None)]
+                }
+            }
+        }
+        impl RichMeasure for Reserved {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                Measurement::exact(8)
+            }
+        }
+
+        let console = Console::builder().width(20).build();
+        for (content, expected, bounded_expected) in [
+            (
+                "x",
+                "╭──────────╮\n│ x        │\n╰──────────╯\n",
+                "╭─────╮\n│ x   │\n╰─────╯\n",
+            ),
+            (
+                "",
+                "╭──────────╮\n╰──────────╯\n",
+                "╭─────╮\n╰─────╯\n",
+            ),
+        ] {
+            let panel = Panel::default()
+                .expand(false)
+                .with_measurable(Reserved(content));
+            assert_eq!(console.measure(&panel, None), Measurement::exact(12));
+            let output: String = panel
+                .render(&console, &console.options())
+                .into_iter()
+                .map(|segment| segment.text.into_owned())
+                .collect();
+            assert_eq!(output, expected);
+
+            let bounded: String = panel
+                .render(&console, &console.options().update_width(7))
+                .into_iter()
+                .map(|segment| segment.text.into_owned())
+                .collect();
+            assert_eq!(bounded, bounded_expected);
         }
     }
 

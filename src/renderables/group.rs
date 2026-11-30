@@ -203,9 +203,11 @@ impl RichMeasure for Group<'_> {
         if !self.fit {
             return Measurement::exact(options.max_width);
         }
-        self.children.iter().fold(Measurement::zero(), |width, child| {
-            width.union(&child.measure(console, options))
-        })
+        self.children
+            .iter()
+            .fold(Measurement::zero(), |width, child| {
+                width.union(&child.measure(console, options))
+            })
     }
 }
 
@@ -876,7 +878,10 @@ mod tests {
                 .push_measurable("small")
                 .push_measurable("much longer")
                 .fit(fit);
-            assert_eq!(group.rich_measure(&console, &console.options()), measurement);
+            assert_eq!(
+                group.rich_measure(&console, &console.options()),
+                measurement
+            );
             let panel = Panel::default().expand(false).with_measurable(group);
             let output: String = Renderable::render(&panel, &console, &console.options())
                 .iter()
@@ -1034,7 +1039,11 @@ mod tests {
             content: &'static str,
         }
         impl Renderable for Probe {
-            fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
                 assert_eq!(console.tab_size(), 3);
                 assert_eq!(options.max_width, 8);
                 assert_eq!(options.max_height, self.remaining);

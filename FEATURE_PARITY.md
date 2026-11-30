@@ -63,7 +63,7 @@ This document is the source of truth. If code or docs change, update this file, 
 | Progress | Progress bars + spinners | Implemented | `src/renderables/progress.rs` | E2E + golden tests |
 | Progress | Multi-task progress manager | Implemented | `src/renderables/progress.rs`, `src/renderables/progress/{column,tracking}.rs` | Shared task state, atomic counts, timing, visibility, Live lifecycle, configurable `ProgressColumn` cells, styled `Text` fields, iterator tracking, and Read/Write adapters. Inline regressions exercise frozen snapshots, unlocked callbacks, shared widths, partial/error I/O, early iterator exits, unknown totals, task removal, counter overflow, and concurrent accounting. E2E/thread-safety tests cover lifecycle, custom-column reconfiguration, and final pipe output. These Rust APIs do not establish complete Python Progress API/output parity. |
 | Columns | Multi-column layout | Implemented | `src/renderables/columns.rs` | Owned/borrowed renderables and measured children receive the active console and allocated widths. Multiline cells, styles, blank lines, alignment, column-first order, and right-to-left order are supported. Reference cases include Python Rich 13.9.4 multiline text, incomplete rows, and panels at widths 18 and 22. Packing regressions include regrouping unequal-width entries into a valid two-column fit. `push_measurable` uses `RichMeasure`; unmeasured entries use the available width, so set `column_count` for side-by-side placement. Equal-width expanded spacing retains Rust behavior and is not full Python layout parity. |
-| Group | Vertical render groups and fitting measurement | Implemented | `src/renderables/group.rs` | `fit` controls measurement, and children retain vertical boundaries in both modes. `push_measurable` supports natural widths without speculative rendering; owned groups are Send + Sync for Live/Layout. New inline tests cover Python Rich 13.9.4 fitting-panel reference output, composition, links, active-console options, and combined height bounds. These new tests still require execution after the development environment outage. |
+| Group | Vertical render groups and fitting measurement | Implemented | `src/renderables/group.rs` | `fit` controls measurement, and children retain vertical boundaries in both modes. `push_measurable` supports natural widths without speculative rendering; owned groups are Send + Sync for Live/Layout. New inline tests cover Python Rich 13.9.4 fitting-panel reference output, composition, links, active-console options, and combined height bounds. The executed Group unit run passed 40 of 41 tests and exposed a fitting-panel width bug. The panel frame now preserves a measured allocation even when the child emits short or empty content; that fix and its regression await execution after a second host outage. |
 | Emoji | Emoji renderable | Implemented | `src/renderables/emoji.rs` | Unit tests |
 | Padding | Padding | Implemented | `src/renderables/padding.rs` | Golden tests and inline responsive-composition tests. `Padding::from_renderable` accepts owned/borrowed children, forwards the active console and reduced dimensions, and preserves styles and explicit blank rows. |
 | Align | Alignment | Implemented | `src/renderables/align.rs` | Golden and inline tests cover responsive child rendering, multiline block alignment, vertical placement, optional fill, and explicit size bounds. |
@@ -107,8 +107,11 @@ override. Explicit `code_block_style` also applies to syntax-highlighted blocks
 and padding. Configurations retain plain styled-code behavior without the
 `syntax` feature. Seven new E2E regressions cover theme inheritance, independent
 fallbacks, explicit styles, wrapped links/emphasis, table reflow, and the
-Markdown-only build; execution is pending after the environment outage. Existing
-Python fixtures were not changed, and full Pygments parity is not claimed.
+Markdown-only build. The all-feature run passed all 33 Markdown unit tests,
+150 Markdown E2E tests, and the unchanged Python fixture harness (51 cases,
+including seven Markdown cases). The Markdown-only and all-target lint/check
+runs still await execution after the host disconnected again. Full Pygments
+parity is not claimed.
 
 Markdown exposes paragraph justification through `Markdown::justify`. Paragraphs,
 lists, and blockquotes share Text's full-justification behavior; headings, code,
@@ -132,8 +135,10 @@ grammars before expanding styled tabs and adding indentation guides.
 `Syntax::dedent(true)` removes common indentation while retaining source numbers
 and the original `plain_text()` input. New unit and E2E regressions cover custom
 whitespace-sensitive grammars, Unicode cell stops, guide styles, dedented
-excerpts, and panel resizing. Their execution remains pending after the
-development environment became unavailable.
+excerpts, and panel resizing. All 45 Syntax unit tests, 102 Syntax E2E tests,
+and the unchanged Python fixture harness (51 cases, including three Syntax
+cases) passed on the pinned nightly. All-target check/clippy still await
+execution after the host disconnected again.
 
 ## Output / Export
 
