@@ -4008,9 +4008,16 @@ with Live(layout, screen=true) {
 ## 18. Logging Handler Integration
 
 **Implementation note (Rust):** `src/logging.rs` provides `RichLogger`, a `log`-crate
-logger with level/time/path formatting, keyword highlighting, and optional Rich-style
-tracebacks for `ERROR` logs. An optional `RichTracingLayer` is available behind the
-`tracing` feature and uses the same formatting and traceback behavior.
+logger using an active-console grid for time, level, message, and linked source.
+Wrapped and explicit multiline messages retain their message column. When fixed
+metadata cannot leave a message cell, fields stack at the available width.
+Semantic styles are resolved from the current console theme for each record.
+Messages use a configurable `Highlighter` (default `ReprHighlighter`), followed
+by independent keyword highlighting. Source labels use basenames while links
+retain the recorded path and optional line number; repeated timestamp padding
+uses terminal cells. Optional Rich-style tracebacks remain available for `ERROR`
+logs. `RichTracingLayer`, behind the `tracing` feature, shares this formatting
+and traceback behavior; span names and fields are not yet included.
 
 > Source: `rich/logging.py` (298 lines), `rich/_log_render.py` (95 lines)
 

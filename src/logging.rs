@@ -1,5 +1,15 @@
 //! Logging integration similar to Python Rich's `RichHandler`.
 //!
+//! Records use separate time, level, message, and source columns. Wrapped message
+//! lines remain aligned, and source labels retain links to their original paths.
+//! Very narrow consoles stack the fields when the metadata would leave no room
+//! for the message. Styles are resolved from the active console theme per record.
+//!
+//! Messages use [`ReprHighlighter`] by default; configure
+//! [`RichLogger::highlighter`] with [`crate::highlighter::NullHighlighter`] to
+//! disable representation highlighting. Keyword highlighting is controlled
+//! independently by [`RichLogger::keywords`].
+//!
 //! Optional tracing integration is available via `RichTracingLayer` when the
 //! `tracing` feature is enabled.
 
@@ -11,7 +21,10 @@ use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
 use time::{OffsetDateTime, format_description::OwnedFormatItem};
 
 use crate::console::Console;
+use crate::highlighter::{Highlighter, ReprHighlighter};
 use crate::markup;
+use crate::measure::RichMeasure;
+use crate::renderables::table::{Column, Table};
 use crate::renderables::traceback::Traceback;
 use crate::style::Style;
 use crate::text::Text;
@@ -47,9 +60,9 @@ pub struct RichLogger {
     enable_link_path: bool,
     markup: bool,
     keywords: Vec<String>,
+    highlighter: Arc<dyn Highlighter>,
     time_format: OwnedFormatItem,
     last_time: Mutex<Option<String>>,
-    keyword_style: Style,
     rich_tracebacks: bool,
     tracebacks_extra_lines: usize,
 }
@@ -71,9 +84,9 @@ impl RichLogger {
             enable_link_path: true,
             markup: false,
             keywords: DEFAULT_KEYWORDS.iter().map(ToString::to_string).collect(),
+            highlighter: Arc::new(ReprHighlighter::default()),
             time_format,
             last_time: Mutex::new(None),
-            keyword_style: Style::parse("bold yellow").unwrap_or_default(),
             rich_tracebacks: false,
             tracebacks_extra_lines: 3,
         }
@@ -135,6 +148,18 @@ impl RichLogger {
         self
     }
 
+    /// Set the highlighter applied to messages after markup parsing.
+    ///
+    /// This is independent of the console's highlighter and runs before keyword
+    /// highlighting. Use [`crate::highlighter::NullHighlighter`] for plain
+    /// messages, or combine it with an empty [`Self::keywords`] list to disable
+    /// both forms of automatic highlighting.
+    #[must_use]
+    pub fn highlighter<H: Highlighter + 'static>(mut self, highlighter: H) -> Self {
+        self.highlighter = Arc::new(highlighter);
+        self
+    }
+
     /// Override time format.
     #[must_use]
     pub fn time_format(mut self, format: &str) -> Self {
@@ -174,79 +199,142 @@ impl RichLogger {
             .unwrap_or_else(|_| now.to_string())
     }
 
-    fn level_style(level: Level) -> Style {
-        match level {
-            Level::Trace => Style::parse("dim").unwrap_or_default(),
-            Level::Debug => Style::parse("blue dim").unwrap_or_default(),
-            Level::Info => Style::parse("green").unwrap_or_default(),
-            Level::Warn => Style::parse("yellow").unwrap_or_default(),
-            Level::Error => Style::parse("bold red").unwrap_or_default(),
-        }
+    fn level_style(&self, level: Level) -> Style {
+        let name = match level {
+            Level::Trace => "logging.level.trace",
+            Level::Debug => "logging.level.debug",
+            Level::Info => "logging.level.info",
+            Level::Warn => "logging.level.warning",
+            Level::Error => "logging.level.error",
+        };
+        // Python has no TRACE level. Allow a Rust-specific theme override and
+        // otherwise use its lowest-severity style.
+        self.console
+            .try_get_style(name)
+            .unwrap_or_else(|_| self.console.get_style("logging.level.notset"))
     }
 
-    fn format_record(&self, record: &Record<'_>) -> Text {
-        let mut line = Text::new("");
-
-        if self.show_time {
-            let time_str = self.format_time();
-            let display = if self.omit_repeated_times {
-                let mut last = lock_recover(&self.last_time);
-                if last.as_ref() == Some(&time_str) {
-                    " ".repeat(time_str.len())
-                } else {
-                    *last = Some(time_str.clone());
-                    time_str.clone()
-                }
-            } else {
-                time_str
-            };
-            line.append(&display);
-            line.append(" ");
-        }
-
-        if self.show_level {
-            let level_name = record.level().to_string();
-            let padded = format!("{level_name:<8}");
-            line.append_styled(&padded, Self::level_style(record.level()));
-            line.append(" ");
-        }
-
+    fn format_message(&self, record: &Record<'_>) -> Text {
         let mut message = if self.markup {
-            markup::render_or_plain(&record.args().to_string())
+            markup::render_or_plain_with_style_resolver(&record.args().to_string(), |name| {
+                self.console.get_style(name)
+            })
         } else {
             Text::new(record.args().to_string())
         };
+        message.set_style(self.console.get_style("log.message"));
+        message.tab_size = self.console.tab_size();
+        self.highlighter.highlight(&self.console, &mut message);
 
         if !self.keywords.is_empty() {
             let keywords: Vec<&str> = self.keywords.iter().map(String::as_str).collect();
-            message.highlight_words(&keywords, &self.keyword_style, false);
+            message.highlight_words(&keywords, &self.console.get_style("logging.keyword"), false);
         }
+        message
+    }
 
-        line.append_text(&message);
-
-        if self.show_path
-            && let Some(path) = record.file()
-        {
-            let mut path_text = Text::new(" ");
-            let style = if self.enable_link_path {
-                Style::new().link(format!("file://{path}"))
+    fn format_path(&self, record: &Record<'_>) -> Option<Text> {
+        let path = record
+            .file()
+            .filter(|path| self.show_path && !path.is_empty())?;
+        // Log records can originate on another platform, so recognize both
+        // path separators while preserving the original path in hyperlinks.
+        let label = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let mut text = Text::styled("", self.console.get_style("log.path"));
+        text.tab_size = self.console.tab_size();
+        let link = if self.enable_link_path {
+            Style::new().link(format!("file://{path}"))
+        } else {
+            Style::default()
+        };
+        text.append_styled(label, link);
+        if let Some(line_no) = record.line() {
+            text.append(":");
+            let link = if self.enable_link_path {
+                Style::new().link(format!("file://{path}#{line_no}"))
             } else {
                 Style::default()
             };
-            path_text.append_styled(path, style.clone());
-            if let Some(line_no) = record.line() {
-                path_text.append(":");
-                let line_style = if self.enable_link_path {
-                    Style::new().link(format!("file://{path}#{line_no}"))
+            text.append_styled(&line_no.to_string(), link);
+        }
+        Some(text)
+    }
+
+    fn format_record(&self, record: &Record<'_>) -> Table {
+        let options = self.console.options();
+        let mut row = Vec::new();
+        let mut widths = Vec::new();
+
+        if self.show_time {
+            let time_str = self.format_time();
+            let mut display = Text::styled(&time_str, self.console.get_style("log.time"));
+            display.tab_size = self.console.tab_size();
+            let width = display.rich_measure(&self.console, &options).maximum;
+            if self.omit_repeated_times {
+                let mut last = lock_recover(&self.last_time);
+                if last.as_ref() == Some(&time_str) {
+                    display = Text::styled(
+                        " ".repeat(width.min(options.max_width)),
+                        self.console.get_style("log.time"),
+                    );
                 } else {
-                    Style::default()
-                };
-                path_text.append_styled(&line_no.to_string(), line_style);
+                    *last = Some(time_str);
+                }
             }
-            line.append_text(&path_text);
+            widths.push(width);
+            row.push(display);
         }
 
-        line
+        if self.show_level {
+            row.push(Text::styled(
+                record.level().to_string(),
+                self.console
+                    .get_style("log.level")
+                    .combine(&self.level_style(record.level())),
+            ));
+            widths.push(8);
+        }
+
+        let message = self.format_message(record);
+        let path = self.format_path(record);
+        let column_count = row.len() + 1 + usize::from(path.is_some());
+        let overhead = widths.iter().fold(column_count - 1, |total, &width| {
+            total.saturating_add(width)
+        });
+        let available = options.max_width.saturating_sub(overhead);
+
+        if available < 1 + usize::from(path.is_some()) {
+            // No column may erase the log message when metadata cannot fit.
+            // Stack fields at the available width instead of cropping them.
+            let mut grid = Table::grid().expand(true).with_column(Column::new(""));
+            for field in row {
+                if !field.plain().trim().is_empty() {
+                    grid.add_row_cells([field]);
+                }
+            }
+            grid.add_row_cells([message]);
+            if let Some(path) = path {
+                grid.add_row_cells([path]);
+            }
+            return grid;
+        }
+
+        let mut grid = Table::grid().padding(1, 0).expand(true);
+        for width in widths {
+            grid.add_column(Column::new("").width(width));
+        }
+        grid.add_column(Column::new("").ratio(1));
+        row.push(message);
+        if let Some(path) = path {
+            let path_width = path
+                .rich_measure(&self.console, &options)
+                .maximum
+                .min(available - 1);
+            grid.add_column(Column::new("").width(path_width));
+            row.push(path);
+        }
+        grid.add_row_cells(row);
+        grid
     }
 
     fn build_traceback_for_record(&self, record: &Record<'_>) -> Traceback {
@@ -285,8 +373,8 @@ impl Log for RichLogger {
             return;
         }
 
-        let text = self.format_record(record);
-        self.console.print_text(&text);
+        let grid = self.format_record(record);
+        self.console.print_renderable(&grid);
 
         if self.rich_tracebacks && record.level() == Level::Error {
             let traceback = self.build_traceback_for_record(record);
@@ -512,6 +600,412 @@ pub use tracing_integration::RichTracingLayer;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cells::cell_len;
+    use crate::highlighter::NullHighlighter;
+    use crate::renderables::Renderable;
+    use crate::segment::Segment;
+    use crate::style::Attributes;
+    use crate::theme::Theme;
+
+    fn formatted_text(logger: &RichLogger, record: &Record<'_>) -> Text {
+        let grid = logger.format_record(record);
+        let mut text = Text::new("");
+        for segment in Renderable::render(&grid, &logger.console, &logger.console.options()) {
+            if let Some(style) = segment.style {
+                text.append_styled(&segment.text, style);
+            } else {
+                text.append(&segment.text);
+            }
+        }
+        text
+    }
+
+    fn captured_segments(logger: &RichLogger, record: &Record<'_>) -> Vec<Segment<'static>> {
+        logger.console.begin_capture();
+        logger.log(record);
+        logger.console.end_capture()
+    }
+
+    fn plain_segments(segments: &[Segment<'_>]) -> String {
+        segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn logger_columns_match_python_rich_13_9_4() {
+        // Independently obtained with RichHandler(show_time=False,
+        // highlighter=NullHighlighter(), keywords=[]) and the same record.
+        let cases = [
+            (
+                40,
+                "INFO     one two three       worker.rs:7\n         four five six seven            \n",
+            ),
+            (
+                32,
+                "INFO     one two     worker.rs:7\n         three                  \n         four five              \n         six seven              \n",
+            ),
+            (
+                28,
+                "INFO     one two worker.rs:7\n         three              \n         four               \n         five               \n         six                \n         seven              \n",
+            ),
+        ];
+        let record = Record::builder()
+            .args(format_args!("one two three\nfour five six seven"))
+            .level(Level::Info)
+            .file(Some("/src/worker.rs"))
+            .line(Some(7))
+            .build();
+
+        for (width, expected) in cases {
+            let console = Arc::new(
+                Console::builder()
+                    .width(width)
+                    .file(Box::new(std::io::sink()))
+                    .build(),
+            );
+            let logger = RichLogger::new(console)
+                .show_time(false)
+                .highlighter(NullHighlighter)
+                .keywords(Vec::new());
+            assert_eq!(
+                plain_segments(&captured_segments(&logger, &record)),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn logger_narrow_columns_keep_message_and_source_content() {
+        let message_style = Style::parse("on #010203").unwrap();
+        let theme = Theme::new(
+            Some(std::collections::HashMap::from([(
+                "log.message".to_string(),
+                message_style.clone(),
+            )])),
+            true,
+        );
+        let record = Record::builder()
+            .args(format_args!("first\n\nlast"))
+            .level(Level::Info)
+            .file(Some("/a/very/long/source/directory/file.rs"))
+            .line(Some(9))
+            .build();
+
+        for width in [1, 2, 4, 8, 14, 15, 20, 40] {
+            let console = Arc::new(
+                Console::builder()
+                    .width(width)
+                    .theme(theme.clone())
+                    .file(Box::new(std::io::sink()))
+                    .build(),
+            );
+            let logger = RichLogger::new(console)
+                .time_format("T")
+                .highlighter(NullHighlighter);
+            let segments = captured_segments(&logger, &record);
+            let plain = plain_segments(&segments);
+            assert!(plain.lines().all(|line| cell_len(line) <= width));
+            let message: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.bgcolor == message_style.bgcolor)
+                })
+                .flat_map(|segment| segment.text.chars())
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            assert_eq!(message, "firstlast", "message at width {width}");
+            let path: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment.style.as_ref().is_some_and(|style| {
+                        style.link.as_deref()
+                            == Some("file:///a/very/long/source/directory/file.rs")
+                    })
+                })
+                .flat_map(|segment| segment.text.chars())
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            assert_eq!(path, "file.rs", "source at width {width}");
+        }
+    }
+
+    #[test]
+    fn logger_resolves_active_themes_for_every_column_and_markup() {
+        let console = Arc::new(
+            Console::builder()
+                .width(48)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let logger = RichLogger::new(Arc::clone(&console))
+            .time_format("T")
+            .omit_repeated_times(false)
+            .markup(true)
+            .highlighter(NullHighlighter);
+        console.push_theme(
+            Theme::from_style_definitions(
+                [
+                    ("log.time", "green"),
+                    ("log.level", "italic"),
+                    ("logging.level.info", "bold red"),
+                    ("log.message", "on blue"),
+                    ("log.path", "underline cyan"),
+                    ("logging.keyword", "yellow"),
+                    ("notice", "bold magenta"),
+                ],
+                true,
+            )
+            .unwrap(),
+            true,
+        );
+        let record = Record::builder()
+            .args(format_args!(
+                "[notice][link=https://example.com/log]linked[/][/] GET"
+            ))
+            .level(Level::Info)
+            .file(Some("/src/worker.rs"))
+            .line(Some(7))
+            .build();
+        let segments = captured_segments(&logger, &record);
+        let style_for = |word: &str| {
+            segments
+                .iter()
+                .find(|segment| segment.text.contains(word))
+                .and_then(|segment| segment.style.as_ref())
+                .unwrap()
+        };
+        assert_eq!(style_for("T").color, console.get_style("log.time").color);
+        let level = style_for("INFO");
+        assert_eq!(level.color, console.get_style("logging.level.info").color);
+        assert!(
+            level
+                .attributes
+                .contains(Attributes::BOLD | Attributes::ITALIC)
+        );
+        let linked = style_for("linked");
+        assert_eq!(linked.color, console.get_style("notice").color);
+        assert_eq!(linked.bgcolor, console.get_style("log.message").bgcolor);
+        assert_eq!(linked.link.as_deref(), Some("https://example.com/log"));
+        assert_eq!(
+            style_for("GET").color,
+            console.get_style("logging.keyword").color
+        );
+        let path = style_for("worker.rs");
+        assert!(path.attributes.contains(Attributes::UNDERLINE));
+        assert_eq!(path.color, console.get_style("log.path").color);
+        assert_eq!(path.link.as_deref(), Some("file:///src/worker.rs"));
+
+        console.push_theme(
+            Theme::from_style_definitions([("logging.level.info", "bold green")], false).unwrap(),
+            true,
+        );
+        let segments = captured_segments(&logger, &record);
+        let level = segments
+            .iter()
+            .find(|segment| segment.text.contains("INFO"))
+            .and_then(|segment| segment.style.as_ref())
+            .unwrap();
+        assert_eq!(level.color, console.get_style("logging.level.info").color);
+    }
+
+    #[test]
+    fn logger_message_highlighter_runs_once_before_keywords() {
+        struct RecordingHighlighter(Arc<Mutex<Vec<String>>>);
+
+        impl Highlighter for RecordingHighlighter {
+            fn highlight(&self, console: &Console, text: &mut Text) {
+                self.0.lock().unwrap().push(text.plain().to_string());
+                text.stylize(0, text.len(), console.get_style("red"));
+            }
+        }
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let console = Arc::new(
+            Console::builder()
+                .width(32)
+                .highlight(false)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let logger = RichLogger::new(Arc::clone(&console))
+            .show_time(false)
+            .show_path(false)
+            .markup(true)
+            .highlighter(RecordingHighlighter(Arc::clone(&observed)));
+        let record = Record::builder()
+            .args(format_args!("[italic]abc[/] GET"))
+            .level(Level::Info)
+            .build();
+        let segments = captured_segments(&logger, &record);
+        assert_eq!(*observed.lock().unwrap(), ["abc GET"]);
+        let abc = segments
+            .iter()
+            .find(|segment| segment.text.contains("abc"))
+            .unwrap();
+        let abc = abc.style.as_ref().unwrap();
+        assert_eq!(abc.color, console.get_style("red").color);
+        assert!(abc.attributes.contains(Attributes::ITALIC));
+        let keyword = segments
+            .iter()
+            .find(|segment| segment.text.contains("GET"))
+            .unwrap();
+        assert_eq!(
+            keyword.style.as_ref().unwrap().color,
+            console.get_style("logging.keyword").color
+        );
+
+        let filtered = Record::builder()
+            .args(format_args!("filtered"))
+            .level(Level::Debug)
+            .build();
+        assert!(captured_segments(&logger, &filtered).is_empty());
+        assert_eq!(*observed.lock().unwrap(), ["abc GET"]);
+    }
+
+    #[test]
+    fn logger_default_highlighting_can_be_disabled_independently() {
+        let console = Arc::new(
+            Console::builder()
+                .width(24)
+                .highlight(false)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let record = Record::builder()
+            .args(format_args!("value=123"))
+            .level(Level::Info)
+            .build();
+        let logger = RichLogger::new(Arc::clone(&console))
+            .show_time(false)
+            .show_level(false)
+            .show_path(false)
+            .keywords(Vec::new());
+        let segments = captured_segments(&logger, &record);
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains("123")
+                && segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.color == console.get_style("repr.number").color)
+        }));
+
+        let logger = logger.highlighter(NullHighlighter);
+        let segments = captured_segments(&logger, &record);
+        assert!(plain_segments(&segments).contains("value=123"));
+        assert!(segments.iter().all(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_none_or(|style| style.color.is_none())
+        }));
+    }
+
+    #[test]
+    fn logger_repeated_unicode_time_keeps_message_column_alignment() {
+        let console = Arc::new(
+            Console::builder()
+                .width(16)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let logger = RichLogger::new(console)
+            .time_format("界")
+            .show_level(false)
+            .show_path(false)
+            .highlighter(NullHighlighter);
+        let first = Record::builder()
+            .args(format_args!("first"))
+            .level(Level::Info)
+            .build();
+        let second = Record::builder()
+            .args(format_args!("second"))
+            .level(Level::Info)
+            .build();
+        assert_eq!(
+            plain_segments(&captured_segments(&logger, &first)),
+            "界 first        \n"
+        );
+        assert_eq!(
+            plain_segments(&captured_segments(&logger, &second)),
+            "   second       \n"
+        );
+    }
+
+    #[test]
+    fn logger_record_passes_through_console_hooks_and_capture_once() {
+        use crate::console::RenderHook;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHook(Arc<AtomicUsize>);
+
+        impl RenderHook for CountingHook {
+            fn process(&self, _: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut result = segments.to_vec();
+                result.push(Segment::plain("hooked\n"));
+                result
+            }
+        }
+
+        let console = Arc::new(
+            Console::builder()
+                .width(16)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        console.push_render_hook(Arc::new(CountingHook(Arc::clone(&calls))));
+        let logger = RichLogger::new(console)
+            .show_time(false)
+            .show_path(false)
+            .highlighter(NullHighlighter);
+        let record = Record::builder()
+            .args(format_args!("one\ntwo"))
+            .level(Level::Info)
+            .build();
+        assert_eq!(
+            plain_segments(&captured_segments(&logger, &record)),
+            "INFO     one    \n         two    \nhooked\n"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn tracing_events_use_the_same_message_columns() {
+        use tracing_subscriber::prelude::*;
+
+        let console = Arc::new(
+            Console::builder()
+                .width(24)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let logger = RichLogger::new(Arc::clone(&console))
+            .show_time(false)
+            .show_path(false)
+            .highlighter(NullHighlighter);
+        let subscriber = tracing_subscriber::registry().with(RichTracingLayer::with_logger(logger));
+        console.begin_capture();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(payload = 42, "line one\nline two");
+        });
+        let output = plain_segments(&console.end_capture());
+        assert_eq!(
+            output.lines().map(str::trim_end).collect::<Vec<_>>(),
+            [
+                "INFO     line one",
+                "         line two",
+                "         payload=42"
+            ]
+        );
+    }
 
     // =========================================================================
     // RichLogger Initialization Tests
@@ -644,7 +1138,7 @@ mod tests {
             .line(Some(42))
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("Hello"));
         assert!(plain.contains("main.rs:42"));
@@ -663,7 +1157,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         // Time should be present (has some pattern with colons or brackets)
         // The exact format depends on time_format, but we check message is there
@@ -683,7 +1177,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         // Should only contain the message
         assert_eq!(plain.trim(), "No time");
@@ -702,7 +1196,7 @@ mod tests {
             .level(Level::Warn)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("WARN"));
         assert!(plain.contains("Leveled"));
@@ -711,21 +1205,22 @@ mod tests {
     #[test]
     fn test_format_record_level_styles() {
         // Test that each level gets a consistent style
-        let _trace_style = RichLogger::level_style(Level::Trace);
-        let _debug_style = RichLogger::level_style(Level::Debug);
-        let info_style = RichLogger::level_style(Level::Info);
-        let warn_style = RichLogger::level_style(Level::Warn);
-        let error_style = RichLogger::level_style(Level::Error);
+        let logger = RichLogger::new(Arc::new(Console::new()));
+        let _trace_style = logger.level_style(Level::Trace);
+        let _debug_style = logger.level_style(Level::Debug);
+        let info_style = logger.level_style(Level::Info);
+        let warn_style = logger.level_style(Level::Warn);
+        let error_style = logger.level_style(Level::Error);
 
         // Each call with the same level should return the same style
         assert_eq!(
-            RichLogger::level_style(Level::Info),
+            logger.level_style(Level::Info),
             info_style,
             "Style should be consistent"
         );
 
         // Different levels should have different styles (at least some of them)
-        // Info is green, Warn is yellow, Error is bold red - they should differ
+        // The default theme gives distinct info, warning, and error styles.
         assert_ne!(
             info_style, error_style,
             "Info and Error should have different styles"
@@ -751,7 +1246,7 @@ mod tests {
             .line(Some(99))
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(!plain.contains("should_not_appear.rs"));
         assert!(!plain.contains("99"));
@@ -773,7 +1268,7 @@ mod tests {
             .line(Some(10))
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         // The text should contain the path (link is in the style)
         let plain = text.plain();
         assert!(plain.contains("linked.rs:10"));
@@ -797,7 +1292,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("KEYWORD"));
     }
@@ -816,7 +1311,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("GET"));
         assert!(plain.contains("POST"));
@@ -837,7 +1332,7 @@ mod tests {
             .build();
 
         // Should not crash with empty keywords
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("GET"));
     }
@@ -860,7 +1355,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         // Markup should be parsed, not shown as literal
         assert!(plain.contains("Bold text"));
@@ -881,7 +1376,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         // Markup tags should appear as literal text
         assert!(plain.contains("[bold]"));
@@ -905,7 +1400,7 @@ mod tests {
             .args(format_args!("First"))
             .level(Level::Info)
             .build();
-        let text1 = logger.format_record(&record1);
+        let text1 = formatted_text(&logger, &record1);
         let plain1 = text1.plain();
 
         // Second record within same second should have blank time
@@ -913,7 +1408,7 @@ mod tests {
             .args(format_args!("Second"))
             .level(Level::Info)
             .build();
-        let text2 = logger.format_record(&record2);
+        let text2 = formatted_text(&logger, &record2);
         let plain2 = text2.plain();
 
         // Both should contain their messages
@@ -935,13 +1430,13 @@ mod tests {
             .args(format_args!("First"))
             .level(Level::Info)
             .build();
-        let _ = logger.format_record(&record1);
+        let _ = formatted_text(&logger, &record1);
 
         let record2 = log::Record::builder()
             .args(format_args!("Second"))
             .level(Level::Info)
             .build();
-        let text2 = logger.format_record(&record2);
+        let text2 = formatted_text(&logger, &record2);
 
         // Second record should still show time (not omitted)
         let plain2 = text2.plain();
@@ -1019,7 +1514,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert_eq!(plain.trim(), "");
     }
@@ -1038,7 +1533,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         // Should just have the message, no path
         assert!(plain.contains("No file info"));
@@ -1059,7 +1554,7 @@ mod tests {
             .file(Some("nolineno.rs"))
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("nolineno.rs"));
         // No line number, so no colon after filename
@@ -1078,7 +1573,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("\u{1F600}"));
         assert!(plain.contains("\u{1F4BB}"));
@@ -1097,7 +1592,7 @@ mod tests {
             .level(Level::Info)
             .build();
 
-        let text = logger.format_record(&record);
+        let text = formatted_text(&logger, &record);
         let plain = text.plain();
         assert!(plain.contains("Line 1"));
         assert!(plain.contains("Line 2"));

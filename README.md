@@ -756,6 +756,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Note: `log` macros come from the `log` crate; add `log = "0.4"` to your `Cargo.toml`.
 
+Log records use separate time, level, message, and source columns. Wrapped and
+multiline messages stay aligned, and source basenames link to the original paths
+and line numbers. Narrow consoles stack fields when the metadata would otherwise
+leave no room for the message. Styles such as `log.message`, `log.path`, and
+`logging.level.warning` follow the active console theme.
+
+Messages use `ReprHighlighter` by default. Configure `.highlighter(custom)` to
+supply a highlighter, or `.highlighter(rich_rust::highlighter::NullHighlighter)`
+to disable representation highlighting. Keyword highlighting remains controlled
+separately by `.keywords(...)`.
+
 Tracing: enable `rich_rust` feature `tracing` and install `RichTracingLayer` if you use
 the `tracing` ecosystem.
 

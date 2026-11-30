@@ -156,7 +156,7 @@ execution after the host disconnected again.
 |---|---|---|---|---|
 | Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs` | Nested Live supported; stdout/stderr can be redirected process-wide in interactive terminals (see `LiveOptions.redirect_stdout` / `redirect_stderr`). E2E tests cover nested-to-root restart cleanup and interruptible shutdown at long refresh intervals. |
 | Layout | Layout engine | Implemented | `src/renderables/layout.rs` | Ratio-based row/column splits with named lookups. Integer allocation freezes binding minimums and carries fractional remainders without exceeding the viewport. Regression tests exercise four-pane narrow resizes, fixed sizes, and extreme ratios/minimums. Infeasible minimums are clipped to the available region. |
-| Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` implements the `log` crate; optional `RichTracingLayer` via `tracing` feature. |
+| Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` renders time, level, message, and linked source columns through the active console. Wrapped messages retain their column; narrow consoles stack fields when needed. Semantic themes and configurable message highlighters apply per record. Eight new regressions include independent Python Rich 13.9.4 output at three widths, Unicode timestamps, links, hooks, and optional tracing. New tests await execution after host resource failures; existing fixtures are unchanged. |
 
 ---
 
