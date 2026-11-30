@@ -521,6 +521,13 @@ bar.update(75);
 console.print_renderable(&bar);
 ```
 
+Standalone bars adapt to their allocated width, including inside narrow panels.
+They keep the percentage or a visible bar ahead of long descriptions and optional
+transfer metrics. Styled Unicode descriptions and links survive cropping; tabs
+and newlines flatten to one row. Count advances saturate instead of overflowing,
+unrepresentable ETA estimates return `None`, and updating a completed bar below
+its total returns it to active progress.
+
 ### Multiple Progress Tasks
 
 `Progress` manages independent tasks in one live display. Cloned handles can be

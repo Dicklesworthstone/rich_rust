@@ -409,33 +409,48 @@ impl ProgressBar {
     }
 
     /// Update progress directly (0.0 - 1.0).
+    ///
+    /// Values outside this range are clamped; NaN is treated as zero.
+    /// Updating below completion clears the finished state.
     pub fn set_progress(&mut self, progress: f64) {
-        self.completed = progress.clamp(0.0, 1.0);
-        if self.completed >= 1.0 {
-            self.is_finished = true;
-        }
+        self.completed = if progress.is_nan() {
+            0.0
+        } else {
+            progress.clamp(0.0, 1.0)
+        };
+        self.is_finished = self.completed >= 1.0;
     }
 
     /// Update progress with current/total counts.
+    ///
+    /// Updating below the known total clears the finished state.
     pub fn update(&mut self, current: u64) {
         self.current = current;
-        if let Some(total) = self.total
+        self.set_count_progress(current, self.total);
+    }
+
+    fn set_count_progress(&mut self, current: u64, total: Option<u64>) {
+        if let Some(total) = total
             && total > 0
         {
+            self.is_finished = current >= total;
             #[allow(clippy::cast_precision_loss)]
-            {
-                self.completed = (current as f64) / (total as f64);
-            }
-            self.completed = self.completed.clamp(0.0, 1.0);
-        }
-        if self.completed >= 1.0 {
-            self.is_finished = true;
+            let fraction = (current as f64) / (total as f64);
+            self.completed = if self.is_finished {
+                1.0
+            } else {
+                // Large adjacent integers can round to the same f64. Keep an
+                // incomplete count below 100% despite that loss of precision.
+                fraction.min(f64::from_bits(1.0_f64.to_bits() - 1))
+            };
+        } else {
+            self.is_finished = self.completed >= 1.0;
         }
     }
 
-    /// Advance progress by a delta.
+    /// Advance progress by a delta, saturating at `u64::MAX`.
     pub fn advance(&mut self, delta: u64) {
-        self.update(self.current + delta);
+        self.update(self.current.saturating_add(delta));
     }
 
     /// Mark the progress bar as finished.
@@ -463,6 +478,9 @@ impl ProgressBar {
     }
 
     /// Calculate estimated time remaining.
+    ///
+    /// Returns `None` until enough time has elapsed or if the estimate exceeds
+    /// the duration range, such as for an extremely small progress fraction.
     #[must_use]
     pub fn eta(&self) -> Option<Duration> {
         if self.completed <= 0.0 || self.completed >= 1.0 {
@@ -478,7 +496,7 @@ impl ProgressBar {
         let remaining_ratio = (1.0 - self.completed) / self.completed;
         let eta_secs = elapsed_secs * remaining_ratio;
 
-        Some(Duration::from_secs_f64(eta_secs))
+        Duration::try_from_secs_f64(eta_secs).ok()
     }
 
     /// Calculate items per second.
@@ -559,26 +577,17 @@ impl ProgressBar {
     }
 
     /// Update the transferred bytes and recalculate progress.
+    ///
+    /// Updating below the known total clears the finished state.
     pub fn update_bytes(&mut self, bytes: u64) {
         self.transferred_bytes = bytes;
         self.current = bytes;
-        if let Some(total) = self.total_bytes
-            && total > 0
-        {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                self.completed = (bytes as f64) / (total as f64);
-            }
-            self.completed = self.completed.clamp(0.0, 1.0);
-        }
-        if self.completed >= 1.0 {
-            self.is_finished = true;
-        }
+        self.set_count_progress(bytes, self.total_bytes);
     }
 
-    /// Advance the transferred bytes by a delta.
+    /// Advance the transferred bytes by a delta, saturating at `u64::MAX`.
     pub fn advance_bytes(&mut self, delta: u64) {
-        self.update_bytes(self.transferred_bytes + delta);
+        self.update_bytes(self.transferred_bytes.saturating_add(delta));
     }
 
     /// Get the current transferred bytes.
@@ -659,34 +668,35 @@ impl ProgressBar {
     }
 
     /// Render the progress bar to segments for a given width.
+    ///
+    /// Narrow rows keep a complete percentage or visible bar ahead of the
+    /// description and optional metrics. Descriptions and finished messages
+    /// occupy one row, with tabs expanded and line breaks replaced by spaces.
     #[must_use]
     pub fn render(&self, available_width: usize) -> Vec<Segment<'static>> {
-        let mut segments = Vec::new();
+        if available_width == 0 {
+            return Vec::new();
+        }
 
         // If finished and has a finished message, show that
         if self.is_finished
             && let Some(ref msg) = self.finished_message
         {
             let style = Style::new().color_str("green").unwrap_or_default();
-            segments.push(Segment::new(format!("✓ {msg}"), Some(style)));
-            segments.push(Segment::line());
-            return segments;
+            let message = if available_width == 1 {
+                "✓".to_string()
+            } else {
+                let mut message = Self::single_line_text(&Text::new(msg));
+                message.truncate(available_width - 2, OverflowMethod::Ellipsis, false);
+                format!("✓ {}", message.plain())
+            };
+            return vec![Segment::new(message, Some(style)), Segment::line()];
         }
 
-        // Description
-        let mut used_width = 0;
-        if let Some(ref desc) = self.description {
-            let mut desc_text = desc.clone();
-            desc_text.append(" ");
-            let desc_width = desc_text.cell_len();
-            segments.extend(
-                desc_text
-                    .render("")
-                    .into_iter()
-                    .map(super::super::segment::Segment::into_owned),
-            );
-            used_width += desc_width;
-        }
+        let mut description = self.description.as_ref().map(Self::single_line_text);
+        let description_width = description
+            .as_ref()
+            .map_or(0, |text| text.cell_len().saturating_add(1));
 
         // Calculate bar width
         let mut suffix_parts: Vec<String> = Vec::new();
@@ -739,33 +749,36 @@ impl ProgressBar {
             suffix_parts.push(speed_str);
         }
 
-        let suffix = if suffix_parts.is_empty() {
+        let mut suffix = if suffix_parts.is_empty() {
             String::new()
         } else {
             format!(" {}", suffix_parts.join(" "))
         };
         let suffix_width = cells::cell_len(&suffix);
 
-        let bracket_width = if self.show_brackets { 2 } else { 0 };
-        let bar_width = available_width
-            .saturating_sub(used_width)
+        let mut show_brackets = self.show_brackets;
+        let bracket_width = if show_brackets { 2 } else { 0 };
+        let mut bar_width = available_width
+            .saturating_sub(description_width)
             .saturating_sub(suffix_width)
             .saturating_sub(bracket_width)
             .min(self.width);
 
         if bar_width < 3 {
-            // Not enough space for a bar, just show percentage
-            if self.show_percentage {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let pct = (self.completed * 100.0) as u32;
-                segments.push(Segment::new(format!("{pct}%"), None));
+            (bar_width, show_brackets, suffix) =
+                self.compact_layout(available_width, &mut description, &suffix_parts);
+        }
+
+        let mut segments = Vec::new();
+        if let Some(mut description) = description {
+            if bar_width > 0 || !suffix.is_empty() {
+                description.append(" ");
             }
-            segments.push(Segment::line());
-            return segments;
+            segments.extend(description.render("").into_iter().map(Segment::into_owned));
         }
 
         // Render the bar
-        if self.show_brackets {
+        if show_brackets {
             segments.push(Segment::new("[", None));
         }
 
@@ -817,7 +830,7 @@ impl ProgressBar {
             ));
         }
 
-        if self.show_brackets {
+        if show_brackets {
             segments.push(Segment::new("]", None));
         }
 
@@ -828,6 +841,103 @@ impl ProgressBar {
 
         segments.push(Segment::line());
         segments
+    }
+
+    /// Fit the status first, then spend the remaining cells on the description
+    /// and bar. Optional metrics are retained only as complete fields.
+    fn compact_layout(
+        &self,
+        width: usize,
+        description: &mut Option<Text>,
+        suffix_parts: &[String],
+    ) -> (usize, bool, String) {
+        let mut status = if self.show_percentage {
+            suffix_parts.first().map_or_else(String::new, |percentage| {
+                let percentage = percentage.trim_start();
+                if cells::cell_len(percentage) <= width {
+                    percentage.to_string()
+                } else {
+                    String::new()
+                }
+            })
+        } else {
+            String::new()
+        };
+        let status_width = cells::cell_len(&status);
+        let bar_space = width
+            .saturating_sub(status_width)
+            .saturating_sub(usize::from(!status.is_empty()));
+        let minimum_bar = self.width.min(3).min(bar_space);
+        let show_brackets =
+            self.show_brackets && minimum_bar > 0 && bar_space >= minimum_bar.saturating_add(2);
+        let bracket_width = if show_brackets { 2 } else { 0 };
+        let bar_reserve = minimum_bar + bracket_width;
+        let status_separator = usize::from(bar_reserve > 0 && !status.is_empty());
+        let description_budget = width
+            .saturating_sub(bar_reserve)
+            .saturating_sub(status_width)
+            .saturating_sub(status_separator)
+            .saturating_sub(1)
+            .min(if self.width == 0 { width } else { width / 3 });
+        if let Some(text) = description {
+            text.truncate(description_budget, OverflowMethod::Ellipsis, false);
+            if text.is_empty() {
+                *description = None;
+            }
+        }
+        let description_width = description
+            .as_ref()
+            .map_or(0, |text| text.cell_len().saturating_add(1));
+        let suffix_budget = width
+            .saturating_sub(description_width)
+            .saturating_sub(bar_reserve)
+            .saturating_sub(usize::from(bar_reserve > 0));
+
+        for part in suffix_parts.iter().skip(usize::from(self.show_percentage)) {
+            let candidate_width = cells::cell_len(&status)
+                .saturating_add(usize::from(!status.is_empty()))
+                .saturating_add(cells::cell_len(part));
+            if candidate_width <= suffix_budget {
+                if !status.is_empty() {
+                    status.push(' ');
+                }
+                status.push_str(part);
+            }
+        }
+
+        let bar_width = width
+            .saturating_sub(description_width)
+            .saturating_sub(cells::cell_len(&status))
+            .saturating_sub(usize::from(!status.is_empty()))
+            .saturating_sub(bracket_width)
+            .min(self.width);
+        if bar_width > 0 && !status.is_empty() {
+            status.insert(0, ' ');
+        }
+        (bar_width, show_brackets, status)
+    }
+
+    /// Normalize a label without discarding its base style or span metadata.
+    fn single_line_text(text: &Text) -> Text {
+        if !text.plain().contains(['\r', '\n']) {
+            return text.expand_tabs(text.tab_size.max(1));
+        }
+
+        let mut line = text.blank_copy();
+        let mut start = 0;
+        let mut previous_cr = false;
+        for (index, character) in text.plain().chars().enumerate() {
+            if matches!(character, '\r' | '\n') {
+                line.append_text(&text.slice(start, index));
+                if character != '\n' || !previous_cr {
+                    line.append(" ");
+                }
+                start = index + 1;
+            }
+            previous_cr = character == '\r';
+        }
+        line.append_text(&text.slice(start, text.len()));
+        line.expand_tabs(text.tab_size.max(1))
     }
 
     /// Render the progress bar as a plain string.
@@ -842,6 +952,12 @@ impl ProgressBar {
 
 impl Renderable for ProgressBar {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        if options
+            .height
+            .is_some_and(|height| height.min(options.max_height) == 0)
+        {
+            return Vec::new();
+        }
         self.render(options.max_width).into_iter().collect()
     }
 }

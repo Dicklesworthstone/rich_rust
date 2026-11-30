@@ -2875,7 +2875,7 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 The following were previously listed as Phase 2+ items and are **now implemented**
 in `rich_rust` (some behind feature flags):
 
-- Progress bars & spinners (`renderables::progress`)
+- Progress bars & spinners (`renderables::progress`): standalone bars prioritize visible progress within allocated cells, preserve styled descriptions and links, and bound optional fields and finished messages. Counters saturate, count-based completion uses exact integer comparisons, and ETA conversion handles out-of-range estimates without panicking.
 - Emoji code replacement (`:name:`) and `Emoji` renderable (`emoji`, `renderables::emoji`)
 - Syntax highlighting (feature `syntax`, `renderables::syntax`): source tabs/newlines reach the lexer before display formatting; common indentation can be removed with `dedent(true)` without renumbering excerpts. Unit, E2E, and unchanged Python reference cases cover these behaviors.
 - Markdown rendering (feature `markdown`, `renderables::markdown`): configurable block/inline code themes and an inline lexer when `syntax` is also enabled; explicit block styles overlay highlighted code and padding. Markdown-only builds retain styled-text fallback. Both all-feature and Markdown-only unit/E2E suites pass.
