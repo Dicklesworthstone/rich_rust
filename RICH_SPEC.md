@@ -2830,7 +2830,7 @@ in `rich_rust` (some behind feature flags):
 - Progress bars & spinners (`renderables::progress`)
 - Emoji code replacement (`:name:`) and `Emoji` renderable (`emoji`, `renderables::emoji`)
 - Syntax highlighting (feature `syntax`, `renderables::syntax`): source tabs/newlines reach the lexer before display formatting; common indentation can be removed with `dedent(true)` without renumbering excerpts. New regressions await execution after an environment outage.
-- Markdown rendering (feature `markdown`, `renderables::markdown`)
+- Markdown rendering (feature `markdown`, `renderables::markdown`): configurable block/inline code themes and an inline lexer when `syntax` is also enabled; explicit block styles overlay highlighted code and padding. Markdown-only builds retain styled-text fallback. New regression tests await execution after an environment outage.
 - JSON pretty-printing (feature `json`, `renderables::json`)
 - Traceback rendering (`renderables::traceback`)
 

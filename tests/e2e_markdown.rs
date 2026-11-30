@@ -427,6 +427,232 @@ fn test_md_custom_code_block_style() {
     );
 }
 
+/// Code themes apply to fenced, unlabelled, and indented blocks without changing source text.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_code_theme_controls_all_block_kinds() {
+    for source in [
+        "```rust\nlet count = 3;\n```",
+        "```unknown-lexer\nlet count = 3;\n```",
+        "```\nlet count = 3;\n```",
+        "    let count = 3;\n",
+    ] {
+        let dark = Markdown::new(source).code_theme("base16-ocean.dark");
+        let light = Markdown::new(source).code_theme("InspiredGitHub");
+        let dark_segments = dark.render(36);
+        let light_segments = light.render(36);
+        let plain = |segments: &[Segment<'_>]| -> String {
+            segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect()
+        };
+        assert_eq!(plain(&dark_segments), plain(&light_segments));
+        assert!(plain(&light_segments).contains("let count = 3;"));
+        assert!(
+            plain(&light_segments)
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == 36)
+        );
+        let background = |segments: &[Segment<'_>]| {
+            segments
+                .iter()
+                .find(|segment| segment.text.contains("let"))
+                .and_then(|segment| segment.style.as_ref())
+                .and_then(|style| style.bgcolor.clone())
+                .expect("the code theme supplies a background")
+        };
+        assert_ne!(background(&dark_segments), background(&light_segments));
+    }
+}
+
+/// An explicit block style is honored even when a language enables syntax highlighting.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_highlighted_block_respects_explicit_style() {
+    let background = Color::from_rgb(12, 34, 56);
+    let md = Markdown::new("```rust\nlet count = 3;\n```")
+        .code_theme("python-rich-default")
+        .code_block_style(Style::new().italic().bgcolor(background.clone()));
+    let segments = md.render(32);
+    for segment in segments.iter().filter(|segment| segment.text != "\n") {
+        let style = segment.style.as_ref().expect("code and padding are styled");
+        assert_eq!(style.bgcolor, Some(background.clone()));
+        assert!(style.attributes.contains(Attributes::ITALIC));
+    }
+    let color_for = |needle: &str| {
+        segments
+            .iter()
+            .find(|segment| segment.text == needle)
+            .and_then(|segment| segment.style.as_ref())
+            .and_then(|style| style.color.clone())
+    };
+    assert_eq!(color_for("let"), Some(Color::from_rgb(102, 217, 239)));
+    assert_eq!(color_for("3"), Some(Color::from_rgb(174, 129, 255)));
+}
+
+/// Inline token colors retain their enclosing styles and links after prose wrapping.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_inline_highlighting_preserves_wrapped_links_and_emphasis() {
+    let md = Markdown::new("**[`let count = 3;`](https://example.org)** after")
+        .inline_code_lexer("rust")
+        .code_style(Style::new().italic());
+    for width in [8, 20, 48] {
+        let segments = md.render(width);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            plain
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width),
+            "width {width}: {plain:?}"
+        );
+        let mut linked = String::new();
+        for segment in &segments {
+            if let Some(style) = &segment.style
+                && style.link.as_deref() == Some("https://example.org")
+            {
+                assert!(style.attributes.contains(Attributes::BOLD));
+                assert!(style.attributes.contains(Attributes::ITALIC));
+                linked.extend(segment.text.chars().filter(|ch| !ch.is_whitespace()));
+            }
+        }
+        assert_eq!(linked, "letcount=3;");
+        let keyword = segments
+            .iter()
+            .find(|segment| segment.text == "let")
+            .unwrap();
+        assert_eq!(
+            keyword.style.as_ref().unwrap().color,
+            Some(Color::from_rgb(102, 217, 239))
+        );
+        let number = segments.iter().find(|segment| segment.text == "3").unwrap();
+        assert_eq!(
+            number.style.as_ref().unwrap().color,
+            Some(Color::from_rgb(174, 129, 255))
+        );
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains("after")
+                && segment
+                    .style
+                    .as_ref()
+                    .is_none_or(|style| style.link.is_none())
+        }));
+    }
+}
+
+/// Inline highlighting uses its own theme when configured, otherwise the block theme.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_inline_theme_inherits_and_overrides_block_theme() {
+    let source = "`let x = 3;`\n\n```rust\nlet x = 3;\n```";
+    let inherited = Markdown::new(source)
+        .code_theme("InspiredGitHub")
+        .inline_code_lexer("rust");
+    let overridden = inherited.clone().inline_code_theme("base16-ocean.dark");
+    let inherited_segments = inherited.render(40);
+    let overridden_segments = overridden.render(40);
+    let backgrounds = |segments: &[Segment<'_>]| -> Vec<_> {
+        segments
+            .iter()
+            .filter(|segment| segment.text == "let")
+            .map(|segment| segment.style.as_ref().unwrap().bgcolor.clone())
+            .collect()
+    };
+    let inherited_backgrounds = backgrounds(&inherited_segments);
+    let overridden_backgrounds = backgrounds(&overridden_segments);
+    assert_eq!(inherited_backgrounds.len(), 2);
+    assert_eq!(overridden_backgrounds.len(), 2);
+    assert_eq!(inherited_backgrounds[0], inherited_backgrounds[1]);
+    assert_ne!(overridden_backgrounds[0], overridden_backgrounds[1]);
+    assert_eq!(overridden_backgrounds[1], inherited_backgrounds[1]);
+
+    // Selecting a palette alone does not turn on an inline lexer.
+    let plain = Markdown::new("`let x = 3;`");
+    let palette_only = plain.clone().inline_code_theme("InspiredGitHub");
+    assert_eq!(plain.render(40), palette_only.render(40));
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_inline_highlighting_survives_table_reflow() {
+    let md = Markdown::new("| Code |\n| --- |\n| [**`let x = \"界界\";`**](https://example.org) |")
+        .inline_code_lexer("rust");
+    for width in [12, 24] {
+        let segments = md.render(width);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            plain
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width)
+        );
+        let mut code = String::new();
+        for segment in segments {
+            if let Some(style) = &segment.style
+                && style.link.as_deref() == Some("https://example.org")
+            {
+                assert!(style.attributes.contains(Attributes::BOLD));
+                code.extend(segment.text.chars().filter(|ch| !ch.is_whitespace()));
+            }
+        }
+        assert_eq!(code, "letx=\"界界\";");
+    }
+}
+
+/// Unknown configuration falls back independently and preserves literal markup-like code.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_unknown_code_configuration_preserves_source() {
+    let source = "`[red]界[/]`\n\n```unknown-lexer\n[red]界[/]\n```";
+    let md = Markdown::new(source)
+        .code_theme("unknown-theme")
+        .inline_code_lexer("unknown-lexer")
+        .inline_code_theme("unknown-inline-theme");
+    let output: String = md
+        .render(40)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(output.matches("[red]界[/]").count(), 2);
+    assert!(
+        output
+            .lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 40)
+    );
+
+    let known_lexer = Markdown::new("```rust\nlet x = 3;\n```").code_theme("unknown-theme");
+    let segments = known_lexer.render(40);
+    let keyword = segments
+        .iter()
+        .find(|segment| segment.text == "let")
+        .unwrap();
+    assert_eq!(
+        keyword.style.as_ref().unwrap().color,
+        Some(Color::from_rgb(102, 217, 239)),
+        "an unknown theme must not discard a known lexer"
+    );
+}
+
+/// Syntax configuration is harmless when only the Markdown feature is compiled.
+#[cfg(not(feature = "syntax"))]
+#[test]
+fn test_md_code_configuration_without_syntax_retains_styled_text() {
+    let source = "`let x = 3;`\n\n```rust\nlet x = 3;\n```";
+    let baseline = Markdown::new(source).code_block_style(Style::new().italic());
+    let configured = baseline
+        .clone()
+        .code_theme("InspiredGitHub")
+        .inline_code_lexer("rust")
+        .inline_code_theme("base16-ocean.dark");
+    assert_eq!(baseline.render(40), configured.render(40));
+}
+
 // =============================================================================
 // 4. Links
 // =============================================================================

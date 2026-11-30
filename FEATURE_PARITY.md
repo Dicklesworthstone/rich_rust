@@ -101,6 +101,15 @@ exposed through `tracking_error()` without discarding items or replacing
 successful I/O results. These semantics are exercised in
 `src/renderables/progress/tracking.rs`, separately from Python output conformance.
 
+Markdown exposes fenced-code themes through `code_theme`, opt-in inline
+highlighting through `inline_code_lexer`, and a separate `inline_code_theme`
+override. Explicit `code_block_style` also applies to syntax-highlighted blocks
+and padding. Configurations retain plain styled-code behavior without the
+`syntax` feature. Seven new E2E regressions cover theme inheritance, independent
+fallbacks, explicit styles, wrapped links/emphasis, table reflow, and the
+Markdown-only build; execution is pending after the environment outage. Existing
+Python fixtures were not changed, and full Pygments parity is not claimed.
+
 Markdown exposes paragraph justification through `Markdown::justify`. Paragraphs,
 lists, and blockquotes share Text's full-justification behavior; headings, code,
 and table-cell alignments remain independent. Focused Markdown regressions cover

@@ -825,6 +825,18 @@ Use `Markdown::justify(JustifyMethod::Full)` for justified paragraphs, or choose
 after its indentation. Headings, code blocks, and table cells retain their own
 layout rules.
 
+With both `markdown` and `syntax` enabled, `code_theme("InspiredGitHub")`
+selects a palette for fenced and indented code blocks. Enable highlighted inline
+code with `inline_code_lexer("rust")`; it follows the block palette unless
+`inline_code_theme("base16-ocean.dark")` selects a separate one. Inline token
+styles survive paragraph wrapping, links, emphasis, and table layout.
+
+`code_block_style` now also applies to highlighted blocks and their padding.
+Explicit attributes override the syntax theme, while unspecified token colors
+remain intact. Unknown languages and themes fall back independently and retain
+literal source text. With only `markdown` enabled, these syntax configuration
+methods keep the ordinary styled-code output.
+
 ### Pretty / Inspect
 
 Rust doesn't have Python-style runtime reflection, so rich_rust's equivalents are

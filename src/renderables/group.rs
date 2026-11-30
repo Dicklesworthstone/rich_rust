@@ -947,10 +947,7 @@ mod tests {
         use crate::text::Text;
 
         let console = Console::builder().width(12).highlight(false).build();
-        let linked = Text::styled(
-            "a\n\nb",
-            Style::new().bold().link("https://example.com"),
-        );
+        let linked = Text::styled("a\n\nb", Style::new().bold().link("https://example.com"));
         let first = Panel::default().with_renderable(&linked);
         let second = Panel::from_text("next");
         let expected: String = [&first as &dyn Renderable, &second]

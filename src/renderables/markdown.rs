@@ -87,14 +87,31 @@
 //!     .hyperlinks(true);
 //! ```
 //!
+//! # Code Highlighting
+//!
+//! With the `syntax` feature, fenced blocks and inline code can use the same
+//! syntax themes as `Syntax`. Inline highlighting is opt-in; its theme follows
+//! the code-block theme unless an inline theme is selected explicitly.
+//!
+//! ```rust,ignore
+//! let md = Markdown::new("Use `let count = 3;`:\n\n```rust\nlet count = 3;\n```")
+//!     .code_theme("InspiredGitHub")
+//!     .inline_code_lexer("rust")
+//!     .inline_code_theme("base16-ocean.dark");
+//! ```
+//!
+//! Without `syntax`, these settings retain the ordinary styled-code rendering.
+//! Unknown languages render as plain code; unknown themes use the built-in
+//! default palette. Neither fallback discards the source text.
+//!
 //! # Known Limitations
 //!
 //! - **Images**: Rendered as an emoji + alt text. With `hyperlinks=true`, the alt text is an OSC8 hyperlink.
 //! - **HTML**: Inline HTML is ignored
 //! - **Footnotes**: References and definitions are numbered in first-reference order, with hanging indents
 //! - **Task lists**: GitHub-style task lists (`- [ ]` / `- [x]`) render as checkboxes
-//! - **Fenced code blocks**: Language hints are parsed, but `rich_rust` renders fenced blocks as styled text
-//!   unless the `syntax` feature is enabled and a language is present (then it renders via `Syntax`).
+//! - **Fenced code blocks**: Rendered as styled text unless the `syntax` feature is enabled
+//!   and either a language hint or a code theme is supplied (then they render via `Syntax`).
 //! - **Hyperlinks**: Use `.hyperlinks(false)` to disable OSC8 and show a URL suffix (Python Rich-compatible).
 
 use crate::r#box::SQUARE;
@@ -131,8 +148,14 @@ pub struct Markdown {
     strikethrough_style: Style,
     /// Style for inline code.
     code_style: Style,
-    /// Style for code blocks.
-    code_block_style: Style,
+    /// Explicit style applied over code-block token styles, when supplied.
+    code_block_style: Option<Style>,
+    /// Syntax theme for code blocks; None retains the default block rendering.
+    code_theme: Option<String>,
+    /// Optional language used to highlight inline code.
+    inline_code_lexer: Option<String>,
+    /// Inline-code theme override; None follows the code-block theme.
+    inline_code_theme: Option<String>,
     /// Style for links.
     link_style: Style,
     /// Style for link text when OSC8 hyperlinks are disabled (`hyperlinks=false`).
@@ -176,11 +199,10 @@ impl Default for Markdown {
                 .unwrap_or_default()
                 .bgcolor_str("bright_black")
                 .unwrap_or_default(),
-            code_block_style: Style::new()
-                .color_str("white")
-                .unwrap_or_default()
-                .bgcolor_str("bright_black")
-                .unwrap_or_default(),
+            code_block_style: None,
+            code_theme: None,
+            inline_code_lexer: None,
+            inline_code_theme: None,
             link_style: Style::new()
                 .color_str("blue")
                 .unwrap_or_default()
@@ -255,17 +277,57 @@ impl Markdown {
         self
     }
 
-    /// Set the style for inline code.
+    /// Set the base style for inline code.
+    ///
+    /// When an inline lexer is selected, token colors take precedence over this
+    /// style's foreground and background. Other attributes combine with token
+    /// styles and surrounding emphasis or hyperlinks.
     #[must_use]
     pub fn code_style(mut self, style: Style) -> Self {
         self.code_style = style;
         self
     }
 
-    /// Set the style for code blocks.
+    /// Set the style for code blocks, including syntax-highlighted blocks.
+    ///
+    /// Only explicitly specified attributes override the syntax theme. For
+    /// example, an italic style retains the token colors, while a background
+    /// color replaces the theme's background for both code and padding.
     #[must_use]
     pub fn code_block_style(mut self, style: Style) -> Self {
-        self.code_block_style = style;
+        self.code_block_style = Some(style);
+        self
+    }
+
+    /// Select the syntax theme for code blocks and, by default, inline code.
+    ///
+    /// Requires the `syntax` feature to affect rendering. A configured theme
+    /// also applies to unlabelled fenced and indented code blocks. Theme names
+    /// are those accepted by `Syntax::theme`, including `InspiredGitHub` and
+    /// `python-rich-default`; an unknown theme uses the built-in default.
+    #[must_use]
+    pub fn code_theme(mut self, theme: impl Into<String>) -> Self {
+        self.code_theme = Some(theme.into());
+        self
+    }
+
+    /// Enable syntax highlighting for inline code using the given language.
+    ///
+    /// Requires the `syntax` feature. Unknown languages fall back to plain
+    /// code, retaining surrounding emphasis, hyperlinks, and source text.
+    #[must_use]
+    pub fn inline_code_lexer(mut self, language: impl Into<String>) -> Self {
+        self.inline_code_lexer = Some(language.into());
+        self
+    }
+
+    /// Select a theme for highlighted inline code independently of code blocks.
+    ///
+    /// Highlighting also requires [`Self::inline_code_lexer`] and the `syntax`
+    /// feature. Without this override, inline code follows [`Self::code_theme`].
+    #[must_use]
+    pub fn inline_code_theme(mut self, theme: impl Into<String>) -> Self {
+        self.inline_code_theme = Some(theme.into());
         self
     }
 
@@ -511,11 +573,11 @@ impl Markdown {
                             if let CodeBlockKind::Fenced(info) = kind {
                                 code_block_language = parse_fence_language(info.as_ref());
                             }
-                            code_block_use_syntax =
-                                cfg!(feature = "syntax") && !code_block_language.is_empty();
+                            code_block_use_syntax = cfg!(feature = "syntax")
+                                && (!code_block_language.is_empty() || self.code_theme.is_some());
 
                             if !code_block_use_syntax {
-                                style_stack.push(self.code_block_style.clone());
+                                style_stack.push(self.plain_code_block_style());
                                 code_block_style_pushed = true;
                             }
                         }
@@ -645,37 +707,28 @@ impl Markdown {
                                     } else {
                                         content_width.saturating_sub(horizontal_padding * 2).max(1)
                                     };
-                                    let syntax = Syntax::new(code_block_text.clone(), lang)
+                                    let mut syntax = Syntax::new(code_block_text.clone(), lang)
                                         .word_wrap(Some(wrap_width))
                                         .padding(1, horizontal_padding);
+                                    if let Some(theme) = &self.code_theme {
+                                        syntax = syntax.theme(theme);
+                                    }
 
-                                    // If the lexer name is unknown, fall back to plain text while keeping the
-                                    // same layout/padding; never silently drop code block content.
-                                    let syntax_segments: Vec<Segment<'static>> = if let Ok(segs) =
-                                        syntax.render(Some(content_width))
-                                    {
-                                        segs.into_iter().map(Segment::into_owned).collect()
-                                    } else {
-                                        let fallback = Syntax::new(code_block_text.clone(), "text")
-                                            .word_wrap(Some(wrap_width))
-                                            .padding(1, horizontal_padding);
-                                        if let Ok(segs) = fallback.render(Some(content_width)) {
-                                            segs.into_iter().map(Segment::into_owned).collect()
-                                        } else {
-                                            code_block_text
-                                                .lines()
-                                                .flat_map(|line| {
-                                                    [
-                                                        Segment::new(
-                                                            format!("  {line}"),
-                                                            Some(self.code_block_style.clone()),
-                                                        ),
-                                                        Segment::new("\n", None),
-                                                    ]
-                                                })
-                                                .collect()
+                                    // Console rendering resolves an unknown lexer to plain text
+                                    // and an unknown theme to the built-in palette independently.
+                                    let mut syntax_segments =
+                                        syntax.render_for_console(content_width);
+                                    if let Some(style) = &self.code_block_style {
+                                        for segment in &mut syntax_segments {
+                                            if !segment.is_control() {
+                                                segment.style =
+                                                    Some(segment.style.as_ref().map_or_else(
+                                                        || style.clone(),
+                                                        |base| base.combine(style),
+                                                    ));
+                                            }
                                         }
-                                    };
+                                    }
 
                                     append_container_block(
                                         &mut segments,
@@ -806,15 +859,11 @@ impl Markdown {
                 }
                 Event::Code(code) => {
                     ensure_prefix!(segments);
-                    let label = if table.is_some() {
-                        code.to_string()
-                    } else {
-                        format!(" {code} ")
-                    };
-                    let style = combined_style(&style_stack)
-                        .unwrap_or_default()
-                        .combine(&self.code_style);
-                    segments.push(Segment::new(label, Some(style)));
+                    segments.extend(self.render_inline_code(
+                        &code,
+                        combined_style(&style_stack),
+                        table.is_none(),
+                    ));
                 }
                 Event::SoftBreak => {
                     segments.push(Segment::new(" ", combined_style(&style_stack)));
@@ -862,6 +911,64 @@ impl Markdown {
         } else {
             segments
         }
+    }
+
+    fn plain_code_block_style(&self) -> Style {
+        self.code_block_style.clone().unwrap_or_else(|| {
+            Style::new()
+                .color_str("white")
+                .unwrap_or_default()
+                .bgcolor_str("bright_black")
+                .unwrap_or_default()
+        })
+    }
+
+    fn render_inline_code(
+        &self,
+        code: &str,
+        parent_style: Option<Style>,
+        padded: bool,
+    ) -> Vec<Segment<'static>> {
+        let style = parent_style.unwrap_or_default().combine(&self.code_style);
+        #[cfg(feature = "syntax")]
+        if let Some(language) = &self.inline_code_lexer {
+            let mut syntax = Syntax::new(code, language);
+            if let Some(theme) = self.inline_code_theme.as_ref().or(self.code_theme.as_ref()) {
+                syntax = syntax.theme(theme);
+            }
+            // Code-span newlines are normalized to spaces by the Markdown
+            // parser. Render at natural width, without a block's padding or
+            // gutter; prose and table cells own subsequent wrapping.
+            let mut highlighted = syntax.render_for_console(0);
+            for segment in &mut highlighted {
+                segment.style = Some(
+                    segment
+                        .style
+                        .as_ref()
+                        .map_or_else(|| style.clone(), |token| style.combine(token)),
+                );
+            }
+            if padded {
+                let left_style = highlighted
+                    .first()
+                    .and_then(|segment| segment.style.clone())
+                    .unwrap_or_else(|| style.clone());
+                let right_style = highlighted
+                    .last()
+                    .and_then(|segment| segment.style.clone())
+                    .unwrap_or(style);
+                highlighted.insert(0, Segment::styled(" ", left_style));
+                highlighted.push(Segment::styled(" ", right_style));
+            }
+            return highlighted;
+        }
+
+        let label = if padded {
+            format!(" {code} ")
+        } else {
+            code.to_string()
+        };
+        vec![Segment::styled(label, style)]
     }
 
     /// Get the source markdown text.
