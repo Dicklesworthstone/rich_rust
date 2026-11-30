@@ -40,6 +40,67 @@ fn render_syntax_to_text(syntax: &Syntax) -> String {
 }
 
 #[test]
+fn highlight_returns_composable_text_with_source_styles_and_no_frame() {
+    let syntax = Syntax::new("other code", "rust")
+        .line_numbers(true)
+        .highlight_lines([42])
+        .line_range(42..)
+        .code_width(1)
+        .padding(1, 2)
+        .indent_guides(true)
+        .dedent(true)
+        .background_color(Color::from_rgb(12, 34, 56))
+        .stylize_range(Style::new().underline(), (1, 4)..(2, 1));
+    let highlighted = syntax.highlight("\u{feff}\tlet x\r\n界y");
+    assert_eq!(highlighted.plain(), "    let x\n界y\n");
+    assert_eq!(
+        highlighted.style().bgcolor,
+        Some(Color::from_rgb(12, 34, 56))
+    );
+    assert!(highlighted.no_wrap);
+    let mut log = Text::new("snippet: ");
+    log.append_text(&highlighted);
+    let segments = log.render("");
+    let marked: String = segments
+        .iter()
+        .filter(|seg| {
+            seg.style.as_ref().is_some_and(|style| {
+                style
+                    .attributes
+                    .contains(rich_rust::style::Attributes::UNDERLINE)
+            })
+        })
+        .map(|seg| seg.text.as_ref())
+        .collect();
+    assert_eq!(marked, "let x\n界");
+    assert!(segments.iter().any(|seg| seg.text == "let"
+        && seg.style.as_ref().and_then(|style| style.color.as_ref())
+            == Some(&Color::from_rgb(102, 217, 239))));
+}
+
+#[test]
+fn highlight_range_retains_plain_prefix_and_multiline_lexer_context() {
+    let source = "/* open\rhidden\r*/ let x = 2;\rsuffix";
+    let syntax = Syntax::new("", "rust").word_wrap(Some(20));
+    let highlighted = syntax.highlight_range(source, 2..=2);
+    assert_eq!(highlighted.plain(), "/* open\nhidden\n");
+    assert!(!highlighted.no_wrap);
+    assert!(highlighted.spans().iter().all(|span| span.start >= 8));
+    assert!(highlighted.spans().iter().any(|span| {
+        span.start == 8
+            && span
+                .style
+                .attributes
+                .contains(rich_rust::style::Attributes::ITALIC)
+    }));
+    let full = syntax.highlight(source);
+    assert_eq!(syntax.highlight_range(source, 3..).plain(), full.plain());
+    let fallback = Syntax::new("", "no-such-lexer").theme("no-such-theme");
+    assert_eq!(fallback.highlight("").plain(), "\n");
+    assert_eq!(fallback.highlight("a\tb\n\n").plain(), "a   b\n\n");
+}
+
+#[test]
 fn fixed_code_column_crops_or_wraps_independently_of_line_numbers() {
     let console = Console::builder().width(20).force_terminal(false).build();
     let syntax = Syntax::new("abcdef\nx", "text")

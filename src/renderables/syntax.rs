@@ -403,17 +403,7 @@ impl Syntax {
     /// [`Self::start_line`] changes displayed numbers only.
     #[must_use]
     pub fn line_range(mut self, lines: impl RangeBounds<usize>) -> Self {
-        let start = match lines.start_bound() {
-            Bound::Included(&line) => line.saturating_sub(1),
-            Bound::Excluded(&line) => line,
-            Bound::Unbounded => 0,
-        };
-        let end = match lines.end_bound() {
-            Bound::Included(&line) => line,
-            Bound::Excluded(&line) => line.saturating_sub(1),
-            Bound::Unbounded => usize::MAX,
-        };
-        self.source_lines = Some(start..end);
+        self.source_lines = Some(source_line_range(lines));
         self
     }
 
@@ -612,6 +602,11 @@ impl Syntax {
         if height == 0 {
             return Vec::new();
         }
+        let (syntax, theme, use_python_rich_theme) = self.console_highlight_settings();
+        self.render_resolved(Some(width), height, syntax, theme, use_python_rich_theme)
+    }
+
+    fn console_highlight_settings(&self) -> ((&SyntaxSet, &SyntaxReference), &Theme, bool) {
         let syntax = self
             .resolve_syntax()
             .unwrap_or_else(|| self.plain_text_syntax());
@@ -619,7 +614,101 @@ impl Syntax {
             Some(theme) => (theme, self.uses_python_rich_theme()),
             None => (&THEME_SET.themes[PYTHON_RICH_FALLBACK_THEME], true),
         };
-        self.render_resolved(Some(width), height, syntax, theme, use_python_rich_theme)
+        (syntax, theme, use_python_rich_theme)
+    }
+
+    /// Highlight arbitrary source as styled text, using this block's lexer, theme,
+    /// tab stops, background and source-coordinate styles. The result can be
+    /// appended to another [`Text`] without a number gutter, wrapping or padding.
+    /// Line endings are normalized to LF and a final newline is ensured.
+    /// An unknown lexer falls back to plain text, and an unknown theme uses
+    /// the built-in palette.
+    ///
+    /// ```
+    /// use rich_rust::prelude::Text;
+    /// use rich_rust::renderables::Syntax;
+    ///
+    /// let lexer = Syntax::new("", "rust");
+    /// let mut report = Text::new("Declaration\n");
+    /// report.append_text(&lexer.highlight("let count = 3;"));
+    /// assert_eq!(report.plain(), "Declaration\nlet count = 3;\n");
+    /// ```
+    #[must_use]
+    pub fn highlight(&self, code: &str) -> Text {
+        self.highlight_range(code, ..)
+    }
+
+    /// Tokenize a one-based range of source lines. The result includes earlier
+    /// lines so their text offsets and multiline lexer context are preserved.
+    /// Only the requested lines receive token styles. Source-coordinate styles
+    /// apply to the entire returned text. Text ends after the last requested
+    /// line. Open ranges such as `3..` and `..=5` are supported.
+    #[must_use]
+    pub fn highlight_range(&self, code: &str, lines: impl RangeBounds<usize>) -> Text {
+        let range = source_line_range(lines);
+        let (syntax, theme, rich_theme) = self.console_highlight_settings();
+        let background = self.theme_background(theme, rich_theme);
+        let mut tokenize = self.line_tokenizer(syntax, theme, rich_theme, &background, true);
+        let mut text = Text::new("");
+        text.set_style(Style::new().bgcolor(background.clone()));
+        text.justify = crate::text::JustifyMethod::Left;
+        text.no_wrap = self.word_wrap.unwrap_or(0) == 0;
+        text.tab_size = self.tab_size;
+
+        let code = code.strip_prefix('\u{feff}').unwrap_or(code);
+        let code = if code.contains('\r') {
+            Cow::Owned(code.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(code)
+        };
+        for (index, line) in code
+            .split_inclusive('\n')
+            .chain(code.is_empty().then_some(""))
+            .take(range.end)
+            .enumerate()
+        {
+            let line = if line.ends_with('\n') {
+                Cow::Borrowed(line)
+            } else {
+                Cow::Owned(format!("{line}\n"))
+            };
+            if index < range.start {
+                tokenize(&line, None);
+                text.append(&line);
+            } else {
+                tokenize(&line, Some(&mut text));
+            }
+        }
+        if text.plain().contains('\t') {
+            text = text.expand_tabs(self.tab_size);
+        }
+        if !self.stylized_ranges.is_empty() {
+            let mut starts = vec![0];
+            starts.extend(
+                text.plain()
+                    .chars()
+                    .enumerate()
+                    .filter_map(|(i, c)| (c == '\n').then_some(i + 1)),
+            );
+            let end = text.len();
+            let position = |(line, column): (usize, usize)| -> Option<usize> {
+                let start = *starts.get(line.checked_sub(1)?)?;
+                let limit = starts.get(line).map_or(end, |next| next - 1);
+                Some(start.saturating_add(column).min(limit))
+            };
+            for mark in &self.stylized_ranges {
+                if let (Some(start), Some(end)) =
+                    (position(mark.range.start), position(mark.range.end))
+                {
+                    if mark.before {
+                        text.stylize_before(start, end, mark.style.clone());
+                    } else {
+                        text.stylize(start, end, mark.style.clone());
+                    }
+                }
+            }
+        }
+        text
     }
 
     fn render_resolved(
@@ -630,9 +719,6 @@ impl Syntax {
         theme: &Theme,
         use_python_rich_theme: bool,
     ) -> Vec<Segment<'static>> {
-        let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&syntax.name);
-        let mut highlighter = HighlightLines::new(syntax, theme);
-        let mut rust_state = RustLexState::Normal;
         let mut segments: Vec<Segment<'static>> = Vec::new();
         let code = if self.dedent {
             Cow::Owned(dedent_code(&self.code))
@@ -641,17 +727,9 @@ impl Syntax {
         };
 
         // Background used for padding/fill and for styling indent guides.
-        let bg = if let Some(ref override_bg) = self.background_color {
-            override_bg.clone()
-        } else if use_python_rich_theme {
-            Color::from_rgb(39, 40, 34)
-        } else {
-            let bg_color = theme
-                .settings
-                .background
-                .unwrap_or(syntect::highlighting::Color::BLACK);
-            Color::from_rgb(bg_color.r, bg_color.g, bg_color.b)
-        };
+        let bg = self.theme_background(theme, use_python_rich_theme);
+        let mut tokenize =
+            self.line_tokenizer((ps, syntax), theme, use_python_rich_theme, &bg, false);
         let base_bg_style = Style::new().bgcolor(bg.clone());
         let guide_style = base_bg_style.combine(&Style::new().dim());
         // Direct rendering retains width zero as the natural-width mode used
@@ -744,52 +822,14 @@ impl Syntax {
 
             let normalized = line.replace("\r\n", "\n");
             let had_newline = normalized.ends_with('\n');
-            let mut line_no_nl = normalized.as_str();
-            if had_newline {
-                line_no_nl = &line_no_nl[..line_no_nl.len().saturating_sub(1)];
-            }
-
             if idx < source_lines.start {
                 // Multiline tokens may begin before the visible excerpt.
-                if use_python_rich_rust {
-                    let _ = self.python_rich_rust_highlight(line_no_nl, &bg, &mut rust_state);
-                } else {
-                    let _ = highlighter.highlight_line(&normalized, ps);
-                }
+                tokenize(&normalized, None);
                 continue;
             }
 
             let mut line_text = Text::new("");
-            if use_python_rich_rust {
-                for (text, style) in
-                    self.python_rich_rust_highlight(line_no_nl, &bg, &mut rust_state)
-                {
-                    line_text.append_styled(&text, style);
-                }
-            } else {
-                // Newline-aware grammars need the original tabs and line endings
-                // to recognize constructs such as recipes and continued strings.
-                // Display-only changes happen after the lexer has consumed them.
-                let ranges = highlighter
-                    .highlight_line(&normalized, ps)
-                    .unwrap_or_else(|_| {
-                        vec![(syntect::highlighting::Style::default(), normalized.as_str())]
-                    });
-
-                for (style, text) in ranges {
-                    let text = text.strip_suffix('\n').unwrap_or(text);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let rich_style = if use_python_rich_theme {
-                        self.syntect_style_to_python_rich_compat(style, text, &bg, theme)
-                    } else {
-                        self.syntect_style_to_rich(style, theme)
-                    };
-                    line_text.append_styled(text, rich_style);
-                }
-            }
-
+            tokenize(&normalized, Some(&mut line_text));
             let source_indent = line_text
                 .plain()
                 .bytes()
@@ -924,6 +964,71 @@ impl Syntax {
             pad_segments_to_width(segments, width, Some(&base_bg_style))
         } else {
             segments
+        }
+    }
+
+    fn theme_background(&self, theme: &Theme, use_python_rich_theme: bool) -> Color {
+        if let Some(ref override_bg) = self.background_color {
+            override_bg.clone()
+        } else if use_python_rich_theme {
+            Color::from_rgb(39, 40, 34)
+        } else {
+            let bg_color = theme
+                .settings
+                .background
+                .unwrap_or(syntect::highlighting::Color::BLACK);
+            Color::from_rgb(bg_color.r, bg_color.g, bg_color.b)
+        }
+    }
+
+    // Feed each physical line to the same stateful lexer, including lines
+    // before an excerpt. Only build spans when the caller needs them.
+    fn line_tokenizer<'a>(
+        &'a self,
+        (ps, syntax): (&'a SyntaxSet, &'a SyntaxReference),
+        theme: &'a Theme,
+        use_python_rich_theme: bool,
+        background: &'a Color,
+        keep_newlines: bool,
+    ) -> impl FnMut(&str, Option<&mut Text>) + 'a {
+        let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&syntax.name);
+        let mut highlighter = HighlightLines::new(syntax, theme);
+        let mut rust_state = RustLexState::Normal;
+        move |line, output| {
+            if use_python_rich_rust {
+                let source = if keep_newlines {
+                    line
+                } else {
+                    line.strip_suffix('\n').unwrap_or(line)
+                };
+                let tokens = self.python_rich_rust_highlight(source, background, &mut rust_state);
+                if let Some(output) = output {
+                    for (text, style) in tokens {
+                        output.append_styled(&text, style);
+                    }
+                }
+            } else {
+                // Newline-aware grammars need untouched tabs and line endings.
+                let tokens = highlighter.highlight_line(line, ps);
+                if let Some(output) = output {
+                    for (style, token) in tokens
+                        .unwrap_or_else(|_| vec![(syntect::highlighting::Style::default(), line)])
+                    {
+                        let trimmed = token.strip_suffix('\n').unwrap_or(token);
+                        let text = if keep_newlines { token } else { trimmed };
+                        if !text.is_empty() {
+                            let style = if use_python_rich_theme {
+                                self.syntect_style_to_python_rich_compat(
+                                    style, trimmed, background, theme,
+                                )
+                            } else {
+                                self.syntect_style_to_rich(style, theme)
+                            };
+                            output.append_styled(text, style);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1520,6 +1625,20 @@ impl SyntaxStyleRange {
             text.stylize(start, end, self.style.clone());
         }
     }
+}
+
+fn source_line_range(lines: impl RangeBounds<usize>) -> Range<usize> {
+    let start = match lines.start_bound() {
+        Bound::Included(&line) => line.saturating_sub(1),
+        Bound::Excluded(&line) => line,
+        Bound::Unbounded => 0,
+    };
+    let end = match lines.end_bound() {
+        Bound::Included(&line) => line,
+        Bound::Excluded(&line) => line.saturating_sub(1),
+        Bound::Unbounded => usize::MAX,
+    };
+    start..end
 }
 
 fn common_indent(code: &str) -> &str {
