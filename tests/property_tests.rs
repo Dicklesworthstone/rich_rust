@@ -499,6 +499,36 @@ proptest! {
         prop_assert_eq!(combined, text, "split should preserve content");
     }
 
+    /// A cell split preserves geometry even when it bisects a wide glyph.
+    #[test]
+    fn prop_segment_unicode_split_preserves_cell_geometry(
+        text in "[a-z日界🙂\u{301}]{0,80}",
+        cut in 0usize..180,
+    ) {
+        let segment = Segment::plain(text);
+        let width = segment.cell_length();
+        let (left, right) = segment.split_at_cell(cut);
+
+        prop_assert_eq!(left.cell_length(), cut.min(width));
+        prop_assert_eq!(right.cell_length(), width.saturating_sub(cut));
+    }
+
+    /// Cropping and padding must fill the requested cells across style boundaries.
+    #[test]
+    fn prop_segment_unicode_adjust_has_exact_cell_geometry(
+        pieces in prop::collection::vec("[a-z日界🙂\u{301}]{0,8}", 0..12),
+        width in 0usize..100,
+        pad in any::<bool>(),
+    ) {
+        use rich_rust::segment::{adjust_line_length, line_length};
+
+        let line: Vec<_> = pieces.into_iter().map(Segment::plain).collect();
+        let original_width = line_length(&line);
+        let adjusted = adjust_line_length(line, width, None, pad);
+        let expected_width = if pad { width } else { width.min(original_width) };
+        prop_assert_eq!(line_length(&adjusted), expected_width);
+    }
+
     /// Split at 0 gives empty left.
     #[test]
     fn prop_segment_split_at_zero(text in ascii_text()) {

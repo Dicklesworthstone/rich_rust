@@ -1199,12 +1199,12 @@ fn append_container_block<'a>(
     }
 }
 
-fn render_heading(
-    mut heading: Vec<Segment<'_>>,
+fn render_heading<'a>(
+    mut heading: Vec<Segment<'a>>,
     level: HeadingLevel,
     width: usize,
     console: Option<&Console>,
-) -> Vec<Segment<'_>> {
+) -> Vec<Segment<'a>> {
     // A frame needs two borders, two padding cells, and room for a wide
     // character. On smaller viewports keep the heading text readable.
     let framed = level == HeadingLevel::H1 && (width == 0 || width >= 6);

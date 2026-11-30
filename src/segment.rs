@@ -209,7 +209,9 @@ impl<'a> Segment<'a> {
 
     /// Split this segment at a cell position.
     ///
-    /// Returns (left, right) segments.
+    /// Returns (left, right) segments. If the cut falls inside a double-width
+    /// character, replace its two cells with a space on each side of the cut.
+    /// This preserves the requested widths, along with the character's style.
     #[must_use]
     pub fn split_at_cell(&self, cell_pos: usize) -> (Self, Self) {
         if self.is_control() {
@@ -222,6 +224,17 @@ impl<'a> Segment<'a> {
         for (i, c) in self.text.char_indices() {
             let char_width = crate::cells::get_character_cell_size(c);
             if width + char_width > cell_pos {
+                if width < cell_pos {
+                    // A terminal cannot display half of a wide character.
+                    // Keep both regions' geometry without moving that glyph
+                    // (and all following text) into the right-hand region.
+                    let left = format!("{} ", &self.text[..i]);
+                    let right = format!(" {}", &self.text[i + c.len_utf8()..]);
+                    return (
+                        Self::new(left, self.style.clone()),
+                        Self::new(right, self.style.clone()),
+                    );
+                }
                 break;
             }
             width += char_width;
@@ -375,6 +388,7 @@ pub fn adjust_line_length(
 fn truncate_line(segments: Vec<Segment<'_>>, max_width: usize) -> Vec<Segment<'_>> {
     let mut result = Vec::new();
     let mut remaining = max_width;
+    let mut cropped = false;
 
     for segment in segments {
         if segment.is_control() {
@@ -382,7 +396,7 @@ fn truncate_line(segments: Vec<Segment<'_>>, max_width: usize) -> Vec<Segment<'_
             continue;
         }
 
-        if remaining == 0 {
+        if cropped {
             continue;
         }
 
@@ -390,10 +404,14 @@ fn truncate_line(segments: Vec<Segment<'_>>, max_width: usize) -> Vec<Segment<'_
         if seg_width <= remaining {
             result.push(segment);
             remaining -= seg_width;
-        } else if remaining > 0 {
+        } else {
+            // Keep zero-width characters attached to the final visible cell,
+            // even when a style boundary puts them in a following segment.
+            // Once any visible text is cropped, later marks belong to that
+            // hidden text and must not be attached to the visible prefix.
             let (left, _) = segment.split_at_cell(remaining);
             result.push(left);
-            remaining = 0;
+            cropped = true;
         }
     }
 
@@ -1069,10 +1087,11 @@ mod tests {
         assert_eq!(left.text, "日");
         assert_eq!(right.text, "本語");
 
-        // Split at cell 3 (middle of second char) - stops before
+        // Python Rich 13.9.4 Segment.split_cells replaces both halves of a
+        // bisected wide glyph with spaces, retaining the exact cell widths.
         let (left, right) = seg.split_at_cell(3);
-        assert_eq!(left.text, "日");
-        assert_eq!(right.text, "本語");
+        assert_eq!(left.text, "日 ");
+        assert_eq!(right.text, " 語");
 
         // Split at cell 4 (after second char)
         let (left, right) = seg.split_at_cell(4);
@@ -1084,5 +1103,188 @@ mod tests {
         let (left, right) = seg.split_at_cell(1);
         assert!(left.is_control());
         assert!(!right.is_control()); // Right is default (empty)
+    }
+
+    #[test]
+    fn wide_cell_splits_match_python_rich_and_preserve_styles() {
+        // Independently evaluated with Python Rich 13.9.4 Segment.split_cells.
+        let cases = [
+            ("日本語", 0, "", "日本語"),
+            ("日本語", 1, " ", " 本語"),
+            ("日本語", 2, "日", "本語"),
+            ("日本語", 3, "日 ", " 語"),
+            ("日本語", 4, "日本", "語"),
+            ("日本語", 5, "日本 ", " "),
+            ("日本語", 6, "日本語", ""),
+            ("日本語", usize::MAX, "日本語", ""),
+            ("A界B", 2, "A ", " B"),
+            ("界\u{301}x", 1, " ", " \u{301}x"),
+            ("界\u{301}x", 2, "界\u{301}", "x"),
+            ("e\u{301}界x", 2, "e\u{301} ", " x"),
+            ("", 1, "", ""),
+        ];
+        let style = Style::new().bold().link("https://example.com/wide");
+
+        for (source, cut, expected_left, expected_right) in cases {
+            for text in [Cow::Borrowed(source), Cow::Owned(source.to_string())] {
+                let segment = Segment::styled(text, style.clone());
+                let (left, right) = segment.split_at_cell(cut);
+                assert_eq!(left.text, expected_left, "{source:?} at cell {cut}");
+                assert_eq!(right.text, expected_right, "{source:?} at cell {cut}");
+                assert_eq!(left.cell_length(), cut.min(segment.cell_length()));
+                assert_eq!(
+                    left.cell_length() + right.cell_length(),
+                    segment.cell_length()
+                );
+                assert_eq!(left.style.as_ref(), Some(&style));
+                assert_eq!(right.style.as_ref(), Some(&style));
+                assert_eq!(segment.text, source);
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_wide_cells_match_python_rich_without_losing_style_or_controls() {
+        // Python Rich 13.9.4 adjust_line_length returns these exact widths for
+        // both pad modes: padding a cropped half-cell preserves source geometry.
+        let style = Style::new()
+            .bold()
+            .bgcolor(Color::from_ansi(4))
+            .link("https://example.com/cropped");
+        for (source, width, expected) in [
+            ("界X", 1, " "),
+            ("a界X", 2, "a "),
+            ("界\u{301}x", 1, " "),
+            ("e\u{301}界x", 2, "e\u{301} "),
+        ] {
+            for pad in [false, true] {
+                let start = Segment::control(vec![ControlCode::new(ControlType::HideCursor)]);
+                let end = Segment::control(vec![ControlCode::new(ControlType::ShowCursor)]);
+                let line = vec![
+                    start.clone(),
+                    Segment::styled(source, style.clone()),
+                    end.clone(),
+                ];
+                let cropped = adjust_line_length(line, width, Some(Style::new().italic()), pad);
+                assert_eq!(cropped.first(), Some(&start));
+                assert_eq!(cropped.last(), Some(&end));
+                assert_eq!(cropped[1].text, expected);
+                assert_eq!(cropped[1].style.as_ref(), Some(&style));
+                assert_eq!(line_length(&cropped), width);
+            }
+        }
+    }
+
+    #[test]
+    fn cropping_preserves_combining_marks_across_style_boundaries() {
+        let base_style = Style::new().bold();
+        let mark_style = Style::new().italic().link("https://example.com/accent");
+        for suffix in [
+            vec![
+                Segment::styled("\u{301}", mark_style.clone()),
+                Segment::plain("x"),
+                Segment::plain("\u{308}"),
+            ],
+            vec![
+                Segment::styled("\u{301}x", mark_style.clone()),
+                Segment::plain("\u{308}"),
+            ],
+        ] {
+            let mut line = vec![Segment::styled("e", base_style.clone())];
+            line.extend(suffix);
+            let cropped = adjust_line_length(line, 1, None, false);
+            let plain: String = cropped
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, "e\u{301}");
+            assert_eq!(line_length(&cropped), 1);
+            assert_eq!(cropped[0].style.as_ref(), Some(&base_style));
+            assert_eq!(cropped[1].style.as_ref(), Some(&mark_style));
+        }
+    }
+
+    #[test]
+    fn divide_wide_cells_preserves_each_region_width_and_style() {
+        // Python Rich 13.9.4 divide(..., [2, 4, 6, 8]) produces these four
+        // regions. Rust's divide includes the final region without a final cut.
+        let first_style = Style::new().bold().link("https://example.com/first");
+        let second_style = Style::new().italic().link("https://example.com/second");
+        let segments = vec![
+            Segment::styled("a界", first_style.clone()),
+            Segment::styled("bc界d", second_style.clone()),
+        ];
+        let regions = divide(segments, &[2, 4, 6]);
+        let actual: Vec<String> = regions
+            .iter()
+            .map(|region| region.iter().map(|segment| segment.text.as_ref()).collect())
+            .collect();
+        assert_eq!(actual, ["a ", " b", "c ", " d"]);
+        assert!(regions.iter().all(|region| line_length(region) == 2));
+        assert_eq!(regions[0][0].style.as_ref(), Some(&first_style));
+        assert_eq!(regions[1][0].style.as_ref(), Some(&first_style));
+        assert_eq!(regions[1][1].style.as_ref(), Some(&second_style));
+        for region in &regions[2..] {
+            assert!(
+                region
+                    .iter()
+                    .all(|s| s.style.as_ref() == Some(&second_style))
+            );
+        }
+    }
+
+    #[test]
+    fn layout_cropping_retains_wide_cell_backgrounds_and_sibling_positions() {
+        use crate::console::Console;
+        use crate::renderables::{Layout, Renderable};
+        use crate::text::{OverflowMethod, Text};
+
+        let console = Console::builder().width(8).height(1).build();
+        let style = Style::new()
+            .bold()
+            .color(Color::from_ansi(1))
+            .bgcolor(Color::from_ansi(4))
+            .link("https://example.com/wide");
+        let left_layout = || {
+            let mut text = Text::styled("ab界", style.clone());
+            text.no_wrap = true;
+            text.overflow = OverflowMethod::Ignore;
+            Layout::from_renderable(text)
+        };
+
+        // Independently checked with Python Rich 13.9.4 Layout and Text with
+        // no_wrap=True, overflow="ignore", including the replacement cell style.
+        let leaf = left_layout();
+        let segments = leaf.render(&console, &console.options().update_dimensions(3, 1));
+        assert_eq!(line_length(&segments), 3);
+        assert_eq!(segments[0].text, "ab ");
+        assert_eq!(segments[0].style.as_ref(), Some(&style));
+
+        let mut layout = Layout::new();
+        layout.split_row(vec![
+            left_layout().size(3),
+            Layout::from_renderable(Text::new("R")),
+        ]);
+        for (width, expected) in [(4, "ab R"), (5, "ab R "), (8, "ab R    ")] {
+            let segments = layout.render(&console, &console.options().update_dimensions(width, 1));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, expected);
+            assert_eq!(line_length(&segments), width);
+            let styled_width: usize = segments
+                .iter()
+                .filter(|segment| segment.style.as_ref() == Some(&style))
+                .map(Segment::cell_length)
+                .sum();
+            assert_eq!(styled_width, 3);
+            let sibling_start: usize = segments
+                .iter()
+                .take_while(|segment| segment.text != "R")
+                .map(Segment::cell_length)
+                .sum();
+            assert_eq!(sibling_start, 3);
+        }
     }
 }
