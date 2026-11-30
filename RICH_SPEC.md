@@ -2847,7 +2847,7 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Pretty / Inspect | Implemented (`renderables::Pretty`, `renderables::Inspect`, `renderables::inspect`; `Debug`-based output + explicit, documented extraction rules) |
 | Traceback rendering | Implemented (`renderables::Traceback`, `Console::print_exception`; explicit frames for deterministic fixtures; optional `Traceback::capture()` via `backtrace` feature; code context via `extra_lines` + `source_context` or filesystem source) |
 | Live display (`Live`) | Implemented (process-wide stdout/stderr redirection in interactive terminals; no Jupyter integration) |
-| Layout engine (`Layout`) | Implemented (ratio splits + named lookup; no render-map caching) |
+| Layout engine (`Layout`) | Implemented (ratio splits, named lookup, alternate-screen region refresh) |
 | Multi-task progress (`Progress`) | Implemented (shared task state, atomic counts, timing snapshots, configurable `ProgressColumn` cells, styled fields, iterator and Read/Write adapters, and Live lifecycle); complete Python API/output parity is not established |
 | Responsive padding/alignment | Implemented (`Padding::from_renderable`, `Align::from_renderable`; owned/borrowed child rendering using the active console and allocated dimensions) |
 | Tree label layout | Implemented (text and owned/borrowed renderable labels, active-console rendering, multiline guides, styles, links, icons, collapse/depth limits, width/height bounds, and natural measurement through `from_measurable`) |
@@ -3929,35 +3929,20 @@ impl Renderable for Layout {
 
 ### 17.11 Partial Screen Refresh
 
-For efficiency, individual layouts can be refreshed without re-rendering everything:
+After drawing a full-screen layout, a caller can repaint a named leaf or subtree.
+The root computes the rectangle with the same splitter used for a full render.
+Only the requested subtree renders. Each row receives an absolute cursor position
+and enough padding to erase the previous contents. Frame output holds the console
+writer lock, while rendering user content happens outside the lock.
 
 ```rust
-impl Layout {
-    fn refresh_screen(&mut self, console: &Console, layout_name: &str) {
-        let _guard = self.lock.write();
-
-        let layout = self.get_mut(layout_name).expect("Layout not found");
-        let LayoutRender { region, .. } = self.render_map.get(layout).expect("Layout not rendered");
-
-        let Region { x, y, width, height } = *region;
-
-        // Re-render just this layout
-        let lines = console.render_lines(
-            layout.renderable(),
-            &console.options.update_dimensions(width, height),
-        );
-
-        // Update render map
-        self.render_map.insert(layout.clone(), LayoutRender {
-            region: *region,
-            render: lines.clone(),
-        });
-
-        // Write directly to screen at position
-        console.update_screen_lines(&lines, x, y);
-    }
-}
+layout["status"].update(Text::new("complete"));
+let painted = layout.refresh_screen(&console, "status")?;
 ```
+
+The alternate screen must be active on this console. A screen switch or resize
+during preparation invalidates the update. After a change to split geometry or
+terminal dimensions, repaint the full layout so all panes move together.
 
 ### 17.12 Update Content
 

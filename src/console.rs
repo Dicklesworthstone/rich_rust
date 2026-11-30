@@ -83,7 +83,7 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use time::OffsetDateTime;
 
@@ -442,6 +442,9 @@ pub struct Console {
     safe_box: bool,
     /// Output stream (defaults to stdout).
     file: Mutex<Box<dyn Write + Send>>,
+    // Odd while the console's own writer is on the alternate screen. Changes
+    // under the writer lock so prepared region updates cannot cross sessions.
+    screen_generation: AtomicUsize,
     /// Recording buffer.
     buffer: Mutex<Vec<Segment<'static>>>,
     /// Cached terminal detection.
@@ -506,6 +509,7 @@ impl Console {
             height: None,
             safe_box: false,
             file: Mutex::new(Box::new(io::stdout())),
+            screen_generation: AtomicUsize::new(0),
             buffer: Mutex::new(Vec::new()),
             is_terminal,
             detected_color_system,
@@ -750,7 +754,7 @@ impl Console {
         let segments = final_segments();
         let hooks = lock_recover(&self.render_hooks).clone();
         let segments = self.apply_render_hooks(segments, &hooks);
-        self.write_segments_raw(&mut *file, &segments)?;
+        self.write_segments_raw(&mut *file, &segments, true)?;
         Ok(true)
     }
 
@@ -773,7 +777,35 @@ impl Console {
         }
         let segment = Segment::control(control_codes);
         let mut file = lock_recover(&self.file);
-        self.write_segments_raw(&mut *file, &[segment])
+        self.write_segments_raw(&mut *file, &[segment], true)
+    }
+
+    pub(crate) fn screen_session(&self) -> io::Result<usize> {
+        let generation = self.screen_generation.load(Ordering::Acquire);
+        if generation % 2 == 1 && self.is_terminal() {
+            Ok(generation)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an active alternate screen is required",
+            ))
+        }
+    }
+
+    pub(crate) fn write_screen_region(
+        &self,
+        generation: usize,
+        size: ConsoleDimensions,
+        segments: &[Segment<'_>],
+    ) -> io::Result<()> {
+        let mut file = lock_recover(&self.file);
+        if self.screen_generation.load(Ordering::Acquire) != generation || self.size() != size {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "screen changed while rendering the region",
+            ));
+        }
+        self.write_segments_raw(&mut *file, segments, true)
     }
 
     pub(crate) fn swap_file(&self, writer: Box<dyn Write + Send>) -> Box<dyn Write + Send> {
@@ -1225,7 +1257,7 @@ impl Console {
                 continue;
             }
             let segments = self.apply_render_hooks(segments, &prepared.hooks);
-            return self.write_segments_raw(&mut *file, &segments);
+            return self.write_segments_raw(&mut *file, &segments, true);
         }
     }
 
@@ -1240,7 +1272,7 @@ impl Console {
                 continue;
             }
             let segments = self.apply_render_hooks(segments, &prepared.hooks);
-            return self.write_segments_raw(writer, &segments);
+            return self.write_segments_raw(writer, &segments, false);
         }
     }
 
@@ -1249,6 +1281,7 @@ impl Console {
         &self,
         writer: &mut W,
         segments: &[Segment<'_>],
+        console_output: bool,
     ) -> io::Result<()> {
         if self.record.load(Ordering::Relaxed) {
             lock_recover(&self.buffer).extend(segments.iter().cloned().map(Segment::into_owned));
@@ -1258,7 +1291,7 @@ impl Console {
 
         for segment in segments {
             if segment.is_control() {
-                self.write_control_segment(writer, segment)?;
+                self.write_control_segment(writer, segment, console_output)?;
                 continue;
             }
 
@@ -1288,6 +1321,7 @@ impl Console {
         &self,
         writer: &mut W,
         segment: &Segment<'_>,
+        console_output: bool,
     ) -> io::Result<()> {
         let Some(ref controls) = segment.control else {
             return Ok(());
@@ -1315,9 +1349,18 @@ impl Console {
                 }
                 crate::segment::ControlType::EnableAltScreen => {
                     write!(writer, "\x1b[?1049h")?;
+                    if console_output {
+                        // Re-entering may clear the screen, even if already active.
+                        let previous = self.screen_generation.load(Ordering::Relaxed);
+                        self.screen_generation
+                            .store(previous.wrapping_add(2) | 1, Ordering::Release);
+                    }
                 }
                 crate::segment::ControlType::DisableAltScreen => {
                     write!(writer, "\x1b[?1049l")?;
+                    if console_output {
+                        self.screen_generation.fetch_and(!1, Ordering::Release);
+                    }
                 }
                 crate::segment::ControlType::CursorUp => {
                     let n = control_param(&control.params, 0, 1);
@@ -1345,7 +1388,7 @@ impl Console {
                     // Python Rich stores (x, y) 0-based and formats as (y+1; x+1).
                     let x0 = control_param(&control.params, 0, 0);
                     let y0 = control_param(&control.params, 1, 0);
-                    write!(writer, "\x1b[{};{}H", y0 + 1, x0 + 1)?;
+                    write!(writer, "\x1b[{};{}H", i64::from(y0) + 1, i64::from(x0) + 1)?;
                 }
                 crate::segment::ControlType::EraseInLine => {
                     let mode = erase_in_line_mode(&control.params);

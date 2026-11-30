@@ -770,6 +770,10 @@ if let Some(body) = layout.get_mut("body") {
 console.print_renderable(&layout);
 ```
 
+On the alternate screen, `layout.refresh_screen(&console, "right")?` redraws
+the named pane after a content update. Redraw the full layout when the terminal
+size or split geometry changes.
+
 ### Logging
 
 ```rust
@@ -1063,7 +1067,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Terminal control renderable (`Control`) + control-code helpers
 - Progress bars, spinners, shared tasks, custom columns/fields, and iterator/I/O tracking
 - Live updating / dynamic refresh (`Live`)
-- Layout engine (`Layout`) with bounded integer allocation during narrow resizes
+- Layout engine (`Layout`) with bounded integer allocation and named alternate-screen refresh
 - Logging handler integration (`RichLogger`)
 - HTML/SVG export (`Console::export_html` / `Console::export_svg`)
 - Syntax highlighting (feature `syntax`) (see `FEATURE_PARITY.md` for remaining parity gaps)

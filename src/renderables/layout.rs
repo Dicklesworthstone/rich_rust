@@ -1,11 +1,14 @@
 //! Layout - split the terminal into rows/columns with nested regions.
 
-use std::ops::{Index, IndexMut};
+use std::{
+    io,
+    ops::{Index, IndexMut},
+};
 
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
-use crate::segment::{Segment, adjust_line_length, split_lines};
+use crate::segment::{ControlCode, ControlType, Segment, adjust_line_length, split_lines};
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
 /// Rectangular region of the screen.
@@ -37,7 +40,7 @@ pub enum LayoutSplitter {
 }
 
 impl LayoutSplitter {
-    fn divide<'a>(self, children: &'a [&Layout], region: Region) -> Vec<(Region, &'a Layout)> {
+    fn divide<'a>(self, children: &[&'a Layout], region: Region) -> Vec<(Region, &'a Layout)> {
         match self {
             Self::Row => divide_row(children, region),
             Self::Column => divide_column(children, region),
@@ -201,13 +204,68 @@ impl Layout {
         self.children.iter().filter(|c| c.visible).collect()
     }
 
+    fn find_region(&self, name: &str, region: Region) -> Option<(&Self, Region)> {
+        if !self.visible {
+            return None;
+        }
+        if self.name.as_deref() == Some(name) {
+            return Some((self, region));
+        }
+        self.splitter
+            .divide(&self.visible_children(), region)
+            .into_iter()
+            .find_map(|(area, child)| child.find_region(name, area))
+    }
+
+    /// Repaint a named pane of a full-screen layout on the active alternate screen.
+    ///
+    /// After drawing the full layout, update a leaf with `layout["name"].update(...)`
+    /// and call this method on the root. It also accepts a named split to repaint a
+    /// whole subtree. Shorter content clears the previous contents of that region.
+    /// Redraw the full layout when the screen size or split geometry changes.
+    ///
+    /// Returns the rectangle repainted, in zero-based screen cells. An unknown or
+    /// hidden name returns `NotFound`. An inactive screen returns `Unsupported`.
+    /// A resize or screen switch during rendering returns `Interrupted`.
+    pub fn refresh_screen(&self, console: &Console, name: &str) -> io::Result<Region> {
+        let session = console.screen_session()?;
+        let options = console.options();
+        let bounds = Region::new(0, 0, options.size.width, options.size.height);
+        let (target, region) = self.find_region(name, bounds).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no visible layout named {name:?}"),
+            )
+        })?;
+        if region.width == 0 || region.height == 0 {
+            return Ok(region);
+        }
+        let coordinate = |position| i32::try_from(position).map_err(io::Error::other);
+        let x = coordinate(region.x)?;
+        coordinate(region.y + region.height - 1)?;
+        let lines = target.render_region(console, &options, region);
+        let mut frame = Vec::new();
+        for (row, line) in lines.into_iter().enumerate() {
+            frame.push(Segment::control(vec![ControlCode::with_params(
+                ControlType::CursorMoveTo,
+                smallvec::smallvec![x, coordinate(region.y + row)?],
+            )]));
+            frame.extend(line.into_iter().filter(|segment| !segment.is_control()));
+        }
+        console.write_screen_region(session, options.size, &frame)?;
+        Ok(region)
+    }
+
     fn render_region(
         &self,
         console: &Console,
         options: &ConsoleOptions,
         region: Region,
     ) -> Vec<Vec<Segment<'static>>> {
-        if !self.visible {
+        if region.height == 0 {
+            return Vec::new();
+        }
+        if !self.visible || region.width == 0 {
             return blank_lines(region.width, region.height);
         }
 
@@ -269,7 +327,10 @@ impl Layout {
 impl Renderable for Layout {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = options.max_width;
-        let height = options.height.unwrap_or(options.size.height);
+        let height = options
+            .height
+            .unwrap_or(options.size.height)
+            .min(options.max_height);
         let region = Region::new(0, 0, width, height);
         let lines = self.render_region(console, options, region);
 
@@ -369,7 +430,7 @@ fn merge_children(
     lines
 }
 
-fn divide_row<'a>(children: &'a [&Layout], region: Region) -> Vec<(Region, &'a Layout)> {
+fn divide_row<'a>(children: &[&'a Layout], region: Region) -> Vec<(Region, &'a Layout)> {
     let widths = ratio_resolve(region.width, children);
     let mut result = Vec::new();
     let mut offset = 0;
@@ -381,7 +442,7 @@ fn divide_row<'a>(children: &'a [&Layout], region: Region) -> Vec<(Region, &'a L
     result
 }
 
-fn divide_column<'a>(children: &'a [&Layout], region: Region) -> Vec<(Region, &'a Layout)> {
+fn divide_column<'a>(children: &[&'a Layout], region: Region) -> Vec<(Region, &'a Layout)> {
     let heights = ratio_resolve(region.height, children);
     let mut result = Vec::new();
     let mut offset = 0;

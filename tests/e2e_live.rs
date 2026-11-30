@@ -84,6 +84,90 @@ fn lifecycle_options() -> LiveOptions {
 }
 
 #[test]
+fn named_layout_refresh_writes_only_the_requested_rectangle() {
+    use rich_rust::renderables::Renderable;
+    struct UnrelatedPane;
+    impl Renderable for UnrelatedPane {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            panic!("partial refresh rendered an unrelated pane");
+        }
+    }
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .width(8)
+        .height(3)
+        .force_terminal(true)
+        .file(Box::new(buffer.clone()))
+        .build();
+    let mut right = Layout::new().name("right");
+    right.split_column(vec![
+        Layout::new().size(1),
+        Layout::from_renderable(Text::new("old")).name("detail"),
+    ]);
+    let mut root = Layout::new();
+    root.split_row(vec![
+        Layout::from_renderable(UnrelatedPane).size(3),
+        Layout::new().name("hidden").visible(false),
+        right,
+    ]);
+    assert_eq!(
+        root.refresh_screen(&console, "detail").unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    console.set_alt_screen(true).unwrap();
+    buffer.clear();
+    root["detail"].update(Text::new("界"));
+    assert_eq!(
+        root.refresh_screen(&console, "detail").unwrap(),
+        Region::new(3, 1, 5, 2)
+    );
+    assert_eq!(buffer.contents(), "\x1b[2;4H界   \x1b[3;4H     ");
+    buffer.clear();
+    for name in ["missing", "hidden"] {
+        assert_eq!(
+            root.refresh_screen(&console, name).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    assert!(buffer.contents().is_empty());
+}
+
+#[test]
+fn named_layout_refresh_rejects_frame_from_retired_screen() {
+    use rich_rust::renderables::Renderable;
+    struct SwitchScreen;
+    impl Renderable for SwitchScreen {
+        fn render<'a>(&'a self, console: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            console.set_alt_screen(false).unwrap();
+            console.set_alt_screen(true).unwrap();
+            vec![Segment::plain("stale")]
+        }
+    }
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let root = Layout::from_renderable(SwitchScreen).name("root");
+    let live = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            screen: true,
+            ..lifecycle_options()
+        },
+    );
+    live.start(false).unwrap();
+    buffer.clear();
+    assert_eq!(
+        root.refresh_screen(&console, "root").unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(buffer.contents(), "\x1b[?1049l\x1b[?1049h");
+    live.stop().unwrap();
+    assert_eq!(
+        root.refresh_screen(&console, "root").unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[test]
 fn test_live_worker_clone_drop_preserves_owner_and_final_drop_cleans_up() {
     let buffer = SharedBuffer::new();
     let console = lifecycle_console(&buffer);
