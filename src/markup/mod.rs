@@ -191,7 +191,10 @@ where
     }
 
     let mut text = Text::new("");
-    let mut style_stack: Vec<(usize, Tag)> = Vec::new();
+    // Keep spans in opening-tag order even for implicit closes and named
+    // closes which cross another tag. Inner styles then take precedence.
+    let mut tags: Vec<(usize, Option<usize>, Tag)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
 
     for (_position, plain_text, tag) in parse_elements(markup) {
         // Add any plain text
@@ -207,56 +210,36 @@ where
                 // Closing tag
                 let style_name = tag.base_name().trim();
 
-                let (start, open_tag) = if style_name.is_empty() {
-                    // Implicit close [/]
-                    style_stack
-                        .pop()
-                        .ok_or(MarkupError::UnmatchedClosingTag(None))?
+                let index = if style_name.is_empty() {
+                    open.pop().ok_or(MarkupError::UnmatchedClosingTag(None))?
                 } else {
-                    // Explicit close [/name] - search stack
-                    pop_matching(&mut style_stack, style_name).ok_or_else(|| {
-                        MarkupError::UnmatchedClosingTag(Some(style_name.to_string()))
-                    })?
+                    let name = Style::normalize(style_name);
+                    let pos = open
+                        .iter()
+                        .rposition(|&i| tags[i].2.name == name)
+                        .ok_or_else(|| {
+                            MarkupError::UnmatchedClosingTag(Some(style_name.to_string()))
+                        })?;
+                    open.remove(pos)
                 };
-
-                // Apply style from the opening tag
-                let style = tag_to_style_with_resolver(&open_tag, &resolve_style);
-                let end = text.len();
-                if start < end {
-                    text.stylize(start, end, style);
-                }
+                tags[index].1 = Some(text.len());
             } else {
                 // Opening tag - push to stack
                 let normalized = Tag::new(Style::normalize(&tag.name), tag.parameters.clone());
-                style_stack.push((text.len(), normalized));
+                open.push(tags.len());
+                tags.push((text.len(), None, normalized));
             }
         }
     }
 
-    // Auto-close any unclosed tags
-    while let Some((start, tag)) = style_stack.pop() {
-        let style = tag_to_style_with_resolver(&tag, &resolve_style);
-        let end = text.len();
+    for (start, end, tag) in tags {
+        let end = end.unwrap_or(text.len());
         if start < end {
-            text.stylize(start, end, style);
+            text.stylize(start, end, tag_to_style_with_resolver(&tag, &resolve_style));
         }
     }
 
     Ok(text)
-}
-
-/// Pop a matching tag from the stack by name.
-fn pop_matching(stack: &mut Vec<(usize, Tag)>, name: &str) -> Option<(usize, Tag)> {
-    let search_name = Style::normalize(name);
-
-    // Search from top of stack
-    for i in (0..stack.len()).rev() {
-        // Stack entries are normalized on push.
-        if stack[i].1.name == search_name {
-            return Some(stack.remove(i));
-        }
-    }
-    None
 }
 
 /// Convert a tag to a Style using a custom resolver.
@@ -475,6 +458,23 @@ mod tests {
         let text = render("[bold][italic]text[/italic][/bold]").unwrap();
         assert_eq!(text.plain(), "text");
         assert_eq!(text.spans().len(), 2);
+    }
+
+    #[test]
+    fn nested_colors_use_opening_order_for_shared_starts_and_crossing_closes() {
+        for (markup, expected) in [
+            ("[red][blue]A[/]B[/]", [("A", "blue"), ("B", "red")]),
+            ("[red]A[blue]B[/red][/blue]", [("A", "red"), ("B", "blue")]),
+            ("[red]A[blue]B", [("A", "red"), ("B", "blue")]),
+        ] {
+            let text = render(markup).unwrap();
+            let segments = text.render("");
+            assert_eq!(segments.len(), expected.len());
+            for (segment, (value, color)) in segments.iter().zip(expected) {
+                assert_eq!(segment.text, value);
+                assert_eq!(segment.style.as_ref(), Some(&Style::parse(color).unwrap()));
+            }
+        }
     }
 
     // --- Sibling Tags Tests ---

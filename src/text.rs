@@ -360,6 +360,14 @@ impl Text {
         }
     }
 
+    /// Apply a range style underneath existing spans, above the base style.
+    pub fn stylize_before(&mut self, start: usize, end: usize, style: Style) {
+        let end = end.min(self.length);
+        if start < end {
+            self.spans.insert(0, Span::new(start, end, style));
+        }
+    }
+
     /// Apply style to entire text.
     pub fn stylize_all(&mut self, style: Style) {
         if self.length > 0 {
@@ -1002,8 +1010,12 @@ impl Text {
                 active_spans.retain(|&x| x != span_idx);
             }
 
-            // Add started spans
-            active_spans.extend(starts);
+            // Span precedence follows insertion order, including when a later
+            // overlay begins before a previously inserted token span.
+            for span_idx in starts {
+                let index = active_spans.partition_point(|&active| active < span_idx);
+                active_spans.insert(index, span_idx);
+            }
         }
 
         // Emit remaining text
@@ -1923,6 +1935,31 @@ mod tests {
     }
 
     // --- Text Division Tests (CRITICAL) ---
+
+    #[test]
+    fn overlapping_spans_follow_application_order_across_boundaries() {
+        let red = Style::parse("red").unwrap();
+        let green = Style::parse("green").unwrap();
+        let blue = Style::parse("blue").unwrap();
+        let mut text = Text::new("aβcd");
+        text.stylize(1, 3, green.clone());
+        text.stylize(0, 2, red.clone());
+        text.stylize_before(2, usize::MAX, blue.clone());
+        let rendered = text.render("");
+        let runs: Vec<_> = rendered
+            .iter()
+            .map(|s| (s.text.as_ref(), s.style.as_ref()))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("a", Some(&red)),
+                ("β", Some(&red)),
+                ("c", Some(&green)),
+                ("d", Some(&blue))
+            ]
+        );
+    }
 
     #[test]
     fn test_divide_with_span_crossing_boundary() {
