@@ -349,6 +349,7 @@ impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
             for (name, value) in fields {
                 let name = Text::styled(name, console.get_style("inspect.attr"));
                 let mut value = Text::new(value);
+                value.preserve_whitespace = true;
                 console.apply_highlighter_to_text(options, &mut value);
                 table.add_row_cells([name, value]);
             }
@@ -537,45 +538,9 @@ fn wrap_styled_line_preserving_indent(line: Text, width: usize) -> Vec<Text> {
     let (indent, _) = chop_cells(indent, width.saturating_sub(2));
     let available = width - indent.len();
     let indent = line.slice(0, indent.len());
-    let chars: Vec<_> = rest.plain().chars().collect();
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let mut end = start;
-        let mut cells = 0;
-        let mut word_break = None;
-        while let Some(&character) = chars.get(end) {
-            let character_width = get_character_cell_size(character);
-            if character_width > available - cells {
-                break;
-            }
-            cells += character_width;
-            end += 1;
-            if character.is_whitespace() {
-                word_break = Some(end);
-            }
-        }
-        if end == start {
-            // A two-cell glyph cannot fit a one-cell allocation. Retain the
-            // existing crop-and-pad behavior without dropping its neighbors.
-            end += 1;
-        } else if end < chars.len() && !chars[end].is_whitespace() {
-            end = word_break.unwrap_or(end);
-        }
-        // Unlike prose wrapping, every space is significant in Debug output.
-        ranges.push(start..end);
-        start = end;
-    }
-    if ranges.is_empty() {
-        return vec![indent];
-    }
-    ranges
+    rest.fold_literal_line(available)
         .into_iter()
-        .map(|range| {
-            let mut part = rest.slice(range.start, range.end);
-            if part.cell_len() > available {
-                part.truncate(available, OverflowMethod::Crop, true);
-            }
+        .map(|part| {
             let mut wrapped = indent.clone();
             wrapped.append_text(&part);
             wrapped
@@ -1460,6 +1425,43 @@ mod tests {
                 segment.style.as_ref().and_then(|style| style.color.clone()),
                 console.get_style(theme_name).color,
                 "missing themed style for {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_preserves_linked_literal_spaces_in_allocated_field_cells() {
+        use crate::theme::Theme;
+
+        let theme = Theme::from_style_definitions(
+            [("repr.str", "green link https://example.org/field")],
+            true,
+        )
+        .unwrap();
+        let console = Console::builder().width(80).theme(theme).build();
+        let value = Simple {
+            field1: "   界a       b  界   ".to_owned(),
+            field2: 17,
+        };
+        let inspect = Inspect::new(&value).show_type(false).expand_fields(true);
+        for width in 14..=44 {
+            let segments = inspect.render(&console, &console.options().update_width(width));
+            let literal: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .and_then(|style| style.link.as_deref())
+                        == Some("https://example.org/field")
+                })
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(literal, format!("{:?}", value.field1), "width {width}");
+            assert!(
+                split_lines(segments.into_iter())
+                    .iter()
+                    .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() <= width })
             );
         }
     }

@@ -147,6 +147,9 @@ pub struct Text {
     pub overflow: OverflowMethod,
     /// Disable wrapping.
     pub no_wrap: bool,
+    /// Keep whitespace at the start of soft-wrapped continuation lines.
+    /// Enable this for literals where spaces at a break carry meaning.
+    pub preserve_whitespace: bool,
     /// String to append after text (default "\n").
     pub end: String,
     /// Tab expansion size (default 8).
@@ -237,6 +240,7 @@ impl Text {
             justify: JustifyMethod::Default,
             overflow: OverflowMethod::Fold,
             no_wrap: false,
+            preserve_whitespace: false,
             end: String::from("\n"),
             tab_size: 8,
         }
@@ -260,6 +264,7 @@ impl Text {
             justify: JustifyMethod::Default,
             overflow: OverflowMethod::Fold,
             no_wrap: false,
+            preserve_whitespace: false,
             end: String::from("\n"),
             tab_size: 8,
         }
@@ -570,6 +575,7 @@ impl Text {
             justify: self.justify,
             overflow: self.overflow,
             no_wrap: self.no_wrap,
+            preserve_whitespace: self.preserve_whitespace,
             end: self.end.clone(),
             tab_size: self.tab_size,
         }
@@ -586,6 +592,7 @@ impl Text {
             justify: self.justify,
             overflow: self.overflow,
             no_wrap: self.no_wrap,
+            preserve_whitespace: self.preserve_whitespace,
             end: self.end.clone(),
             tab_size: self.tab_size,
         }
@@ -662,6 +669,7 @@ impl Text {
                     justify: self.justify,
                     overflow: self.overflow,
                     no_wrap: self.no_wrap,
+                    preserve_whitespace: self.preserve_whitespace,
                     end: self.end.clone(),
                     tab_size: self.tab_size,
                 });
@@ -697,6 +705,7 @@ impl Text {
                 justify: self.justify,
                 overflow: self.overflow,
                 no_wrap: self.no_wrap,
+                preserve_whitespace: self.preserve_whitespace,
                 end: self.end.clone(),
                 tab_size: self.tab_size,
             });
@@ -795,6 +804,7 @@ impl Text {
             justify: self.justify,
             overflow: self.overflow,
             no_wrap: self.no_wrap,
+            preserve_whitespace: self.preserve_whitespace,
             end: self.end.clone(),
             tab_size: self.tab_size,
         }
@@ -974,6 +984,7 @@ impl Text {
             justify: self.justify,
             overflow: self.overflow,
             no_wrap: self.no_wrap,
+            preserve_whitespace: self.preserve_whitespace,
             end: self.end.clone(),
             tab_size: self.tab_size,
         }
@@ -1190,8 +1201,59 @@ impl Text {
         *self = justified;
     }
 
+    /// Fold one logical line at word boundaries without discarding spaces.
+    /// Input tabs must already be expanded to the intended tab stops.
+    pub(crate) fn fold_literal_line(&self, width: usize) -> Vec<Self> {
+        if width == 0 {
+            return Vec::new();
+        }
+        if self.cell_len() <= width {
+            return vec![self.clone()];
+        }
+        let chars: Vec<_> = self.plain.chars().collect();
+        let mut lines = Vec::new();
+        let mut start = 0;
+        while start < chars.len() {
+            let mut end = start;
+            let mut cells = 0;
+            let mut word_break = None;
+            while let Some(&ch) = chars.get(end) {
+                let size = crate::cells::get_character_cell_size(ch);
+                if size > width - cells {
+                    break;
+                }
+                cells += size;
+                end += 1;
+                if ch.is_whitespace() || (size == 0 && word_break == Some(end - 1)) {
+                    word_break = Some(end);
+                }
+            }
+            if end == start {
+                // Keep the style spans and combining marks on the replacement
+                // cell when a two-cell glyph cannot fit a one-cell column.
+                end += 1;
+                while end < chars.len() && crate::cells::get_character_cell_size(chars[end]) == 0 {
+                    end += 1;
+                }
+                let mut part = self.slice(start, end);
+                part.plain.replace_range(..chars[start].len_utf8(), " ");
+                lines.push(part);
+            } else {
+                if end < chars.len() && !chars[end].is_whitespace() {
+                    end = word_break.unwrap_or(end);
+                }
+                lines.push(self.slice(start, end));
+            }
+            start = end;
+        }
+        lines
+    }
+
     /// Wrap a single line of text.
     fn wrap_line(&self, line: &Text, width: usize) -> Vec<Self> {
+        if line.overflow == OverflowMethod::Fold && line.preserve_whitespace {
+            return line.fold_literal_line(width);
+        }
         let mut result = Vec::new();
         let chars: Vec<char> = line.plain.chars().collect();
 
@@ -2110,6 +2172,43 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].plain(), "a ");
         assert_eq!(lines[1].plain(), "b");
+    }
+
+    #[test]
+    fn literal_folding_preserves_styled_spaces_and_combining_marks() {
+        let source = "a     b";
+        let mut text = Text::new(source);
+        let prose = text.wrap(3);
+        assert_eq!(
+            prose.iter().map(Text::plain).collect::<Vec<_>>(),
+            ["a  ", "b"]
+        );
+        text.preserve_whitespace = true;
+        let literal = text.wrap(3);
+        assert_eq!(
+            literal.iter().map(Text::plain).collect::<Vec<_>>(),
+            ["a  ", "   ", "b"]
+        );
+
+        let style = Style::new().link("https://example.org/literal");
+        let mut text = Text::styled("界\u{301} \u{301}ab", style.clone());
+        text.preserve_whitespace = true;
+        for (width, expected) in [
+            (1, vec![" \u{301}", " \u{301}", "a", "b"]),
+            (2, vec!["界\u{301}", " \u{301}", "ab"]),
+            (3, vec!["界\u{301} \u{301}", "ab"]),
+        ] {
+            let lines = text.wrap(width);
+            assert_eq!(lines.iter().map(Text::plain).collect::<Vec<_>>(), expected);
+            for line in lines {
+                assert!(line.cell_len() <= width);
+                assert!(
+                    line.render("")
+                        .iter()
+                        .all(|seg| seg.style.as_ref() == Some(&style))
+                );
+            }
+        }
     }
 
     #[test]
