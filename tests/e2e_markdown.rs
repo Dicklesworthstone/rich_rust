@@ -408,6 +408,294 @@ fn test_md_code_block_multiline() {
     assert!(text.contains("line 3"));
 }
 
+/// Code wrapping reserves its padding before splitting source lines.
+#[test]
+fn test_md_code_blocks_preserve_complete_long_tokens() {
+    let code = "abcdefghijklmnopqrstuvwxyz0123456789;[]{}";
+    let sources = [
+        format!("```rust\n{code}\n```"),
+        format!("```text\n{code}\n```"),
+        format!("```unknown-lexer\n{code}\n```"),
+        format!("```\n{code}\n```"),
+        format!("    {code}\n"),
+    ];
+    for source in &sources {
+        for width in [6, 10, 20, 40] {
+            let text = render_md_text(source, width);
+            let lines: Vec<_> = text.lines().collect();
+            assert!(lines.len() >= 3, "{source:?}, width {width}: {text:?}");
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| rich_rust::cells::cell_len(line) == width),
+                "{source:?}, width {width}: {text:?}"
+            );
+            assert!(lines.first().unwrap().chars().all(char::is_whitespace));
+            assert!(lines.last().unwrap().chars().all(char::is_whitespace));
+            let recovered: String = lines[1..lines.len() - 1]
+                .iter()
+                .map(|line| line[1..line.len() - 1].trim_end())
+                .collect();
+            assert_eq!(recovered, code, "{source:?}, width {width}: {text:?}");
+        }
+    }
+}
+
+/// Rich 13.9.4 drops these semicolons by wrapping before subtracting padding.
+#[test]
+fn test_md_narrow_code_keeps_semicolons_from_the_python_reference_case() {
+    let code = "let x = 1234567890; let y = 1234567890;";
+    let source = format!("```rust\n{code}\n```");
+    let expected: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
+    for width in [6, 10, 20] {
+        let text = render_md_text(&source, width);
+        let recovered: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert_eq!(recovered, expected, "width {width}: {text:?}");
+        assert_eq!(text.chars().filter(|&ch| ch == ';').count(), 2);
+        assert!(
+            text.lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width)
+        );
+    }
+}
+
+#[test]
+fn test_md_code_blocks_keep_literal_spaces_at_wrap_boundaries() {
+    for language in ["", "text", "rust"] {
+        let source = format!("```{language}\n\"a  b\"\n```");
+        let text = render_md_text(&source, 6);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            ["      ", " \"a   ", " b\"   ", "      "],
+            "language {language:?}: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn test_md_all_code_block_kinds_expand_tabs_before_layout() {
+    let code = "界\ta\tz";
+    for source in [
+        format!("```text\n{code}\n```"),
+        format!("```\n{code}\n```"),
+        format!("    {code}\n"),
+    ] {
+        let wide = render_md_text(&source, 20);
+        assert!(wide.contains("界  a   z"), "{source:?}: {wide:?}");
+        assert!(!wide.contains('\t'), "{source:?}: {wide:?}");
+        for width in [4, 6, 10] {
+            let text = render_md_text(&source, width);
+            assert!(!text.contains('\t'), "{source:?}, width {width}: {text:?}");
+            assert!(
+                text.lines()
+                    .all(|line| rich_rust::cells::cell_len(line) == width),
+                "{source:?}, width {width}: {text:?}"
+            );
+            let recovered: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert_eq!(recovered, "界az", "{source:?}, width {width}: {text:?}");
+        }
+    }
+}
+
+#[test]
+fn test_md_code_blocks_keep_wide_characters_in_two_and_three_cell_allocations() {
+    let code = "界😀e\u{301}漢";
+    for language in ["", "text", "rust"] {
+        let source = format!("```{language}\n{code}\n```");
+        for width in [2, 3, 4, 6, 10] {
+            let text = render_md_text(&source, width);
+            assert!(
+                text.lines()
+                    .all(|line| rich_rust::cells::cell_len(line) == width),
+                "language {language:?}, width {width}: {text:?}"
+            );
+            let recovered: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert_eq!(
+                recovered, code,
+                "language {language:?}, width {width}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_md_empty_fences_keep_one_content_row_and_vertical_padding() {
+    for language in ["", "text", "rust"] {
+        for content in ["", "\n"] {
+            let source = format!("```{language}\n{content}```");
+            for width in [1, 2, 6, 20] {
+                let text = render_md_text(&source, width);
+                let lines: Vec<_> = text.lines().collect();
+                assert_eq!(lines.len(), 3, "{source:?}, width {width}: {text:?}");
+                assert!(
+                    lines
+                        .iter()
+                        .all(|line| line.chars().all(char::is_whitespace))
+                );
+                assert!(
+                    lines
+                        .iter()
+                        .all(|line| rich_rust::cells::cell_len(line) == width),
+                    "{source:?}, width {width}: {text:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_md_code_blocks_preserve_blank_source_rows() {
+    for language in ["", "text", "rust"] {
+        let source = format!("```{language}\nfirst\n\nlast\n\n```");
+        let text = render_md_text(&source, 16);
+        assert_eq!(
+            text.lines().map(str::trim).collect::<Vec<_>>(),
+            ["", "first", "", "last", "", ""],
+            "language {language:?}: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn test_md_nested_code_blocks_keep_all_source_inside_their_gutters() {
+    let code = "abcdefghijklmnopqrstuv;[]{}";
+    for language in ["", "text", "rust"] {
+        for source in [
+            format!("> > ```{language}\n> > {code}\n> > ```"),
+            format!("- ```{language}\n  {code}\n  ```"),
+            format!("- > ```{language}\n  > {code}\n  > ```"),
+        ] {
+            for width in [6, 10, 20, 32] {
+                let text = render_md_text(&source, width);
+                assert!(
+                    text.lines()
+                        .all(|line| rich_rust::cells::cell_len(line) == width),
+                    "{source:?}, width {width}: {text:?}"
+                );
+                let recovered: String = text
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric() || ";[]{}".contains(*ch))
+                    .collect();
+                assert_eq!(recovered, code, "{source:?}, width {width}: {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_md_code_block_wrapping_preserves_explicit_style_links_and_neighboring_links() {
+    let code = "abcdef界ghij;[]{}";
+    let code_url = "https://example.com/code";
+    let background = Color::from_rgb(11, 22, 33);
+    let block_style = Style::new()
+        .italic()
+        .bgcolor(background.clone())
+        .link(code_url);
+    for language in ["", "text", "rust"] {
+        let source = format!(
+            "[before](https://example.com/before)\n\n```{language}\n{code}\n```\n\n[after](https://example.com/after)"
+        );
+        let md = Markdown::new(&source).code_block_style(block_style.clone());
+        for width in [6, 10, 20] {
+            let segments = md.render(width);
+            let mut recovered = String::new();
+            for segment in &segments {
+                if let Some(style) = &segment.style
+                    && style.link.as_deref() == Some(code_url)
+                {
+                    assert!(style.attributes.contains(Attributes::ITALIC));
+                    assert_eq!(style.bgcolor, Some(background.clone()));
+                    recovered.extend(segment.text.chars().filter(|ch| !ch.is_whitespace()));
+                }
+            }
+            assert_eq!(recovered, code, "language {language:?}, width {width}");
+            for label in ["before", "after"] {
+                let url = format!("https://example.com/{label}");
+                let linked: String = segments
+                    .iter()
+                    .filter(|segment| {
+                        segment
+                            .style
+                            .as_ref()
+                            .is_some_and(|style| style.link.as_deref() == Some(url.as_str()))
+                    })
+                    .flat_map(|segment| segment.text.chars())
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect();
+                assert_eq!(linked, label, "language {language:?}, width {width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_md_code_blocks_retain_natural_width_and_obey_explicit_viewports() {
+    let code = "abcdefghijklmnopqrstuvwxyz;";
+    let md = Markdown::new(format!("```\n{code}\n```"));
+    let natural: String = md
+        .render(0)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(natural.contains(code));
+    assert_eq!(natural.lines().count(), 3);
+
+    let console = Console::builder().width(10).height(1).build();
+    let mut options = console.options();
+    options.height = None;
+    options.max_height = 1;
+    let scrolling: String = Renderable::render(&md, &console, &options)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(scrolling.lines().count() > 1);
+
+    options.height = Some(2);
+    let bounded: String = Renderable::render(&md, &console, &options)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(bounded.lines().count() <= 1);
+
+    options.height = Some(0);
+    assert!(Renderable::render(&md, &console, &options).is_empty());
+    options.height = None;
+    options.max_width = 0;
+    assert!(Renderable::render(&md, &console, &options).is_empty());
+}
+
+#[test]
+fn test_md_plain_code_long_line_keeps_every_character_at_narrow_width() {
+    let code = "abcdefgh".repeat(4096);
+    for source in [format!("```\n{code}\n```"), format!("    {code}\n")] {
+        let text = render_md_text(&source, 6);
+        let lines: Vec<_> = text.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .all(|line| rich_rust::cells::cell_len(line) == 6)
+        );
+        let recovered: String = lines[1..lines.len() - 1]
+            .iter()
+            .map(|line| line[1..line.len() - 1].trim_end())
+            .collect();
+        assert_eq!(recovered, code);
+    }
+}
+
+#[test]
+fn test_md_plain_code_one_cell_replacement_keeps_combining_marks() {
+    let text = render_md_text("```\n界\u{301}a\n```", 1);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [" ", " \u{301}", "a", " "]
+    );
+    assert!(
+        text.lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 1)
+    );
+}
+
 /// Test: Custom code block style overrides default.
 #[test]
 fn test_md_custom_code_block_style() {

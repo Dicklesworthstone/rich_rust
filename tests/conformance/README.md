@@ -141,6 +141,27 @@ To ensure deterministic comparisons:
 - `color_system: "auto"` in `render_options` will use terminal detection rather than
   forcing a specific color system.
 
+### Documented Upstream Correction
+
+`markdown/fenced_code_wrap` is the only case with a `rust_correction` object.
+Python Rich 13.9.4 wraps the code before reserving horizontal padding, then crops
+both semicolons from the source in the 20-cell viewport. The original `expected`
+plain and ANSI output remains intact as evidence of this upstream behavior.
+
+The Rust renderer reserves the 18-cell code column before wrapping. Its exact
+plain and ANSI expectations are generated independently with Python Rich
+`Syntax(code, "rust", theme="monokai", code_width=18, word_wrap=True, padding=1)`.
+The generator produces both references from the same source. The Rust harness
+allows this correction only for the named case, requires a reason, requires ANSI
+comparison, and compares the corrected output exactly. The other 50 cases use
+their original expectations without changes.
+
+This exception admits the complete source with both semicolons and rejects the
+previous cropped output. It does not add normalization, skip a comparison, or
+claim Markdown output parity for this upstream bug. Separate E2E regressions
+reconstruct wrapped source across narrow widths and cover whitespace, tabs,
+Unicode, nested containers, and the Markdown-only build.
+
 ## Generating Fixtures
 
 Fixtures are produced by the Python reference runner:

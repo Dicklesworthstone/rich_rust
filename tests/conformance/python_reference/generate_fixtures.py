@@ -302,7 +302,7 @@ CASES = [
         "compare_ansi": True,
         "render_options": {"width": 20},
         "input": {"text": "```rust\nlet x = 1234567890; let y = 1234567890;\n```"},
-        "notes": "Narrow width exercises Python Rich `Syntax(word_wrap=True, padding=1)` behavior in Markdown fenced code blocks, including ANSI parity.",
+        "notes": "The original Python Rich 13.9.4 output is retained in expected. rust_correction records the source-preserving layout with padding reserved before wrapping; both outputs are compared exactly by their respective reference checks.",
     },
     {
         "id": "markdown/link",
@@ -657,7 +657,7 @@ def normalize_hyperlink_ids(text: str) -> str:
     return re.sub(r"\x1b]8;id=[^;]*;", "\x1b]8;;", text)
 
 
-def render_case(case: Dict[str, Any]) -> Dict[str, str]:
+def render_case(case: Dict[str, Any], renderable_override: Any = None) -> Dict[str, str]:
     options = merge_render_options(case)
     env = build_env(case)
     theme_config = case.get("theme")
@@ -700,7 +700,7 @@ def render_case(case: Dict[str, Any]) -> Dict[str, str]:
         measurement = console.measure(measure_obj)
         console.print(f"{measurement.minimum}:{measurement.maximum}")
     else:
-        renderable = build_renderable(case)
+        renderable = build_renderable(case) if renderable_override is None else renderable_override
         console.print(renderable)
     plain = console.export_text(styles=False, clear=False)
     ansi = console._render_buffer(console._record_buffer)  # type: ignore[attr-defined]
@@ -708,6 +708,31 @@ def render_case(case: Dict[str, Any]) -> Dict[str, str]:
     return {
         "plain": normalize_line_endings(plain),
         "ansi": normalize_line_endings(normalize_hyperlink_ids(ansi)),
+    }
+
+
+def render_rust_correction(case: Dict[str, Any]) -> Dict[str, Any] | None:
+    """Independently render the one documented Python padding correction."""
+    if case["id"] != "markdown/fenced_code_wrap":
+        return None
+    assert case["kind"] == "markdown"
+    assert case.get("compare_ansi", True) is True
+    assert merge_render_options(case)["width"] == 20
+    source = case["input"]["text"]
+    assert source == "```rust\nlet x = 1234567890; let y = 1234567890;\n```"
+    code = source.split("\n", 1)[1].rsplit("\n", 1)[0]
+    return {
+        "reason": (
+            "Python Rich 13.9.4 wraps fenced code before reserving its horizontal padding, "
+            "dropping both semicolons in this case. Reserve the 18-cell code column inside "
+            "the 20-cell viewport. The corrected plain and ANSI reference was generated "
+            "independently with Python Rich Syntax(code, 'rust', theme='monokai', "
+            "code_width=18, word_wrap=True, padding=1)."
+        ),
+        "expected": render_case(
+            case,
+            Syntax(code, "rust", theme="monokai", code_width=18, word_wrap=True, padding=1),
+        ),
     }
 
 
@@ -743,6 +768,9 @@ def main() -> int:
             "expected": rendered,
             "notes": case.get("notes"),
         }
+        correction = render_rust_correction(case)
+        if correction is not None:
+            output_case["rust_correction"] = correction
         output["cases"].append(output_case)
 
     fixtures_path = ROOT / "tests" / "conformance" / "fixtures" / "python_rich.json"

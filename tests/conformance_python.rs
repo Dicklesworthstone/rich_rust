@@ -691,9 +691,40 @@ fn python_rich_fixtures() {
             .and_then(|v| v.as_str())
             .unwrap_or("<unknown>");
         let input = case.get("input").expect("input missing");
-        let expected = case.get("expected").expect("expected missing");
-        let expected_plain = expected.get("plain").and_then(|v| v.as_str()).unwrap_or("");
-        let expected_ansi = expected.get("ansi").and_then(|v| v.as_str()).unwrap_or("");
+        let reference = case.get("expected").expect("expected missing");
+        // Retain the original Python oracle when correcting a demonstrated
+        // upstream bug. Both replacement outputs are still compared exactly.
+        let expected = if let Some(correction) = case.get("rust_correction") {
+            assert_eq!(
+                id, "markdown/fenced_code_wrap",
+                "only the demonstrated Markdown padding bug has an approved reference correction"
+            );
+            assert_eq!(
+                case.get("compare_ansi").and_then(Value::as_bool),
+                Some(true),
+                "the corrected reference must check ANSI output"
+            );
+            assert!(
+                correction
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| !reason.is_empty()),
+                "reference correction needs a reason: {id}"
+            );
+            correction
+                .get("expected")
+                .expect("corrected expected missing")
+        } else {
+            reference
+        };
+        let expected_plain = expected
+            .get("plain")
+            .and_then(Value::as_str)
+            .expect("expected plain missing");
+        let expected_ansi = expected
+            .get("ansi")
+            .and_then(Value::as_str)
+            .expect("expected ANSI missing");
         let compare_ansi = case
             .get("compare_ansi")
             .and_then(|v| v.as_bool())

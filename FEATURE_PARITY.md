@@ -72,7 +72,7 @@ This document is the source of truth. If code or docs change, update this file, 
 | Pretty / Inspect | Debug-based pretty printing + type inspection | Implemented | `src/renderables/pretty.rs` | Adaptive Debug layout, active Console themes/highlighting, styled wrapping, and explicit compact/expanded modes. Pretty implements RichMeasure without invoking the highlighter; reference measurements cover Python Rich 13.9.4 nested lists. Inspect shares allocated width/height between its type header and body, renders fields with the active Console, supports `expand_fields(true)`, and retains ambiguous Debug output in full. Inline regressions cover borrowed measured panels, scoped themes, links, callback counts, quoted punctuation, and empty/header-only viewports. Rust field extraction remains a documented Debug heuristic. |
 | Traceback | Traceback rendering + Rust error sources | Implemented | `src/renderables/traceback.rs`, `Console::print_error` | Explicit frames and Python `traceback/basic` fixtures remain supported. `Traceback::from_error` snapshots Rust Error source chains with cycle/depth bounds and visible omission notices. Messages, causes, and frame locations wrap within the allocated width; missing source files retain their locations. Inline regressions cover borrowed errors, distinct/recursive sources, nested panels, styling, height bounds, and extreme source indices. Automatic current-stack capture remains optional (`backtrace`); locals and origin frames require caller-supplied information. |
 | Syntax | Syntax highlighting | Partial | `src/renderables/syntax.rs` (feature `syntax`) | Python fixture conformance (`syntax/basic`, `syntax/python_assign`, `syntax/no_terminal`) now checks ANSI directly and passes for covered Rust + non-Rust defaults via `python-rich-default` compatibility behavior. Custom syntect theme/syntax loading is implemented (`Syntax::theme_set`, `Syntax::syntax_set`, `load_themes_from_folder`, `load_syntaxes_from_folder`) and covered by `tests/e2e_syntax.rs`. `Syntax::line_range` selects a source excerpt and `highlight_lines` marks displayed line numbers. Unit tests exercise lexer state, CRLF, wrapping, and source-line bounds. Console falls back to plain text for an unknown lexer and to the built-in palette for an unknown theme. Direct rendering returns typed errors. File-backed highlighting uses the active syntax registry to detect filenames, extensions, and first-line declarations; callers can override the language. |
-| Markdown | Markdown rendering | Partial | `src/renderables/markdown.rs` (feature `markdown`) | Python fixture conformance covers `markdown/plain`, `markdown/emphasis_no_terminal`, `markdown/link`, `markdown/link_hyperlinks_false`, `markdown/image`, `markdown/fenced_code_rust`, `markdown/fenced_code_wrap` (including OSC8 link behavior, image alt-text rendering, and fenced code blocks rendered via `Syntax(word_wrap=True, padding=1)` semantics). Fenced-code ANSI is now compared for covered Rust fixtures and passes. GFM tables use the Table renderer for width allocation. Tests cover wrapped styled links, image alt text, inline code, and link suffixes in table cells. Paragraph, list, and blockquote wrapping tests cover styled links and continuation prefixes. |
+| Markdown | Markdown rendering | Partial | `src/renderables/markdown.rs` (feature `markdown`) | Python fixture conformance covers plain/emphasized text, links, images, and fenced Rust code. The narrow `markdown/fenced_code_wrap` case has one documented correction for upstream source loss: original output is retained, and corrected plain/ANSI output is checked exactly against an independent Python Syntax render with padding reserved before wrapping. Code blocks preserve source characters, literal spaces, blank rows, and expanded tabs inside nested gutters. GFM tables use the Table renderer for width allocation. Paragraph, list, blockquote, and table-cell regressions cover styled links, continuation prefixes, images, inline code, and link suffixes. |
 | JSON | JSON pretty-print | Implemented | `src/renderables/json.rs` (feature `json`) | Python fixture conformance covers `json/basic`, `json/nested`, `json/compact_indent_none`, `json/indent_tab`, `json/bools_null`, `json/ensure_ascii`. Iterative traversal preserves complete deeply nested values. Source/map insertion order is retained unless `sort_keys(true)` requests recursive sorting. Supports Python Rich compatible options: `indent: None|int|str`, `sort_keys`, `ensure_ascii`, `highlight`, plus `from_data` constructor parity. All 62 tests in `tests/e2e_json_formatting.rs` pass, including deep round-trips, 512-level rendering on a 64 KiB thread stack, key order, sorting, and Unicode tab stops. |
 
 ---
@@ -121,11 +121,19 @@ override. Explicit `code_block_style` also applies to syntax-highlighted blocks
 and padding. Configurations retain plain styled-code behavior without the
 `syntax` feature. Seven new E2E regressions cover theme inheritance, independent
 fallbacks, explicit styles, wrapped links/emphasis, table reflow, and the
-Markdown-only build. The all-feature run passed all 35 Markdown unit tests,
-150 Markdown E2E tests, and the unchanged Python fixture harness (51 cases,
-including seven Markdown cases). Markdown-only validation also passed all
-35 unit tests and 145 E2E tests. Python fixtures were not changed; full Pygments
-parity is not claimed.
+Markdown-only build. The current E2E runs pass 165 tests with all features and
+160 with Markdown alone. The Python harness passes 50 unchanged references and
+one documented, exact plain/ANSI correction for narrow fenced-code source loss.
+All 51 original Python `expected` objects remain intact; full Pygments parity is
+not claimed.
+
+Code blocks reserve padding before wrapping, preserve significant spaces and
+blank source rows, and expand tabs at four-cell stops. Plain/unlabeled/indented
+blocks now use the same rectangular padding as highlighted blocks; very narrow
+allocations reduce side padding so two-cell glyphs fit when possible. Empty
+fences remain visible. Plain-code folding advances through the source without
+rescanning prior rows. Public regressions reconstruct long source lines and
+exercise nested gutters, Unicode, styles, links, empty blocks, and natural width.
 
 Markdown exposes paragraph justification through `Markdown::justify`. Paragraphs,
 lists, and blockquotes share Text's full-justification behavior; headings, code,

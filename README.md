@@ -1024,6 +1024,18 @@ remain intact. Unknown languages and themes fall back independently and retain
 literal source text. With only `markdown` enabled, these syntax configuration
 methods keep the ordinary styled-code output.
 
+Code blocks reserve their padding before wrapping, so narrow layouts retain the
+complete source instead of cropping characters at row boundaries. Literal spaces,
+blank source rows, and four-cell tab stops are preserved. Plain, unlabeled, and
+indented blocks use rectangular padding like highlighted blocks; side padding
+shrinks in very small allocations to leave room for wide characters. Empty fences
+produce a padded blank block.
+
+This fixes a data-loss behavior also present in Python Rich 13.9.4: its narrow
+fenced-code reference drops both semicolons from a two-statement example. The
+conformance corpus retains that original output and an independently generated,
+strictly compared correction. See [the conformance notes](tests/conformance/README.md#documented-upstream-correction).
+
 Through `Renderable`, Markdown honors explicit height limits while retaining
 styles and hyperlinks in visible rows. Zero-width or zero-height allocations
 produce no output. For both Markdown and Syntax, terminal `max_height` alone

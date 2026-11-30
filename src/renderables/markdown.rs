@@ -794,21 +794,23 @@ impl Markdown {
                                         std::mem::take(&mut code_block_language)
                                     };
 
-                                    // Enclosing containers own their gutters. Reserve those cells
-                                    // before Syntax lays out its code, and reserve the code padding
-                                    // before wrapping nested blocks so no source text is cropped.
-                                    let horizontal_padding = if content_width == 0 {
-                                        1
+                                    // Containers own their gutters; code owns its padding.
+                                    // Python Rich 13.9.4 wraps before reserving that padding,
+                                    // which can crop source characters. Reserve it first so
+                                    // top-level and nested blocks retain the complete source.
+                                    let horizontal_padding =
+                                        code_block_horizontal_padding(content_width);
+                                    let wrap_width = if content_width == 0 {
+                                        0
                                     } else {
-                                        content_width.saturating_sub(1).min(2) / 2
+                                        content_width - horizontal_padding * 2
                                     };
-                                    let wrap_width = if containers.is_empty() || content_width == 0
-                                    {
-                                        content_width
+                                    let code = if code_block_text.is_empty() {
+                                        "\n"
                                     } else {
-                                        content_width.saturating_sub(horizontal_padding * 2).max(1)
+                                        code_block_text.as_str()
                                     };
-                                    let mut syntax = Syntax::new(code_block_text.clone(), lang)
+                                    let mut syntax = Syntax::new(code, lang)
                                         .word_wrap(Some(wrap_width))
                                         .padding(1, horizontal_padding);
                                     if let Some(theme) = &self.code_theme {
@@ -845,19 +847,17 @@ impl Markdown {
                                 }
                             } else {
                                 let current_style = combined_style(&style_stack);
-                                for line in code_block_text.lines() {
-                                    append_container_block(
-                                        &mut segments,
-                                        render_plain_code_line(
-                                            line,
-                                            current_style.clone(),
-                                            content_width,
-                                        ),
-                                        &mut containers,
-                                        &quote_style,
-                                        max_width,
-                                    );
-                                }
+                                append_container_block(
+                                    &mut segments,
+                                    render_plain_code_block(
+                                        &code_block_text,
+                                        current_style,
+                                        content_width,
+                                    ),
+                                    &mut containers,
+                                    &quote_style,
+                                    max_width,
+                                );
                                 if code_block_style_pushed {
                                     style_stack.pop();
                                 }
@@ -1268,31 +1268,72 @@ fn render_heading<'a>(
     }
 }
 
-fn render_plain_code_line(line: &str, style: Option<Style>, width: usize) -> Vec<Segment<'static>> {
+fn code_block_horizontal_padding(width: usize) -> usize {
     if width == 0 {
-        return vec![Segment::new(format!("  {line}"), style), Segment::line()];
+        1
+    } else {
+        // Keep room for a wide character whenever the viewport can display it.
+        width.saturating_sub(2).min(2) / 2
     }
-    let indent = " ".repeat(width.saturating_sub(1).min(2));
-    let content_width = width - indent.len();
-    let mut result = Vec::new();
-    let mut remaining = line;
-    loop {
-        let (part, rest) = cells::chop_cells(remaining, content_width);
-        result.push(Segment::new(indent.clone(), style.clone()));
-        if part.is_empty() && !rest.is_empty() {
-            // A wide character cannot fit in a one-cell content area. Consume
-            // it with the same blank-cell clipping semantics as other renderables.
-            result.push(Segment::new(" ", style.clone()));
-            remaining = &rest[rest.chars().next().map_or(0, char::len_utf8)..];
-        } else {
-            result.push(Segment::new(part.to_string(), style.clone()));
-            remaining = rest;
-        }
-        result.push(Segment::line());
-        if remaining.is_empty() {
-            break;
+}
+
+fn render_plain_code_block(
+    code: &str,
+    style: Option<Style>,
+    width: usize,
+) -> Vec<Segment<'static>> {
+    let horizontal_padding = code_block_horizontal_padding(width);
+    let content_width = width.saturating_sub(horizontal_padding * 2);
+    let mut result = vec![
+        Segment::new(" ".repeat(width), style.clone()),
+        Segment::line(),
+    ];
+
+    for source_line in code.lines().chain(code.is_empty().then_some("")) {
+        // Code uses four-cell tab stops, matching Syntax and Python Rich.
+        // Expand before measuring so tabs cannot escape a nested allocation.
+        let text = Text::new(source_line).expand_tabs(4);
+        let mut remaining = text.plain();
+        loop {
+            // Advance a UTF-8 tail rather than slicing Text by character index:
+            // rescanning from the original line for every row is quadratic.
+            let (part, rest) = if width == 0 {
+                (remaining, "")
+            } else {
+                cells::chop_cells(remaining, content_width)
+            };
+            let content = if part.is_empty() && !rest.is_empty() {
+                // A two-cell scalar cannot fit a one-cell viewport. Keep its
+                // combining marks on the replacement cell and consume both.
+                let first_bytes = rest.chars().next().map_or(0, char::len_utf8);
+                let (combining, tail) = cells::chop_cells(&rest[first_bytes..], 0);
+                remaining = tail;
+                format!(" {combining}")
+            } else {
+                remaining = rest;
+                part.to_owned()
+            };
+            result.push(Segment::new(" ".repeat(horizontal_padding), style.clone()));
+            let content = vec![Segment::new(content, style.clone())];
+            if width == 0 {
+                result.extend(content);
+            } else {
+                result.extend(adjust_line_length(
+                    content,
+                    content_width,
+                    style.clone(),
+                    true,
+                ));
+            }
+            result.push(Segment::new(" ".repeat(horizontal_padding), style.clone()));
+            result.push(Segment::line());
+            if remaining.is_empty() {
+                break;
+            }
         }
     }
+    result.push(Segment::new(" ".repeat(width), style));
+    result.push(Segment::line());
     result
 }
 
