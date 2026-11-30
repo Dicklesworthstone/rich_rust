@@ -1026,7 +1026,7 @@ impl Table {
 
     /// Collapse column widths to fit available space.
     fn collapse_widths(&self, widths: &[usize], available: usize) -> Vec<usize> {
-        let total: u128 = widths.iter().map(|&width| width as u128).sum();
+        let mut total: u128 = widths.iter().map(|&width| width as u128).sum();
         if total <= available as u128 {
             return widths.to_vec();
         }
@@ -1034,7 +1034,7 @@ impl Table {
         // Fixed widths and configured minimums are preserved whenever they
         // fit. A maximum can cap a minimum, and no minimum may exceed the
         // column's actual requested width.
-        let minimums: Vec<usize> = self
+        let mut minimums: Vec<usize> = self
             .columns
             .iter()
             .zip(widths)
@@ -1043,6 +1043,27 @@ impl Table {
                 col.width.unwrap_or(explicit_min).min(width)
             })
             .collect();
+        // Wrappable cells can carry their remaining text onto the next line;
+        // shrinking an unwrapped cell loses that text. Preserve unwrapped
+        // widths until wrappable columns reach their configured floors.
+        let mut widths = Cow::Borrowed(widths);
+        if self.columns.iter().any(|column| column.no_wrap) {
+            let preferred: Vec<usize> = self
+                .columns
+                .iter()
+                .zip(widths.iter().zip(&minimums))
+                .map(|(column, (&width, &minimum))| if column.no_wrap { width } else { minimum })
+                .collect();
+            let preferred_total: u128 = preferred.iter().map(|&width| width as u128).sum();
+            if preferred_total <= available as u128 {
+                minimums = preferred;
+            } else {
+                // Even the unwrapped content cannot fit. Divide the remaining
+                // cells among it, still honoring feasible explicit minima.
+                widths = Cow::Owned(preferred);
+                total = preferred_total;
+            }
+        }
         let minimum_total: u128 = minimums.iter().map(|&width| width as u128).sum();
 
         if minimum_total > available as u128 {
@@ -3206,6 +3227,44 @@ mod tests {
             .with_column(Column::default().vertical(VerticalAlign::Bottom))
             .with_row_cells(["M", "1\n2\n3\n4", "B"]);
         assert_eq!(grid.render_plain(40), "  1  \nM 2  \n  3  \n  4 B\n");
+    }
+
+    #[test]
+    fn no_wrap_status_uses_its_natural_width_before_wrapping_descriptions() {
+        let status = Column::default().no_wrap().overflow(OverflowMethod::Crop);
+        let table = Table::grid()
+            .with_column(status.clone())
+            .with_column(Column::default())
+            .with_row_cells(["FAILED", "the quick brown fox"]);
+
+        // Widths from Python Rich 13.9.4 Table.grid, measured at each viewport.
+        for (width, description_width) in [(25, 19), (14, 8), (10, 4), (8, 2)] {
+            assert_eq!(table.calculate_widths(width), [6, description_width]);
+            let output = table.render_plain(width);
+            assert!(output.starts_with("FAILED"));
+            assert!(output.lines().all(|line| cell_len(line) == width));
+        }
+        let reversed = Table::grid()
+            .with_column(Column::default())
+            .with_column(status.clone())
+            .with_row_cells(["the quick brown fox", "FAILED"]);
+        assert_eq!(reversed.calculate_widths(14), [8, 6]);
+
+        // A constrained viewport still respects feasible configured floors.
+        let constrained = Table::grid()
+            .with_column(status)
+            .with_column(Column::default().min_width(6))
+            .with_row_cells(["FAILED", "the quick brown fox"]);
+        assert_eq!(constrained.calculate_widths(10), [4, 6]);
+        assert!(constrained.render_plain(10).starts_with("FAILthe"));
+        for width in 0..8 {
+            assert!(
+                constrained
+                    .render_plain(width)
+                    .lines()
+                    .all(|line| cell_len(line) <= width)
+            );
+        }
     }
 
     #[test]
