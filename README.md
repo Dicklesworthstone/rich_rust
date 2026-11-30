@@ -573,8 +573,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `ProgressColumn::with_table_column` sets width, alignment, and wrapping. Implement
 `ProgressColumn` or pass a `Fn(&TaskSnapshot) -> Text` closure for custom cells.
 Use `set_columns` to replace a running display's column configuration.
-Callbacks run outside the task lock and should only render their snapshot;
-they must not call display lifecycle methods such as `start`, `stop`, or `refresh`.
+Callbacks run outside the task and lifecycle locks, so a custom column may stop
+or restart its own display. Uncontended lifecycle calls finish synchronously.
+A call made during another lifecycle operation publishes its desired state and
+returns; the current operation applies the latest request before it finishes.
+Redundant refresh calls coalesce, and `is_started()` reports the requested state.
 Fields retain styles and hyperlinks, remain literal text, and survive task reset.
 
 ### Iterator and I/O Tracking
@@ -933,6 +936,18 @@ let cfg = Config {
 console.print_renderable(&Pretty::new(&cfg));
 inspect(&console, &cfg);
 ```
+
+`Pretty` collapses standard Debug groups when they fit the available width.
+Use `.compact(true)` for compact output or `.compact(false)` for fully expanded
+Debug output. It uses the console's `pretty` theme and configured highlighter;
+`.highlight(false)` disables token highlighting for one value, and `.style(...)`
+overlays an explicit style. Styles and hyperlinks survive wrapping.
+
+`Pretty` also implements `RichMeasure`, so `Panel::with_measurable(Pretty::new(&cfg))`
+can fit a borrowed value without speculative rendering. Measurement invokes
+Debug once and does not invoke the highlighter. `Inspect` wraps its literal type
+name, uses the active console for field tables, and shares any explicit height
+limit between the header and body. Empty allocations do not format the value.
 
 ### Tracebacks
 

@@ -1875,3 +1875,195 @@ fn regression_rendering_control_character_width_correctness() {
 
     tracing::info!("Regression test PASSED: control character width");
 }
+
+/// Pretty's natural width must participate in borrowed container measurement.
+#[test]
+fn regression_layout_pretty_measurement_and_borrowed_panel() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::segment::split_lines;
+
+    init_test_logging();
+    let console = Console::builder().width(80).highlight(false).build();
+    let value = [[1, 2], [3, 4]];
+    let pretty = Pretty::new(&value);
+
+    // Independently measured with Python Rich 13.9.4 Pretty([[1, 2], [3, 4]])
+    // and Console.measure at these available widths.
+    for (width, expected) in [(80, 16), (12, 11), (8, 8)] {
+        assert_eq!(
+            console.measure(&pretty, Some(console.options().update_width(width))),
+            Measurement::exact(expected),
+            "incorrect natural Pretty width within {width} cells"
+        );
+    }
+
+    let panel = Panel::new(Vec::new())
+        .expand(false)
+        .with_measurable(&pretty);
+    let segments = Renderable::render(&panel, &console, &console.options());
+    let lines = split_lines(segments.into_iter());
+    assert!(!lines.is_empty());
+    assert!(
+        lines.iter().filter(|line| !line.is_empty()).all(|line| line
+            .iter()
+            .map(Segment::cell_length)
+            .sum::<usize>()
+            == 20)
+    );
+    let narrow = console.options().update_width(10);
+    let segments = Renderable::render(&panel, &console, &narrow);
+    assert!(
+        split_lines(segments.into_iter()).iter().all(|line| line
+            .iter()
+            .map(Segment::cell_length)
+            .sum::<usize>()
+            <= 10)
+    );
+}
+
+/// Configured token styles and hyperlinks must survive wrapping and obey opt-out.
+#[test]
+fn regression_rendering_pretty_highlighter_preserves_wrapped_links() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::segment::split_lines;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LinkedHighlighter(Arc<AtomicUsize>);
+    impl Highlighter for LinkedHighlighter {
+        fn highlight(&self, console: &Console, text: &mut Text) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            text.stylize(
+                0,
+                text.len(),
+                console
+                    .get_style("repr.str")
+                    .link("https://example.org/value"),
+            );
+        }
+    }
+
+    init_test_logging();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let theme = Theme::from_style_definitions([("pretty", "on blue"), ("repr.str", "green")], true)
+        .unwrap();
+    let console = Console::builder()
+        .width(6)
+        .theme(theme)
+        .highlight(false)
+        .highlighter(LinkedHighlighter(calls.clone()))
+        .build();
+    let value = "界abcdefghij";
+    let pretty = Pretty::new(&value)
+        .highlight(true)
+        .style(Style::new().underline());
+    assert_eq!(console.measure(&pretty, None), Measurement::exact(6));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let segments = pretty.render(&console, &console.options());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let lines = split_lines(segments.iter().cloned());
+    assert!(lines.len() > 1);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.iter().map(Segment::cell_length).sum::<usize>() <= 6)
+    );
+    let plain: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(plain.replace('\n', ""), format!("{value:?}"));
+    for segment in segments
+        .iter()
+        .filter(|segment| !segment.text.trim().is_empty())
+    {
+        let style = segment.style.as_ref().unwrap();
+        assert_eq!(style.color, console.get_style("repr.str").color);
+        assert_eq!(style.bgcolor, console.get_style("pretty").bgcolor);
+        assert!(style.attributes.contains(Attributes::UNDERLINE));
+        assert_eq!(style.link.as_deref(), Some("https://example.org/value"));
+    }
+
+    let mut enabled = console.options();
+    enabled.highlight = Some(true);
+    let disabled = Pretty::new(&value).highlight(false);
+    let segments = disabled.render(&console, &enabled);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(segments.iter().all(|segment| {
+        segment
+            .style
+            .as_ref()
+            .is_none_or(|style| style.color.is_none() && style.link.is_none())
+    }));
+}
+
+/// Inspection must share a viewport and reuse Debug for both fields and fallback.
+#[test]
+fn regression_rendering_inspect_bounds_and_single_debug_evaluation() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::segment::split_lines;
+    use std::cell::Cell;
+    use std::fmt;
+
+    struct Counted {
+        calls: Cell<usize>,
+        repr: &'static str,
+    }
+    impl fmt::Debug for Counted {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.calls.set(self.calls.get() + 1);
+            formatter.write_str(self.repr)
+        }
+    }
+
+    init_test_logging();
+    let console = Console::builder().width(120).highlight(false).build();
+    let value = Counted {
+        calls: Cell::new(0),
+        repr: r#"Record { nested: Inner { name: "visible-data", values: [21, 34] }, marker: 7 }"#,
+    };
+    let expanded = Inspect::new(&value).show_type(false).expand_fields(true);
+    let plain = console.export_renderable_text(&expanded);
+    assert_eq!(value.calls.get(), 1);
+    assert!(plain.contains(r#"Inner { name: "visible-data", values: [21, 34] }"#));
+
+    let inspect = Inspect::new(&value)
+        .max_width(usize::MAX)
+        .expand_fields(true);
+    let bounded = console.options().update_dimensions(120, 3);
+    let segments = inspect.render(&console, &bounded);
+    assert_eq!(value.calls.get(), 2);
+    let lines = split_lines(segments.into_iter());
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.iter().map(Segment::cell_length).sum::<usize>() <= 120)
+    );
+    let first_line: String = lines[0]
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(first_line.starts_with("Type: "));
+
+    let header_only = console.options().update_dimensions(12, 1);
+    let segments = inspect.render(&console, &header_only);
+    let lines = split_lines(segments.into_iter());
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].iter().map(Segment::cell_length).sum::<usize>() <= 12);
+    assert_eq!(
+        value.calls.get(),
+        2,
+        "a full header leaves no room for Debug"
+    );
+
+    let ambiguous = Counted {
+        calls: Cell::new(0),
+        repr: "Record { ok: 1, unnamed }",
+    };
+    let fallback = Inspect::new(&ambiguous)
+        .show_type(false)
+        .expand_fields(true);
+    assert_eq!(console.export_renderable_text(&fallback), ambiguous.repr);
+    assert_eq!(ambiguous.calls.get(), 1);
+}

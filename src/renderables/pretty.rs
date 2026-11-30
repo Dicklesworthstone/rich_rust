@@ -17,10 +17,11 @@ use std::fmt::Debug;
 
 use crate::cells::{cell_len, cell_len_uncached, chop_cells, get_character_cell_size};
 use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
-use crate::segment::Segment;
+use crate::segment::{Segment, split_lines};
 use crate::style::Style;
-use crate::text::Text;
+use crate::text::{OverflowMethod, Text};
 
 use super::table::{Column, Table};
 
@@ -55,6 +56,7 @@ pub struct Pretty<'a, T: Debug + ?Sized> {
     options: PrettyOptions,
     adaptive: bool,
     style: Option<Style>,
+    highlight: Option<bool>,
 }
 
 impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
@@ -66,6 +68,7 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
             options: PrettyOptions::default(),
             adaptive: true,
             style: None,
+            highlight: None,
         }
     }
 
@@ -92,21 +95,50 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
         self
     }
 
-    /// Apply a style to the entire pretty output.
+    /// Apply a style over the theme and highlighted tokens in the entire output.
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
         self.style = Some(style);
         self
     }
+
+    /// Override the console's highlighting setting for this value.
+    ///
+    /// The console's configured highlighter runs once on the complete formatted
+    /// representation before wrapping, retaining token styles across line breaks.
+    #[must_use]
+    pub fn highlight(mut self, enabled: bool) -> Self {
+        self.highlight = Some(enabled);
+        self
+    }
+
+    fn width(&self, options: &ConsoleOptions) -> usize {
+        self.options
+            .max_width
+            .unwrap_or(usize::MAX)
+            .min(options.max_width)
+    }
+
+    fn format_value(&self) -> String {
+        if self.options.compact || self.adaptive {
+            format!("{:?}", self.value)
+        } else {
+            format!("{:#?}", self.value)
+        }
+    }
+
+    fn logical_lines(&self, repr: &str, width: usize) -> Vec<String> {
+        if self.adaptive {
+            fit_debug_groups(repr, width)
+        } else {
+            repr.lines().map(str::to_string).collect()
+        }
+    }
 }
 
 impl<T: Debug + ?Sized> Renderable for Pretty<'_, T> {
-    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let width = self
-            .options
-            .max_width
-            .unwrap_or(usize::MAX)
-            .min(options.max_width);
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        let width = self.width(options);
         let height = options
             .height
             .map_or(usize::MAX, |h| h.min(options.max_height));
@@ -114,27 +146,39 @@ impl<T: Debug + ?Sized> Renderable for Pretty<'_, T> {
             return Vec::new();
         }
 
-        let repr = if self.options.compact || self.adaptive {
-            format!("{:?}", self.value)
-        } else {
-            format!("{:#?}", self.value)
-        };
-
-        self.render_repr(&repr, width, height)
+        self.render_repr(&self.format_value(), console, options)
     }
 }
 
 impl<T: Debug + ?Sized> Pretty<'_, T> {
-    fn render_repr(&self, repr: &str, width: usize, height: usize) -> Vec<Segment<'static>> {
-        let logical_lines = if self.adaptive {
-            fit_debug_groups(repr, width)
-        } else {
-            repr.lines().map(str::to_string).collect()
-        };
+    fn render_repr(
+        &self,
+        repr: &str,
+        console: &Console,
+        options: &ConsoleOptions,
+    ) -> Vec<Segment<'static>> {
+        let width = self.width(options);
+        let height = options
+            .height
+            .map_or(usize::MAX, |height| height.min(options.max_height));
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+
+        let mut text = Text::new(self.logical_lines(repr, width).join("\n"));
+        text.set_style(console.get_style("pretty"));
+        let mut highlight_options = options.clone();
+        if let Some(enabled) = self.highlight {
+            highlight_options.highlight = Some(enabled);
+        }
+        console.apply_highlighter_to_text(&highlight_options, &mut text);
+        if let Some(style) = &self.style {
+            text.stylize(0, text.len(), style.clone());
+        }
         let mut segments = Vec::new();
-        let lines = logical_lines.into_iter().flat_map(|line| {
+        let lines = text.split_lines().into_iter().flat_map(|line| {
             if self.options.wrap {
-                wrap_line_preserving_indent(&line, width)
+                wrap_styled_line_preserving_indent(line, width)
             } else {
                 vec![line]
             }
@@ -143,9 +187,35 @@ impl<T: Debug + ?Sized> Pretty<'_, T> {
             if idx > 0 {
                 segments.push(Segment::line());
             }
-            segments.push(Segment::new(line, self.style.clone()));
+            segments.extend(line.render("").into_iter().map(Segment::into_owned));
         }
         segments
+    }
+}
+
+impl<T: Debug + ?Sized> RichMeasure for Pretty<'_, T> {
+    fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
+        let width = self.width(options);
+        if width == 0 {
+            return Measurement::zero();
+        }
+        // Measure the same layout without rendering or invoking a configured
+        // highlighter. As with Python Rich, Debug is evaluated once per measure.
+        let maximum = self
+            .logical_lines(&self.format_value(), width)
+            .into_iter()
+            .flat_map(|line| {
+                if self.options.wrap {
+                    wrap_line_preserving_indent(&line, width)
+                } else {
+                    vec![line]
+                }
+            })
+            .map(|line| cell_len(&line))
+            .max()
+            .unwrap_or(0)
+            .min(width);
+        Measurement::exact(maximum)
     }
 }
 
@@ -226,58 +296,99 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
 
 impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let options = options.update_width(self.options.max_width.unwrap_or(options.max_width));
-        let width = options.max_width;
+        let width = self
+            .options
+            .max_width
+            .unwrap_or(usize::MAX)
+            .min(options.max_width);
         let height = options
             .height
-            .map_or(usize::MAX, |h| h.min(options.max_height));
+            .map_or(usize::MAX, |height| height.min(options.max_height));
         if width == 0 || height == 0 {
             return Vec::new();
         }
-
+        let mut child_options = options.update_width(width);
         let mut output: Vec<Segment<'static>> = Vec::new();
         let mut remaining = height;
 
         if self.options.show_type {
             let type_name = any::type_name_of_val(self.value);
-            let header =
-                Text::assemble(&[("Type: ", Some(Style::new().bold())), (type_name, None)]);
-            for line in header.wrap(width) {
-                output.extend(line.render("").into_iter().map(Segment::into_owned));
-                remaining -= 1;
-                if remaining == 0 {
-                    return output;
-                }
-                output.push(Segment::line());
+            let header = Text::assemble(&[
+                ("Type: ", Some(Style::new().bold())),
+                (type_name, Some(console.get_style("inspect.class"))),
+            ]);
+            let mut header_options = child_options.clone();
+            header_options.no_wrap = Some(false);
+            header_options.overflow = Some(OverflowMethod::Fold);
+            let rendered: Vec<_> = Renderable::render(&header, console, &header_options)
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect();
+            let header_height = split_lines(rendered.iter().cloned()).len();
+            output.extend(rendered);
+            remaining = remaining.saturating_sub(header_height);
+            if remaining == 0 {
+                return output;
             }
+            output.push(Segment::line());
+        }
+
+        if options.height.is_some() {
+            child_options.height = Some(remaining);
+            child_options.max_height = remaining;
         }
 
         let repr = format!("{:?}", self.value);
         if self.options.show_fields {
             if let Some(fields) = struct_fields(&repr, self.expand_fields) {
                 let mut table = Table::new()
-                    .with_column(Column::new("Field").style(Style::new().bold()))
+                    .header_style(console.get_style("table.header"))
+                    .with_column(Column::new("Field"))
                     .with_column(Column::new("Value"));
                 for (name, value) in fields {
+                    let name = Text::styled(name, console.get_style("inspect.attr"));
+                    let mut value = Text::new(value);
+                    console.apply_highlighter_to_text(options, &mut value);
                     table.add_row_cells([name, value]);
                 }
-                let segments = Renderable::render(&table, console, &options);
-                for segment in segments {
-                    if segment.text == "\n" {
-                        remaining -= 1;
-                        if remaining == 0 {
-                            break;
-                        }
-                    }
-                    output.push(segment.into_owned());
-                }
-                return output;
+                output.extend(
+                    Renderable::render(&table, console, &child_options)
+                        .into_iter()
+                        .map(Segment::into_owned),
+                );
+                return truncate_inspect_height(output, height);
             }
         }
 
-        output.extend(Pretty::new(self.value).render_repr(&repr, width, remaining));
-        output
+        output.extend(Pretty::new(self.value).render_repr(&repr, console, &child_options));
+        truncate_inspect_height(output, height)
     }
+}
+
+fn truncate_inspect_height(
+    mut segments: Vec<Segment<'static>>,
+    height: usize,
+) -> Vec<Segment<'static>> {
+    if height == usize::MAX {
+        return segments;
+    }
+    let mut remaining = height;
+    for (index, segment) in segments.iter_mut().enumerate() {
+        if segment.is_control() {
+            continue;
+        }
+        if let Some((end, _)) = segment.text.match_indices('\n').nth(remaining - 1) {
+            if end == 0 {
+                segments.truncate(index);
+            } else {
+                segment.text = segment.text[..end].to_owned().into();
+                segments.truncate(index + 1);
+            }
+            break;
+        }
+        remaining -= segment.text.bytes().filter(|&byte| byte == b'\n').count();
+    }
+    segments
 }
 
 /// Convenience helper to print an [`Inspect`] view to a [`Console`].
@@ -406,25 +517,35 @@ fn fit_debug_groups(repr: &str, width: usize) -> Vec<String> {
 }
 
 fn wrap_line_preserving_indent(line: &str, width: usize) -> Vec<String> {
-    if cell_len(line) <= width {
-        return vec![line.to_owned()];
+    wrap_styled_line_preserving_indent(Text::new(line), width)
+        .into_iter()
+        .map(|line| line.plain().to_owned())
+        .collect()
+}
+
+fn wrap_styled_line_preserving_indent(line: Text, width: usize) -> Vec<Text> {
+    if width == 0 {
+        return Vec::new();
     }
-    let rest = line.trim_start_matches(' ');
-    let indent = &line[..line.len() - rest.len()];
+    if line.cell_len() <= width {
+        return vec![line];
+    }
+    let plain = line.plain();
+    let rest = plain.trim_start_matches(' ');
+    let indent = &plain[..plain.len() - rest.len()];
+    let rest = line.slice(indent.len(), line.len());
     let (indent, _) = chop_cells(indent, width.saturating_sub(2));
     let available = width - indent.len();
-    let wrapped = Text::new(rest).wrap(available);
-    wrapped
+    let indent = line.slice(0, indent.len());
+    rest.wrap(available)
         .into_iter()
-        .map(|t| {
-            if t.cell_len() > available {
-                format!(
-                    "{indent}{}",
-                    crate::cells::set_cell_size(t.plain(), available)
-                )
-            } else {
-                format!("{indent}{}", t.plain())
+        .map(|mut part| {
+            if part.cell_len() > available {
+                part.truncate(available, OverflowMethod::Crop, true);
             }
+            let mut wrapped = indent.clone();
+            wrapped.append_text(&part);
+            wrapped
         })
         .collect()
 }
@@ -965,6 +1086,304 @@ mod tests {
             console.export_renderable_text(&Pretty::new(&value).compact(true)),
             "[111, 222]"
         );
+    }
+
+    // =========================================================================
+    // Rendering context and measurement
+    // =========================================================================
+
+    #[test]
+    fn pretty_preserves_themed_string_tokens_across_unicode_wrapping() {
+        use crate::style::Attributes;
+        use crate::theme::Theme;
+
+        let theme =
+            Theme::from_style_definitions([("pretty", "on blue"), ("repr.str", "green")], true)
+                .unwrap();
+        let console = Console::builder().width(8).theme(theme).build();
+        let value = "界abcdefghijk";
+        let pretty = Pretty::new(&value).style(Style::new().underline());
+        let check = |color: &str| {
+            let segments = pretty.render(&console, &console.options());
+            assert!(segments.iter().any(|segment| segment.text == "\n"));
+            let lines = split_lines(segments.iter().cloned());
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() <= 8 })
+            );
+            for segment in segments
+                .iter()
+                .filter(|segment| !segment.text.trim().is_empty())
+            {
+                let style = segment.style.as_ref().unwrap();
+                assert_eq!(style.color, console.get_style(color).color);
+                assert_eq!(style.bgcolor, console.get_style("pretty").bgcolor);
+                assert!(style.attributes.contains(Attributes::UNDERLINE));
+            }
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.replace('\n', ""), format!("{value:?}"));
+        };
+        check("green");
+        {
+            let _guard = console.use_theme(
+                Theme::from_style_definitions([("repr.str", "red")], false).unwrap(),
+                true,
+            );
+            check("red");
+        }
+        check("green");
+        let plain = Pretty::new(&value).highlight(false);
+        assert!(
+            plain
+                .render(&console, &console.options())
+                .iter()
+                .all(|segment| segment
+                    .style
+                    .as_ref()
+                    .is_none_or(|style| style.color.is_none()))
+        );
+    }
+
+    #[test]
+    fn pretty_invokes_configured_highlighter_once_and_measurement_never_does() {
+        use crate::highlighter::Highlighter;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LinkedHighlighter(Arc<AtomicUsize>);
+        impl Highlighter for LinkedHighlighter {
+            fn highlight(&self, _console: &Console, text: &mut Text) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                text.stylize(
+                    0,
+                    text.len(),
+                    Style::new().link("https://example.org/value"),
+                );
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let console = Console::builder()
+            .width(6)
+            .highlight(false)
+            .highlighter(LinkedHighlighter(calls.clone()))
+            .build();
+        let value = "long-value";
+        let pretty = Pretty::new(&value).highlight(true);
+        let measurement = console.measure(&pretty, None);
+        assert_eq!(measurement, Measurement::exact(6));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let segments = pretty.render(&console, &console.options());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for segment in segments
+            .iter()
+            .filter(|segment| !segment.text.trim().is_empty())
+        {
+            assert_eq!(
+                segment
+                    .style
+                    .as_ref()
+                    .and_then(|style| style.link.as_deref()),
+                Some("https://example.org/value")
+            );
+        }
+        let disabled = Pretty::new(&value);
+        disabled.render(&console, &console.options());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pretty_measurement_matches_reference_widths_and_fits_borrowed_panels() {
+        use crate::renderables::Panel;
+
+        // Independently measured with Python Rich 13.9.4's Pretty([[1, 2], [3, 4]])
+        // and Console.measure at the same three available widths.
+        let console = test_console(80);
+        let value = [[1, 2], [3, 4]];
+        let pretty = Pretty::new(&value);
+        for (width, expected) in [(80, 16), (12, 11), (8, 8)] {
+            assert_eq!(
+                pretty.rich_measure(&console, &console.options().update_width(width)),
+                Measurement::exact(expected)
+            );
+        }
+        let panel = Panel::new(Vec::new())
+            .expand(false)
+            .with_measurable(&pretty);
+        let segments = Renderable::render(&panel, &console, &console.options());
+        let lines = split_lines(segments.into_iter());
+        assert!(
+            lines
+                .iter()
+                .filter(|line| !line.is_empty())
+                .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() == 20 })
+        );
+        let options = console.options().update_width(10);
+        let segments = Renderable::render(&panel, &console, &options);
+        assert!(
+            split_lines(segments.into_iter())
+                .iter()
+                .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() <= 10 })
+        );
+    }
+
+    #[test]
+    fn pretty_measurement_formats_once_and_skips_empty_width() {
+        use std::cell::Cell;
+
+        struct Counted(Cell<usize>);
+        impl Debug for Counted {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                formatter.write_str("[1, 2]")
+            }
+        }
+        let value = Counted(Cell::new(0));
+        let console = test_console(80);
+        let pretty = Pretty::new(&value);
+        assert_eq!(
+            pretty.rich_measure(&console, &console.options().update_width(0)),
+            Measurement::zero()
+        );
+        assert_eq!(value.0.get(), 0);
+        assert_eq!(console.measure(&pretty, None), Measurement::exact(6));
+        assert_eq!(value.0.get(), 1);
+    }
+
+    // =========================================================================
+    #[test]
+    fn inspect_wraps_type_header_and_bounds_the_combined_viewport() {
+        let value = Simple {
+            field1: "visible-data".to_owned(),
+            field2: 42,
+        };
+        let console = test_console(12);
+        let inspect = Inspect::new(&value)
+            .max_width(usize::MAX)
+            .show_fields(false);
+        let options = console.options();
+        let segments = inspect.render(&console, &options);
+        let lines = split_lines(segments.iter().cloned());
+        assert!(
+            lines
+                .iter()
+                .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() <= 12 })
+        );
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        let compact: String = plain.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact.contains(any::type_name_of_val(&value)));
+        assert!(compact.contains("visible-data"));
+
+        let mut bounded = options.update_height(100);
+        bounded.max_height = 3;
+        let segments = inspect.render(&console, &bounded);
+        assert_eq!(split_lines(segments.into_iter()).len(), 3);
+
+        let mut scrolling = options;
+        scrolling.max_height = 1;
+        let segments = inspect.render(&console, &scrolling);
+        assert!(split_lines(segments.into_iter()).len() > 3);
+    }
+
+    #[test]
+    fn inspect_skips_debug_when_no_body_fits_and_clips_field_tables() {
+        use std::cell::Cell;
+
+        struct Counted(Cell<usize>);
+        impl Debug for Counted {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                formatter.write_str("unused")
+            }
+        }
+        let value = Counted(Cell::new(0));
+        let console = test_console(8);
+        let inspect = Inspect::new(&value);
+        let options = console.options();
+        assert!(
+            inspect
+                .render(&console, &options.update_width(0))
+                .is_empty()
+        );
+        assert!(
+            inspect
+                .render(&console, &options.update_height(0))
+                .is_empty()
+        );
+        let header_only = inspect.render(&console, &options.update_height(1));
+        assert_eq!(split_lines(header_only.into_iter()).len(), 1);
+        assert_eq!(value.0.get(), 0);
+
+        let body = Inspect::new(&value).show_type(false);
+        let rendered: String = body
+            .render(&console, &options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(rendered, "unused");
+        assert_eq!(value.0.get(), 1);
+
+        let value = Simple {
+            field1: "text".to_owned(),
+            field2: 7,
+        };
+        let inspect = Inspect::new(&value).show_type(false);
+        let bounded = options.update_dimensions(8, 3);
+        let segments = inspect.render(&console, &bounded);
+        let lines = split_lines(segments.into_iter());
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines
+                .iter()
+                .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() <= 8 })
+        );
+    }
+
+    #[test]
+    fn inspect_field_values_use_the_active_console_theme_and_highlighter() {
+        use crate::theme::Theme;
+
+        let theme = Theme::from_style_definitions(
+            [
+                ("inspect.class", "cyan"),
+                ("inspect.attr", "red"),
+                ("table.header", "yellow"),
+                ("repr.str", "green"),
+                ("repr.number", "magenta"),
+            ],
+            true,
+        )
+        .unwrap();
+        let console = Console::builder().width(70).theme(theme).build();
+        let value = Simple {
+            field1: "styled".to_owned(),
+            field2: 42,
+        };
+        let inspect = Inspect::new(&value);
+        let segments = inspect.render(&console, &console.options());
+        for (needle, theme_name) in [
+            ("::Simple", "inspect.class"),
+            ("field1", "inspect.attr"),
+            ("Field", "table.header"),
+            ("styled", "repr.str"),
+            ("42", "repr.number"),
+        ] {
+            let segment = segments
+                .iter()
+                .find(|segment| segment.text.contains(needle))
+                .unwrap();
+            assert_eq!(
+                segment.style.as_ref().and_then(|style| style.color.clone()),
+                console.get_style(theme_name).color,
+                "missing themed style for {needle}"
+            );
+        }
     }
 
     // =========================================================================

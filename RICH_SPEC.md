@@ -447,6 +447,11 @@ fn adjust_line_length(line: Vec<Segment>, length: usize, style: Option<Style>, p
 - If line shorter than length and pad=true: appends padding
 - If line longer: truncates (may split segments)
 - Control segments never truncated
+- A cell split through a double-width character replaces each half with a space
+  carrying the original style and hyperlink. This keeps cropped and divided
+  regions at their exact requested widths.
+- Combining marks stay attached to the last visible cell across style boundaries;
+  marks belonging to discarded visible text are excluded.
 
 #### Simplification
 ```rust
@@ -2844,11 +2849,11 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Feature | Status |
 |---------|--------|
 | Theme + named styles | Implemented (`Theme`, `Console::get_style`, `.ini` loading via `Theme::read`) |
-| Pretty / Inspect | Implemented (`renderables::Pretty`, `renderables::Inspect`, `renderables::inspect`; `Debug`-based output + explicit, documented extraction rules) |
+| Pretty / Inspect | Implemented (`renderables::Pretty`, `renderables::Inspect`, `renderables::inspect`; adaptive Debug layout, active-console themes/highlighting, Pretty measurement, and shared Inspect header/body viewport bounds). Field extraction remains an explicit, documented Debug heuristic. |
 | Traceback rendering | Implemented (`renderables::Traceback`, `Console::print_exception`; explicit frames for deterministic fixtures; optional `Traceback::capture()` via `backtrace` feature; code context via `extra_lines` + `source_context` or filesystem source) |
 | Live display (`Live`) | Implemented (process-wide stdout/stderr redirection in interactive terminals; no Jupyter integration) |
 | Layout engine (`Layout`) | Implemented (ratio splits, named lookup, alternate-screen region refresh) |
-| Multi-task progress (`Progress`) | Implemented (shared task state, atomic counts, timing snapshots, configurable `ProgressColumn` cells, styled fields, iterator and Read/Write adapters, and Live lifecycle); complete Python API/output parity is not established |
+| Multi-task progress (`Progress`) | Implemented (shared task state, atomic counts, timing snapshots, configurable `ProgressColumn` cells, styled fields, iterator and Read/Write adapters, and Live lifecycle). Lifecycle callbacks and joins run outside the lifecycle lock; reentrant/concurrent requests publish the latest desired state for the active operation to reconcile. Complete Python API/output parity is not established. |
 | Responsive padding/alignment | Implemented (`Padding::from_renderable`, `Align::from_renderable`; owned/borrowed child rendering using the active console and allocated dimensions) |
 | Tree label layout | Implemented (text and owned/borrowed renderable labels, active-console rendering, multiline guides, styles, links, icons, collapse/depth limits, width/height bounds, and natural measurement through `from_measurable`) |
 | Group composition | Implemented (`Group::push_measurable`, natural-width union, vertical boundaries, combined height clipping, and Send + Sync children); `fit(true)` controls measurement; Group and fitting-Panel regressions pass, including measured short/empty child output |
