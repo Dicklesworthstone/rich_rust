@@ -813,6 +813,11 @@ remains active.
 `ask_from` accepts a caller-provided buffered reader without changing terminal
 settings, so the caller owns that reader's echo behavior.
 
+`Select` resolves default values and display labels case-insensitively and always
+returns the selected `Choice::value`. An unknown configured default is a validation
+error before any input or output. Choice labels and displayed defaults remain
+literal, even when markup is enabled for the prompt label.
+
 ### Logging
 
 ```rust

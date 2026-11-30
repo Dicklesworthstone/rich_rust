@@ -1160,6 +1160,9 @@ impl Select {
     }
 
     /// Set the default choice (used when user enters empty input or in non-interactive mode).
+    ///
+    /// Values and display labels match case-insensitively. The selected choice's
+    /// canonical value is returned; an unknown default is a validation error.
     #[must_use]
     pub fn default(mut self, default: impl Into<String>) -> Self {
         self.default = Some(default.into());
@@ -1174,6 +1177,7 @@ impl Select {
     }
 
     /// Enable/disable markup parsing for the prompt label.
+    /// Choice display text and the displayed default are always literal.
     #[must_use]
     pub const fn markup(mut self, markup: bool) -> Self {
         self.markup = markup;
@@ -1207,23 +1211,33 @@ impl Select {
             return Err(PromptError::Validation("No choices provided".to_string()));
         }
 
+        let default = self
+            .default
+            .as_deref()
+            .map(|value| {
+                self.find_choice(value).ok_or_else(|| {
+                    PromptError::Validation(format!("Invalid default choice: {value}"))
+                })
+            })
+            .transpose()?;
+
         if !console.is_terminal() {
-            return self.default.clone().ok_or(PromptError::NotInteractive);
+            return default
+                .map(|choice| choice.value.clone())
+                .ok_or(PromptError::NotInteractive);
         }
 
         loop {
-            self.print_choices(console);
-            self.print_prompt(console);
+            self.print_choices(console, default);
+            self.print_prompt(console, default);
 
             let line = read_line_limited(reader, self.max_length)?;
             let input = trim_newline(&line).trim();
 
             // Empty input uses default
             if input.is_empty() {
-                if let Some(default) = &self.default
-                    && self.find_choice(default).is_some()
-                {
-                    return Ok(default.clone());
+                if let Some(choice) = default {
+                    return Ok(choice.value.clone());
                 }
                 self.print_error(console, "Please select an option.");
                 continue;
@@ -1253,44 +1267,43 @@ impl Select {
         })
     }
 
-    fn print_choices(&self, console: &Console) {
+    fn print_choices(&self, console: &Console, default: Option<&Choice>) {
         for (i, choice) in self.choices.iter().enumerate() {
             let num = i + 1;
-            let display = choice.display();
-            let is_default = self.default.as_deref() == Some(&choice.value);
+            let is_default = default.is_some_and(|default| std::ptr::eq(default, choice));
 
-            let line = if is_default && self.show_default {
-                format!("  [bold cyan]{num}.[/] {display} [dim](default)[/]")
+            let number_style = if is_default && self.show_default {
+                "bold cyan"
             } else {
-                format!("  [cyan]{num}.[/] {display}")
+                "cyan"
             };
+            let mut line = Text::new("  ");
+            line.append_styled(&format!("{num}."), console.get_style(number_style));
+            line.append(" ");
+            line.append(choice.display());
+            if is_default && self.show_default {
+                line.append_styled(" (default)", console.get_style("dim"));
+            }
 
-            console.print_with_options(&line, &PrintOptions::new().with_markup(self.markup));
+            console.print_items(&[(&line).into()]);
         }
     }
 
-    fn print_prompt(&self, console: &Console) {
-        let mut prompt = self.label.clone();
+    fn print_prompt(&self, console: &Console, default: Option<&Choice>) {
+        let mut suffix = Text::new("");
         if self.show_default
-            && let Some(default) = &self.default
+            && let Some(default) = default
         {
-            let default_display = self
-                .find_choice(default)
-                .map_or(default.as_str(), Choice::display);
-            let escaped = if self.markup {
-                markup::escape(default_display)
-            } else {
-                default_display.to_string()
-            };
-            prompt.push_str(" [");
-            prompt.push_str(&escaped);
-            prompt.push(']');
+            suffix.append(" [");
+            suffix.append(default.display());
+            suffix.append("]");
         }
-        prompt.push_str(": ");
+        suffix.append(": ");
 
-        console.print_with_options(
-            &prompt,
+        console.print_items_with_options(
+            &[self.label.as_str().into(), (&suffix).into()],
             &PrintOptions::new()
+                .with_sep("")
                 .with_markup(self.markup)
                 .with_no_newline(true)
                 .with_highlight(self.markup),

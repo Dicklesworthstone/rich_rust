@@ -6,7 +6,7 @@
 mod common;
 
 use common::init_test_logging;
-use rich_rust::interactive::{Confirm, Select};
+use rich_rust::interactive::{Choice, Confirm, Select};
 use rich_rust::prelude::*;
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -711,6 +711,92 @@ fn test_select_default_on_empty() {
 
     let result = select.ask_from(&console, &mut reader).unwrap();
     assert_eq!(result, "medium");
+}
+
+#[test]
+fn test_select_defaults_resolve_labels_and_case_to_canonical_values() {
+    for terminal in [true, false] {
+        for default in ["prod", "PROD", "Production", "pRoDuCtIoN"] {
+            let console = Console::builder().force_terminal(terminal).build();
+            let select = Select::new("Deploy")
+                .choice(Choice::with_label("prod", "Production"))
+                .choice(Choice::with_label("stage", "Staging"))
+                .default(default)
+                .markup(false);
+            let mut reader = input("\n");
+            console.begin_capture();
+
+            assert_eq!(select.ask_from(&console, &mut reader).unwrap(), "prod");
+            let output: String = console
+                .end_capture()
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            if terminal {
+                assert_eq!(
+                    output,
+                    "  1. Production (default)\n  2. Staging\nDeploy [Production]: "
+                );
+            } else {
+                assert!(output.is_empty());
+                assert_eq!(reader.position(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_select_rejects_invalid_defaults_before_output_or_input() {
+    for terminal in [true, false] {
+        let console = Console::builder().force_terminal(terminal).build();
+        let select = Select::new("Deploy")
+            .choice(Choice::with_label("prod", "Production"))
+            .default("typo")
+            .show_default(false);
+        let mut reader = input("\n1\n");
+        console.begin_capture();
+
+        let result = select.ask_from(&console, &mut reader);
+        assert!(
+            matches!(result, Err(PromptError::Validation(message)) if message == "Invalid default choice: typo")
+        );
+        assert_eq!(reader.position(), 0);
+        assert!(console.end_capture().is_empty());
+    }
+}
+
+#[test]
+fn test_select_choice_labels_and_default_suffix_are_literal() {
+    for markup in [true, false] {
+        for display in ["red", r"[link=x]Prod[/] \[red] :warning:"] {
+            let console = interactive_console();
+            let select = Select::new("[bold]Deploy[/]")
+                .choice(Choice::with_label("prod", display))
+                .choice(Choice::new("[green]"))
+                .default("PROD")
+                .markup(markup);
+            let mut reader = input("\n");
+            console.begin_capture();
+
+            assert_eq!(select.ask_from(&console, &mut reader).unwrap(), "prod");
+            let captured = console.end_capture();
+            let output: String = captured
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            let label = if markup { "Deploy" } else { "[bold]Deploy[/]" };
+            assert_eq!(
+                output,
+                format!("  1. {display} (default)\n  2. [green]\n{label} [{display}]: ")
+            );
+            assert!(captured.iter().all(|segment| {
+                segment
+                    .style
+                    .as_ref()
+                    .is_none_or(|style| style.link.is_none())
+            }));
+        }
+    }
 }
 
 /// Test: Select retries on invalid input.
