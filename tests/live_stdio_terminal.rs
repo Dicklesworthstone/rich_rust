@@ -467,6 +467,42 @@ fn run_descriptor_cycles_child() {
     checkpoint("DESCRIPTORS_STOPPED", None);
 }
 
+#[cfg(target_os = "linux")]
+fn run_descriptor_rollback_child() {
+    let descriptor_count = || {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("enumerate child descriptors")
+            .map(|entry| entry.expect("read child descriptor"))
+            .count()
+    };
+    let console = test_console();
+    let warmup = Live::with_options(console.clone(), live_options(true, true));
+    warmup.start(false).expect("warm up capture");
+    warmup.stop().expect("stop warmup capture");
+    let baseline = descriptor_count();
+
+    for mode in [(true, false), (false, true), (true, true)] {
+        let calls = AtomicUsize::new(0);
+        let failed = Live::with_options(console.clone(), live_options(mode.0, mode.1))
+            .get_renderable(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::panic::panic_any(73_u64);
+                }
+                Box::new(Text::new("startup rollback"))
+            });
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failed.start(true)))
+            .expect_err("initial render must fail after installing capture");
+        assert_eq!(payload.downcast_ref::<u64>(), Some(&73));
+        assert_capture((false, false));
+        assert_eq!(
+            descriptor_count(),
+            baseline,
+            "failed {mode:?} startup retained a descriptor"
+        );
+    }
+    checkpoint("DESCRIPTORS_ROLLBACK", None);
+}
+
 const PTY_DRIVER: &str = r#"
 import errno
 import os
@@ -563,6 +599,9 @@ def run_case(scenario):
         if scenario == 'descriptor_cycles':
             checkpoint('DESCRIPTORS_BASELINE', (0, 0, 0, 0))
             checkpoint('DESCRIPTORS_STOPPED', (18, 18, 18, 18))
+        elif scenario == 'descriptor_rollback':
+            # One warmup and three failed initial renders.
+            checkpoint('DESCRIPTORS_ROLLBACK', (4, 4, 4, 4))
         elif scenario == 'pump_self_stop':
             checkpoint('PUMP_PAUSED', (1, 1, 1, 1))
             read_until(b'PTY_SELF_STOP_LINE\r\n')
@@ -619,6 +658,21 @@ def run_case(scenario):
                 read_until(frame, line_end)
                 os.write(master, b'invalid_stderr\n')
             checkpoint('STREAM_STOPPED', (1, 1, 0, 0))
+        elif scenario.startswith('shutdown_'):
+            checkpoint('SHUTDOWN_READY', (1, 0, 1, 0))
+            checkpoint('SHUTDOWN_STOPPED', (1, 1, 1, 1))
+            for stream in ('OUT', 'ERR'):
+                for index in range(512):
+                    marker = f'PTY_DRAIN_{stream}_{index:04}\r\n'.encode()
+                    assert transcript.count(marker) == 1, (
+                        f'{scenario}: lost or duplicated pending output {marker!r}'
+                    )
+                tail = f'PTY_DRAIN_{stream}_TAIL_�\r\n'.encode()
+                assert transcript.count(tail) == 1, (
+                    f'{scenario}: incomplete UTF-8 tail was not flushed exactly once'
+                )
+            checkpoint('SHUTDOWN_SUCCESSOR_READY', (2, 1, 2, 1))
+            checkpoint('SHUTDOWN_SUCCESSOR_STOPPED', (2, 2, 2, 2))
         elif scenario == 'initial_restart':
             checkpoint('RESTARTED_READY', (2, 1, 2, 1))
             checkpoint('RESTARTED_STOPPED', (2, 2, 2, 2))
@@ -744,6 +798,140 @@ fn live_stdio_repeated_cycles_release_descriptors() {
         run_pty_harness(
             "live_stdio_repeated_cycles_release_descriptors",
             "descriptor_cycles",
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_stdio_failed_start_releases_saved_descriptors() {
+    if std::env::var_os(CHILD_SCENARIO).is_some() {
+        run_descriptor_rollback_child();
+    } else {
+        run_pty_harness(
+            "live_stdio_failed_start_releases_saved_descriptors",
+            "descriptor_rollback",
+        );
+    }
+}
+
+fn run_shutdown_child(scenario: &str) {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let next_console = test_console();
+    let live = Live::with_options(test_console(), live_options(true, true))
+        .renderable(Text::new("SHUTDOWN_FRAME"));
+    live.start(true).expect("start shutdown regression capture");
+    assert_capture((true, true));
+
+    let (mut stdout_copy, mut stderr_copy, mut child) = match scenario {
+        "shutdown_duplicate" => (
+            Some(os_pipe::dup_stdout().expect("retain a captured stdout writer")),
+            Some(os_pipe::dup_stderr().expect("retain a captured stderr writer")),
+            None,
+        ),
+        "shutdown_inherited" => {
+            let child = Command::new("python3")
+                .args([
+                    "-c",
+                    concat!(
+                        "import os, sys\n",
+                        "sys.stdin.buffer.read(1)\n",
+                        "for fd in (1, 2):\n",
+                        "    try:\n",
+                        "        os.write(fd, b'late inherited output')\n",
+                        "    except BrokenPipeError:\n",
+                        "        pass\n",
+                        "    else:\n",
+                        "        sys.exit(1)\n",
+                    ),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn a quiet child inheriting both captured writers");
+            (None, None, Some(child))
+        }
+        _ => panic!("unknown shutdown regression scenario: {scenario}"),
+    };
+    checkpoint("SHUTDOWN_READY", None);
+    if let Some(child) = &mut child {
+        assert!(child.try_wait().unwrap().is_none());
+    }
+
+    // More than a reader buffer, with no handshake between
+    // the final write and stop. The drain must retain queued chunks, pending
+    // kernel bytes and the independently buffered incomplete Unicode tails.
+    for (stdout, label, tail) in [
+        (true, "OUT", b"\xe2\x82".as_slice()),
+        (false, "ERR", b"\xf0\x9f".as_slice()),
+    ] {
+        let mut bytes = Vec::new();
+        for index in 0..512 {
+            writeln!(&mut bytes, "PTY_DRAIN_{label}_{index:04}").unwrap();
+        }
+        write!(&mut bytes, "PTY_DRAIN_{label}_TAIL_").unwrap();
+        bytes.extend_from_slice(tail);
+        write_capture(stdout, &bytes);
+    }
+
+    let started = Instant::now();
+    live.stop()
+        .expect("shutdown must not require retained captured writers to close");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown waited for writer EOF instead of cancelling its readers"
+    );
+    assert_capture((false, false));
+    for writer in [&mut stdout_copy, &mut stderr_copy].into_iter().flatten() {
+        assert_eq!(
+            writer.write(b"late duplicate output").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe,
+            "completed shutdown left a pipe reader alive"
+        );
+    }
+    if let Some(child) = &mut child {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "inherited-writer child must remain alive throughout shutdown"
+        );
+    }
+    checkpoint("SHUTDOWN_STOPPED", None);
+
+    // A successor must acquire ownership while the old writers still exist.
+    // No detached reader or pump may keep the old capture session alive.
+    let (successor, calls) = counted_live(next_console, (true, true), "SUCCESSOR_FRAME");
+    successor
+        .start(true)
+        .expect("shutdown released ownership without waiting for inherited writers");
+    checkpoint("SHUTDOWN_SUCCESSOR_READY", Some(&calls));
+    successor.stop().expect("stop successor capture");
+    assert_capture((false, false));
+    checkpoint("SHUTDOWN_SUCCESSOR_STOPPED", None);
+
+    drop(stdout_copy);
+    drop(stderr_copy);
+    if let Some(mut child) = child {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"x")
+            .expect("release inherited-writer child after both captures stop");
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn live_stdio_shutdown_drains_and_releases_readers() {
+    if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
+        run_shutdown_child(&scenario);
+    } else {
+        run_pty_harness(
+            "live_stdio_shutdown_drains_and_releases_readers",
+            "shutdown_duplicate shutdown_inherited",
         );
     }
 }

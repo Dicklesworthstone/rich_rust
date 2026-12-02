@@ -3089,10 +3089,12 @@ restart the session. Actual descriptor checks also handle Consoles constructed
 while the previous owner redirected stdout to a pipe. Cached rendering
 capabilities remain unchanged. No capture is installed for nonterminal stdout.
 Unix overrides save their original descriptors in owned, close-on-exec Files.
-Installation and restoration flush buffered Rust output while holding the
+Installation and normal restoration flush buffered Rust output while holding the
 corresponding standard-stream lock. Restoration reinstates the original
 descriptor flags and drops the saved File; capture cycles do not retain those
-copies. The non-Unix override implementation remains platform-specific.
+copies. Failed installation restores without acquiring a standard-stream lock
+or flushing into a pipe that may not have a reader. The non-Unix override
+implementation remains platform-specific.
 The pump itself retains a lease reference through its final output. When a pump
 callback stops its own session, teardown skips joining that calling thread;
 capture remains reserved until the callback, queued output, and tail flushes
@@ -3105,15 +3107,31 @@ independent line-buffered `LiveWriter`s, preserving split Unicode scalars, ANSI
 state, and incomplete lines without combining stdout and stderr bytes. Complete
 lines use the existing proxy decoder and Console output pipeline, including
 CRLF normalization and color policy; malformed UTF-8 is replaced within that
-line rather than delaying later output. Once stopped, the pump drains available
-channel messages without waiting for future input or sender EOF, then each
-writer flushes its received partial tail. Ordering follows received complete
-lines, not a shared byte order across the two streams. A process stdio `flush()` does not transmit a
-flush event through an OS pipe; callers requiring immediate partial output can
-use and flush a `LiveWriter` proxy. The existing stop policy can still leave
-unread pipe bytes or reader messages arriving after the queue becomes empty
-undelivered, and inherited open pipe writers can delay reader retirement.
-These shutdown limitations require separate reader cancellation/draining work.
+line rather than delaying later output. On Unix, the reader is nonblocking.
+After process descriptors are restored, cancellation makes each reader snapshot
+the number of bytes pending in its pipe and drain at most that finite count.
+Already queued messages and final reader chunks are processed before the pump
+flushes both partial tails. Ordering follows received complete lines, not a
+shared byte order across the two streams. An inherited or duplicated writer
+cannot keep these readers alive or indefinitely extend their drain. Writes to
+retained capture handles after shutdown may fail with `BrokenPipe`. The
+non-Unix reader path retains its previous writer-closure dependency. Arbitrary
+rendering callbacks and output sinks remain outside any wall-clock bound.
+
+Unix overrides own close-on-exec saved descriptors and restore idempotently.
+Teardown restores the process descriptors while Console still writes through
+its saved File, then switches the Console writer back; this avoids replaying
+pump output into its own pipe. Override mutexes are released before acquiring
+the Console writer lock. Startup prepares both pipes before installing either
+override and starts workers only after both overrides are ready. The pump waits
+for the initialization transition to finish before replaying captured output.
+Failed startup and normal teardown release saved descriptors; explicit stop
+reports a Unix restoration error after attempting both streams and joining
+workers, unless an earlier final-output error or panic takes precedence.
+
+A process stdio `flush()` does not transmit a flush event through an OS pipe;
+callers requiring immediate partial output can use and flush a `LiveWriter`
+proxy.
 
 Startup owns a registration generation. Failed terminal setup or initial
 refresh removes only that registration and attempts cleanup without rendering

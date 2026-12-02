@@ -236,24 +236,33 @@ Python Rich conformance fixture harness (51 cases).
 | Layout | Layout engine | Implemented | `src/renderables/layout.rs` | Ratio-based row/column splits with named lookups. Integer allocation freezes binding minimums and carries fractional remainders without exceeding the viewport. Regression tests exercise four-pane narrow resizes, fixed sizes, and extreme ratios/minimums. Infeasible minimums are clipped to the available region. `Layout::refresh_screen` repaints a named alternate-screen pane or subtree. The `named_layout_refresh` tests check cursor positions, padding, isolation from sibling renderers, and screen-session changes. |
 | Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` renders time, level, message, and linked source columns through the active console. Wrapped messages retain their column; narrow consoles stack fields when needed. Semantic themes and configurable message highlighters apply per record. Reference regressions include Python Rich 13.9.4 output at three widths, Unicode timestamps, links, hooks, and optional tracing. `RichTracingLayer` includes root-to-leaf span context, updated fields, and explicit parents. With rich tracebacks enabled, typed ERROR event fields retain their real bounded source chains and field names. The message and reports share one print transaction. Regressions cover cross-thread spans, multiple layers, literal fields/quotes, one highlighter invocation, multiple errors, source cycles, filtering, and complete-record hooks. |
 
-Captured stdout/stderr use independent line buffers and ANSI decoder state.
 Unix override guards own their saved terminal descriptors and close them after
 restoration, including failed installation cleanup. Saved copies are
 close-on-exec. A Linux real-PTY regression compares descriptor counts across
 18 stdout-only, stderr-only, and combined capture cycles.
+
+Captured stdout/stderr use independent line buffers and ANSI decoder state.
 Partial reads preserve line boundaries and split Unicode; malformed UTF-8 is
 replaced within its own line so later output continues. Three additional real-PTY
 regressions exercise fragmented lines, interleaved Unicode tails, and invalid
 bytes, while inline pump tests cover per-stream styles and received-tail flushing.
 The proxy output pipeline applies Console color policy to captured ANSI. Raw
 stdio flushes do not notify the pump; explicit proxy flushing supports partial
-output. On stop, available queued messages drain without waiting for sender EOF,
-then received partial tails flush. The pump retains capture ownership through
-actual exit, including when a render callback stops its own session. A further
-real-PTY regression checks refusal during the paused callback, pending output,
-and successful capture after retirement. Unread pipe bytes and later reader
-messages remain outside the drain guarantee; inherited open writers can still
-delay reader retirement.
+output. On Unix, nonblocking readers snapshot and drain pending pipe bytes after
+stdio restoration, then close their senders. The pump waits for reader completion
+and flushes both partial tails. Inherited and duplicated writers cannot keep the
+readers alive or extend that finite drain; later writes may return `BrokenPipe`.
+The non-Unix reader path retains its existing writer-closure dependency.
+
+The pump retains capture ownership through actual exit, including when a render
+callback stops its own session. A startup transition prevents early replay into
+the captured pipe. Unix teardown restores process descriptors before switching
+Console back to its original writer, and saved descriptors close after capture.
+Unit regressions cover pending bytes, quiet/active retained writers, and late
+reader messages. Real-PTY cases cover retained duplicate/inherited writers,
+exact stream content, subsequent capture, self-stop ownership, and repeated
+descriptor counts after normal and failed startup. Finite reader work does not
+bound arbitrary rendering callbacks or output writers.
 
 With panic unwinding enabled, Live attempts terminal and stdio cleanup before
 resuming a final-render or final-hook panic with its original payload. During an

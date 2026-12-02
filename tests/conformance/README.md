@@ -102,12 +102,20 @@ drains unread pipes.
 A further real-PTY scenario stops Live inside its redirected-output callback,
 pauses that callback, and verifies that another Console receives `WouldBlock`
 without terminal side effects. The old line and partial tail must appear before
-the next capture starts successfully. An inline pump regression starts with
-mixed-stream messages already queued and the stop flag set, keeps a sender open,
-and checks complete output plus bounded termination. These cases establish
-lease retention through actual pump exit and draining available channel data;
-they do not establish draining unread kernel bytes or cancelling inherited pipe
-writers.
+the next capture starts successfully. An inline pump regression keeps a reader
+sender open after the current queue empties and sends a late final chunk. The
+pump must retain that chunk and flush its tail only when the reader finishes.
+
+Two Unix PTY shutdown scenarios retain duplicated or inherited pipe writers
+through stop and a subsequent capture. Each checks all 512 numbered lines from
+each stream, both incomplete Unicode tails, restored terminal descriptors, and
+closed readers (`BrokenPipe` for later writes). Inline reader cases exercise a
+pending kernel backlog, a quiet retained writer, and a continuing producer. The
+Unix implementation snapshots pending pipe bytes after restoration and drains
+that finite count. This bounds reader work, not arbitrary rendering callbacks or
+output writers; the non-Unix blocking fallback remains separate. A Linux PTY
+case also checks exact descriptor counts after failed initial rendering for all
+three stream combinations.
 
 Live unwind regressions preserve the original final-render or hook panic while
 checking terminal cleanup, preceding log rows, and callback-created sessions.
