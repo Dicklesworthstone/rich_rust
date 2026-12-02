@@ -345,9 +345,10 @@ impl Live {
                 self.inner.started.store(false, Ordering::SeqCst);
                 *generation = generation.wrapping_add(1);
                 if let Some(driver) = self.inner.console.clear_live(&self.inner) {
-                    // No worker or render callback has been started. Complete
-                    // rollback while other starts are still excluded, without
-                    // joining threads or rendering a final frame.
+                    // Failed capture setup has already joined its readers,
+                    // and no output pump or render callback remains. Complete
+                    // terminal rollback while other starts are still excluded,
+                    // without joining threads or rendering a final frame.
                     let _ = self.inner.console.finish_live(&driver, || {
                         let mut controls = vec![ControlCode::new(ControlType::ShowCursor)];
                         if self.inner.alt_screen_active.swap(false, Ordering::SeqCst) {
@@ -708,8 +709,8 @@ impl LiveInner {
             lease,
         )?;
 
-        // If we redirected stdout, keep Console writing to the original stdout to avoid recursion.
-        // (StdoutOverride itself writes to the pre-redirect stdout.)
+        // The pump waits for this startup transition, so captured output
+        // cannot be replayed until its bypass writer and Live hook are ready.
         if let Some(stdout) = redirect.stdout_override.clone() {
             let original = self
                 .console
@@ -731,9 +732,7 @@ impl LiveInner {
         // released before acquiring Console's writer lock below.
         #[cfg(unix)]
         let restored = redirect.restore_stdio();
-        if let Some(original) = redirect.console_original_writer.take() {
-            let _ = self.console.swap_file(original);
-        }
+        redirect.restore_console_writer(&self.console);
 
         #[cfg(not(unix))]
         let restored = redirect.restore_stdio();
@@ -957,12 +956,62 @@ enum StdioStream {
     Stderr,
 }
 
+/// Prepared before replacing either process stream, so an allocation or pipe
+/// configuration failure does not change process stdout/stderr.
+struct CaptureReader {
+    pipe: PipeReader,
+    #[cfg(unix)]
+    cancellation: (PipeReader, os_pipe::PipeWriter),
+}
+
+impl CaptureReader {
+    fn pipe() -> io::Result<(Self, os_pipe::PipeWriter)> {
+        let (pipe, writer) = os_pipe::pipe()?;
+        #[cfg(unix)]
+        let cancellation = {
+            rustix::io::ioctl_fionbio(&pipe, true)?;
+            // Validate that this platform supports the finite shutdown
+            // snapshot before taking ownership of process stdout/stderr.
+            rustix::io::retry_on_intr(|| rustix::io::ioctl_fionread(&pipe))?;
+            let (reader, writer) = os_pipe::pipe()?;
+            rustix::io::ioctl_fionbio(&writer, true)?;
+            (reader, writer)
+        };
+        Ok((
+            Self {
+                pipe,
+                #[cfg(unix)]
+                cancellation,
+            },
+            writer,
+        ))
+    }
+}
+
+struct ReaderThread {
+    handle: JoinHandle<()>,
+    #[cfg(unix)]
+    cancellation: Option<os_pipe::PipeWriter>,
+}
+
+impl ReaderThread {
+    fn cancel(&mut self) {
+        // A nonblocking byte wakes poll even if a fork retained a copy of
+        // this private writer. A full pipe is already readable; dropping the
+        // writer also wakes readers when no other copy remains.
+        #[cfg(unix)]
+        if let Some(mut writer) = self.cancellation.take() {
+            let _ = writer.write_all(&[1]);
+        }
+    }
+}
+
 struct StdioRedirect {
     stop: Arc<AtomicBool>,
     stdout_override: Option<Arc<Mutex<StdoutOverride>>>,
     stderr_override: Option<Arc<Mutex<StderrOverride>>>,
-    stdout_reader: Option<JoinHandle<()>>,
-    stderr_reader: Option<JoinHandle<()>>,
+    stdout_reader: Option<ReaderThread>,
+    stderr_reader: Option<ReaderThread>,
     pump: Option<JoinHandle<()>>,
     console_original_writer: Option<Box<dyn Write + Send>>,
     // Release only after overrides, writers and joined workers are finished.
@@ -977,65 +1026,77 @@ impl StdioRedirect {
         redirect_stderr: bool,
         lease: Arc<StdioRedirectLease>,
     ) -> io::Result<Self> {
-        // Finish fallible pipe setup before changing either standard stream,
-        // and install both overrides before starting any worker. A failure
-        // restores the local guards without leaving an uncancelled reader.
-        let stdout_pipe = redirect_stdout.then(os_pipe::pipe).transpose()?;
-        let stderr_pipe = redirect_stderr.then(os_pipe::pipe).transpose()?;
-        if let Some((reader, _)) = &stdout_pipe {
-            Self::prepare_reader(reader)?;
-        }
-        if let Some((reader, _)) = &stderr_pipe {
-            Self::prepare_reader(reader)?;
-        }
-        let (stdout_pipe, stdout_override) = if let Some((reader, writer)) = stdout_pipe {
-            let guard = StdoutOverride::from_io(writer)?;
-            (Some(reader), Some(Arc::new(Mutex::new(guard))))
-        } else {
-            (None, None)
-        };
-        let (stderr_pipe, stderr_override) = if let Some((reader, writer)) = stderr_pipe {
-            let guard = StderrOverride::from_io(writer)?;
-            (Some(reader), Some(Arc::new(Mutex::new(guard))))
-        } else {
-            (None, None)
-        };
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel::<(StdioStream, Vec<u8>)>();
-        let pump_console = Arc::clone(console);
-        let pump_lease = Arc::clone(&lease);
-
-        // Keep startup cancellation armed while workers are being created.
-        // If thread creation unwinds, Drop restores stdio and wakes any
-        // already-started reader without joining under the transition lock.
+        let stdout_pipe = redirect_stdout.then(CaptureReader::pipe).transpose()?;
+        let stderr_pipe = redirect_stderr.then(CaptureReader::pipe).transpose()?;
+        let (stdout, stdout_writer) = stdout_pipe.unzip();
+        let (stderr, stderr_writer) = stderr_pipe.unzip();
         let mut redirect = Self {
-            stop: Arc::clone(&stop),
-            stdout_override,
-            stderr_override,
+            stop,
+            stdout_override: None,
+            stderr_override: None,
             stdout_reader: None,
             stderr_reader: None,
             pump: None,
             console_original_writer: None,
-            _lease: Some(lease),
+            _lease: Some(Arc::clone(&lease)),
         };
-        redirect.stdout_reader = stdout_pipe.map(|reader| {
-            Self::start_reader_thread(reader, tx.clone(), Arc::clone(&stop), StdioStream::Stdout)
-        });
-        redirect.stderr_reader = stderr_pipe.map(|reader| {
-            Self::start_reader_thread(reader, tx.clone(), Arc::clone(&stop), StdioStream::Stderr)
-        });
-        redirect.pump = Some(thread::spawn(move || {
-            // A callback can stop Live from this worker, where teardown cannot
-            // join itself. Keep capture ownership until its last output and
-            // buffered tails have actually finished reaching the old console.
-            let _lease = pump_lease;
-            // Initialization must replace Console's writer and install its
-            // hook before captured output can be replayed. Otherwise an early
-            // concurrent write can be fed straight back into its own pipe.
-            // Release the transition before invoking any rendering callback.
-            drop(pump_console.live_transition());
-            Self::pump_output(pump_console, &rx);
-        }));
+        let (tx, rx) = std::sync::mpsc::channel::<(StdioStream, Vec<u8>)>();
+        let started: io::Result<()> = (|| {
+            // Start readers before replacing process descriptors so concurrent
+            // writers can make progress throughout the remaining setup.
+            redirect.stdout_reader = stdout
+                .map(|reader| {
+                    Self::start_reader_thread(
+                        reader,
+                        tx.clone(),
+                        Arc::clone(&redirect.stop),
+                        StdioStream::Stdout,
+                    )
+                })
+                .transpose()?;
+            redirect.stderr_reader = stderr
+                .map(|reader| {
+                    Self::start_reader_thread(
+                        reader,
+                        tx.clone(),
+                        Arc::clone(&redirect.stop),
+                        StdioStream::Stderr,
+                    )
+                })
+                .transpose()?;
+            if let Some(writer) = stdout_writer {
+                redirect.stdout_override =
+                    Some(Arc::new(Mutex::new(StdoutOverride::from_io(writer)?)));
+            }
+            if let Some(writer) = stderr_writer {
+                redirect.stderr_override =
+                    Some(Arc::new(Mutex::new(StderrOverride::from_io(writer)?)));
+            }
+            let pump_console = Arc::clone(console);
+            redirect.pump = Some(thread::Builder::new().spawn(move || {
+                // A callback can stop Live from this worker, where teardown
+                // cannot join itself. Retain capture ownership until its last
+                // output and buffered tails reach the retiring console.
+                let _lease = lease;
+                // The caller installs the bypass writer and Live hook before
+                // releasing this transition. Never hold it across callbacks.
+                drop(pump_console.live_transition());
+                Self::pump_output(pump_console, &rx);
+            })?);
+            Ok(())
+        })();
+        drop(tx);
+        if let Err(error) = started {
+            // The pump is launched last, so failure can only leave readers.
+            // They invoke no user callbacks and can be cancelled and joined
+            // safely while the caller still holds the startup transition.
+            // Console has not acquired an override writer yet. Preserve the
+            // startup error while still attempting both stream restorations.
+            let _ = redirect.restore_stdio();
+            redirect.join_threads();
+            return Err(error);
+        }
         Ok(redirect)
     }
 
@@ -1060,94 +1121,112 @@ impl StdioRedirect {
         let _ = stderr.flush();
     }
 
-    fn prepare_reader(reader: &PipeReader) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            // Check backlog queries before installing any redirect: shutdown
-            // uses them to drain a finite snapshot without waiting for an
-            // inherited writer to close or stop producing output.
-            rustix::io::ioctl_fionread(reader)?;
-            let flags = rustix::fs::fcntl_getfl(reader)?;
-            rustix::fs::fcntl_setfl(reader, flags | rustix::fs::OFlags::NONBLOCK)?;
-        }
-        #[cfg(not(unix))]
-        let _ = reader;
-        Ok(())
-    }
-
-    #[cfg(unix)]
     fn start_reader_thread(
-        mut reader: PipeReader,
+        reader: CaptureReader,
         tx: std::sync::mpsc::Sender<(StdioStream, Vec<u8>)>,
         stop: Arc<AtomicBool>,
         stream: StdioStream,
-    ) -> JoinHandle<()> {
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            let mut drain_remaining = None;
-            loop {
-                if drain_remaining.is_none() && stop.load(Ordering::Acquire) {
-                    // Stdio has been restored before stop is published. Keep
-                    // all bytes pending now, but do not extend the drain for
-                    // later writes from an inherited or duplicated handle.
-                    match rustix::io::ioctl_fionread(&reader) {
-                        Ok(pending) => drain_remaining = Some(pending),
-                        Err(rustix::io::Errno::INTR) => continue,
+    ) -> io::Result<ReaderThread> {
+        #[cfg(unix)]
+        {
+            let CaptureReader {
+                pipe,
+                cancellation: (cancel_reader, cancel_writer),
+            } = reader;
+            let handle = thread::Builder::new().spawn(move || {
+                Self::read_captured_pipe(pipe, &cancel_reader, &tx, &stop, stream);
+            })?;
+            Ok(ReaderThread {
+                handle,
+                cancellation: Some(cancel_writer),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut reader = reader.pipe;
+            let handle = thread::Builder::new().spawn(move || {
+                let mut buf = [0u8; 8192];
+                while !stop.load(Ordering::Acquire) {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send((stream, buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
                 }
-                let count = match drain_remaining {
-                    Some(0) => break,
-                    Some(remaining) => usize::try_from(remaining)
-                        .unwrap_or(usize::MAX)
-                        .min(buf.len()),
-                    None => buf.len(),
-                };
-                match reader.read(&mut buf[..count]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send((stream, buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                        if let Some(remaining) = &mut drain_remaining {
-                            *remaining -= n as u64;
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        if drain_remaining.is_some() {
-                            break;
-                        }
-                        // The pipe's reader is nonblocking; an idle retained
-                        // writer can never trap teardown in read(). unpark()
-                        // retains its token if stop precedes this wait.
-                        thread::park_timeout(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
+            })?;
+            Ok(ReaderThread { handle })
+        }
     }
 
-    #[cfg(not(unix))]
-    fn start_reader_thread(
+    #[cfg(unix)]
+    fn read_captured_pipe(
         mut reader: PipeReader,
-        tx: std::sync::mpsc::Sender<(StdioStream, Vec<u8>)>,
-        stop: Arc<AtomicBool>,
+        cancellation: &PipeReader,
+        tx: &std::sync::mpsc::Sender<(StdioStream, Vec<u8>)>,
+        stop: &AtomicBool,
         stream: StdioStream,
-    ) -> JoinHandle<()> {
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while !stop.load(Ordering::Relaxed) {
-                match reader.read(&mut buf) {
-                    Ok(0) => break, // EOF
-                    Ok(n) => {
-                        let _ = tx.send((stream, buf[..n].to_vec()));
-                    }
-                    Err(_) => break,
-                }
+    ) {
+        use rustix::event::{PollFd, PollFlags, poll};
+
+        let mut remaining = None;
+        let mut cancelled = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            if remaining.is_none() && (cancelled || stop.load(Ordering::Acquire)) {
+                // Restore process stdio first, then retain the bytes already
+                // pending when this reader observes shutdown. Taking one
+                // finite snapshot prevents a surviving writer from extending
+                // shutdown forever. Already-queued chunks are retained too.
+                remaining = Some(
+                    rustix::io::retry_on_intr(|| rustix::io::ioctl_fionread(&reader)).unwrap_or(0),
+                );
             }
-        })
+            let limit = match remaining {
+                Some(0) => break,
+                Some(pending) => usize::try_from(pending)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len()),
+                None => buf.len(),
+            };
+            match reader.read(&mut buf[..limit]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send((stream, buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                    if let Some(pending) = &mut remaining {
+                        *pending -= n as u64;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if remaining.is_some() {
+                        break;
+                    }
+                    let mut fds = [
+                        PollFd::new(&reader, PollFlags::IN),
+                        PollFd::new(cancellation, PollFlags::IN),
+                    ];
+                    match poll(&mut fds, None) {
+                        Ok(_) => cancelled = !fds[1].revents().is_empty(),
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(_) => break,
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn restore_console_writer(&mut self, console: &Console) {
+        if let Some(original) = self.console_original_writer.take() {
+            let _ = console.swap_file(original);
+        }
     }
 
     fn restore_stdio(&mut self) -> io::Result<()> {
@@ -1174,6 +1253,13 @@ impl StdioRedirect {
         // Readers snapshot the remaining pipe bytes only after process stdio
         // is restored, so the final pre-restoration writes are included.
         self.stop.store(true, Ordering::Release);
+        // Wake quiet readers even if a stream restoration reported an error.
+        if let Some(reader) = &mut self.stdout_reader {
+            reader.cancel();
+        }
+        if let Some(reader) = &mut self.stderr_reader {
+            reader.cancel();
+        }
         restored
     }
 
@@ -1182,24 +1268,19 @@ impl StdioRedirect {
         // Live display on the pump itself. Let that thread finish after this
         // cleanup returns rather than attempting to join itself.
         let current_thread = thread::current().id();
-        for reader in [&self.stdout_reader, &self.stderr_reader]
-            .into_iter()
-            .flatten()
-        {
-            reader.thread().unpark();
-        }
         if let Some(h) = self.stdout_reader.take()
-            && h.thread().id() != current_thread
+            && h.handle.thread().id() != current_thread
         {
-            let _ = h.join();
+            let _ = h.handle.join();
         }
         if let Some(h) = self.stderr_reader.take()
-            && h.thread().id() != current_thread
+            && h.handle.thread().id() != current_thread
         {
-            let _ = h.join();
+            let _ = h.handle.join();
         }
 
-        // Close the channel so the pump exits.
+        // All reader senders have closed, so the pump consumes their complete
+        // queued prefix and flushes its tails before releasing capture ownership.
         if let Some(h) = self.pump.take()
             && h.thread().id() != current_thread
         {
@@ -1219,11 +1300,11 @@ impl Drop for StdioRedirect {
         // Normal teardown joins explicitly outside lifecycle locks. During
         // failed startup, wake detached readers and let them close their
         // senders; the pump's lease outlives its final queued output.
-        for reader in [&self.stdout_reader, &self.stderr_reader]
+        for reader in [&mut self.stdout_reader, &mut self.stderr_reader]
             .into_iter()
             .flatten()
         {
-            reader.thread().unpark();
+            reader.cancel();
         }
     }
 }
@@ -2057,8 +2138,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_stdio_reader_drains_pending_pipe_bytes_without_writer_eof() {
-        let (reader, mut writer) = os_pipe::pipe().unwrap();
-        StdioRedirect::prepare_reader(&reader).unwrap();
+        let (reader, mut writer) = CaptureReader::pipe().unwrap();
         let pending = "pending \u{754c} bytes\n".repeat(16).into_bytes();
         writer.write_all(&pending).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2067,7 +2147,8 @@ mod tests {
             tx,
             Arc::new(AtomicBool::new(true)),
             StdioStream::Stdout,
-        );
+        )
+        .unwrap();
 
         // Keep the writer open until after the reader has exited. No EOF can
         // rescue either a blocking read or a drain that waits for new writes.
@@ -2080,7 +2161,7 @@ mod tests {
                 Err(error) => panic!("reader waited for a retained writer: {error}"),
             }
         }
-        worker.join().unwrap();
+        worker.handle.join().unwrap();
         drop(writer);
         assert_eq!(drained, pending);
     }
@@ -2088,68 +2169,131 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_stdio_reader_cancels_while_writer_stays_quiet_and_open() {
-        let (reader, mut writer) = os_pipe::pipe().unwrap();
-        StdioRedirect::prepare_reader(&reader).unwrap();
+        let (reader, mut writer) = CaptureReader::pipe().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker =
-            StdioRedirect::start_reader_thread(reader, tx, Arc::clone(&stop), StdioStream::Stderr);
+        let mut worker =
+            StdioRedirect::start_reader_thread(reader, tx, Arc::clone(&stop), StdioStream::Stderr)
+                .unwrap();
         writer.write_all(b"reader ready\n").unwrap();
         let (stream, bytes) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(stream, StdioStream::Stderr));
         assert_eq!(bytes, b"reader ready\n");
 
         stop.store(true, Ordering::Release);
-        worker.thread().unpark();
+        worker.cancel();
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(2)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         ));
-        worker.join().unwrap();
+        worker.handle.join().unwrap();
         drop(writer);
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_stdio_reader_shutdown_does_not_wait_for_continued_writes() {
-        let (reader, mut writer) = os_pipe::pipe().unwrap();
-        StdioRedirect::prepare_reader(&reader).unwrap();
-        let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
-        rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
-        let retained_writer = writer.try_clone().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let keep_writing = Arc::new(AtomicBool::new(true));
-        let producing = Arc::clone(&keep_writing);
+    fn test_stdio_reader_cancellation_wakes_a_quiet_pipe_with_duplicate_writer() {
+        let (reader, mut writer) = CaptureReader::pipe().unwrap();
+        let duplicate = writer.try_clone().unwrap();
+        let inherited_cancellation_writer = reader.cancellation.1.try_clone().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let reader =
-            StdioRedirect::start_reader_thread(reader, tx, Arc::clone(&stop), StdioStream::Stdout);
-        let producer = thread::spawn(move || {
-            while producing.load(Ordering::Acquire) {
-                match writer.write(b"ongoing captured output\n") {
-                    Ok(_) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
-                    Err(error) => panic!("captured writer failed: {error}"),
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut worker =
+            StdioRedirect::start_reader_thread(reader, tx, Arc::clone(&stop), StdioStream::Stdout)
+                .unwrap();
+        writer.write_all(b"ready\n").unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().1,
+            b"ready\n"
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        stop.store(true, Ordering::Release);
+        worker.cancel();
+        let finished = rx.recv_timeout(Duration::from_secs(2));
+        // Always release held writers before reporting a regression, so the
+        // failure itself cannot strand a blocked reader in the test process.
+        drop(writer);
+        drop(duplicate);
+        drop(inherited_cancellation_writer);
+        worker.handle.join().unwrap();
+        assert!(matches!(
+            finished,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stdio_reader_drains_pending_bytes_with_an_open_writer_on_stop() {
+        let (reader, mut writer) = CaptureReader::pipe().unwrap();
+        let expected = "\u{20ac} pending \x1b[31mred\x1b[0m\n".repeat(8);
+        writer.write_all(expected.as_bytes()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // All bytes are still in the kernel when shutdown is observed.
+        let mut worker = StdioRedirect::start_reader_thread(
+            reader,
+            tx,
+            Arc::new(AtomicBool::new(true)),
+            StdioStream::Stderr,
+        )
+        .unwrap();
+        worker.cancel();
+        let mut actual = Vec::new();
+        let outcome = loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok((stream, chunk)) => {
+                    assert!(matches!(stream, StdioStream::Stderr));
+                    actual.extend(chunk);
                 }
-                // Bound test traffic even if a regression ignores stop.
-                thread::park_timeout(Duration::from_millis(1));
+                Err(error) => break error,
+            }
+        };
+        drop(writer);
+        worker.handle.join().unwrap();
+        assert!(matches!(
+            outcome,
+            std::sync::mpsc::RecvTimeoutError::Disconnected
+        ));
+        assert_eq!(actual, expected.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stdio_reader_shutdown_does_not_wait_for_continued_writes() {
+        let (reader, mut writer) = CaptureReader::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&writer, true).unwrap();
+        let retained_writer = writer.try_clone().unwrap();
+        let stop_writing = Arc::new(AtomicBool::new(false));
+        let writing = Arc::clone(&stop_writing);
+        let producer = thread::spawn(move || {
+            let chunk = [b'x'; 4096];
+            while !writing.load(Ordering::Acquire) {
+                match writer.write(&chunk) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::yield_now(),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                    Err(error) => panic!("unexpected pipe write error: {error}"),
+                }
             }
         });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut worker =
+            StdioRedirect::start_reader_thread(reader, tx, Arc::clone(&stop), StdioStream::Stdout)
+                .unwrap();
         let initial = rx.recv_timeout(Duration::from_secs(2));
         stop.store(true, Ordering::Release);
-        reader.thread().unpark();
-
+        worker.cancel();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let finished = loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+        let disconnected = loop {
+            let Some(timeout) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break false;
-            }
-            match rx.recv_timeout(remaining) {
+            };
+            match rx.recv_timeout(timeout) {
                 Ok(_) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break false,
@@ -2157,16 +2301,12 @@ mod tests {
         };
         // Stop the producer and release its additional writer even on a
         // regression, so a failed assertion cannot leave it running forever.
-        keep_writing.store(false, Ordering::Release);
-        producer.thread().unpark();
+        stop_writing.store(true, Ordering::Release);
         producer.join().unwrap();
         drop(retained_writer);
+        worker.handle.join().unwrap();
         initial.expect("producer must write before cancellation is requested");
-        assert!(
-            finished,
-            "new writes kept extending the cancelled reader's drain"
-        );
-        reader.join().unwrap();
+        assert!(disconnected, "continuous writes extended reader shutdown");
     }
 
     #[test]
@@ -2461,8 +2601,16 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
                 stdout_override: None,
                 stderr_override: None,
-                stdout_reader: Some(thread::spawn(|| {})),
-                stderr_reader: Some(thread::spawn(|| {})),
+                stdout_reader: Some(ReaderThread {
+                    handle: thread::spawn(|| {}),
+                    #[cfg(unix)]
+                    cancellation: None,
+                }),
+                stderr_reader: Some(ReaderThread {
+                    handle: thread::spawn(|| {}),
+                    #[cfg(unix)]
+                    cancellation: None,
+                }),
                 pump: Some(handle_rx.recv().unwrap()),
                 console_original_writer: None,
                 _lease: None,
@@ -2538,6 +2686,30 @@ mod tests {
 
     #[test]
     fn test_stdio_teardown_restores_writer_before_new_root_can_start() {
+        struct RestoreBarrierWriter {
+            buffer: SharedBuffer,
+            restoring: std::sync::mpsc::Sender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl Write for RestoreBarrierWriter {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.buffer.write(buffer)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.buffer.flush()
+            }
+        }
+
+        impl Drop for RestoreBarrierWriter {
+            fn drop(&mut self) {
+                let _ = self.restoring.send(());
+                // Dropping the sender also releases cleanup if the test fails.
+                let _ = self.resume.recv();
+            }
+        }
+
         let original = SharedBuffer::new();
         let redirected = SharedBuffer::new();
         let replacement = SharedBuffer::new();
@@ -2550,7 +2722,13 @@ mod tests {
         };
         let root = Live::with_options(console.clone(), options.clone());
         root.start(false).unwrap();
-        let saved_writer = console.swap_file(Box::new(redirected));
+        let (restoring_tx, restoring_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let saved_writer = console.swap_file(Box::new(RestoreBarrierWriter {
+            buffer: redirected,
+            restoring: restoring_tx,
+            resume: resume_rx,
+        }));
         *lock_recover(&root.inner.stdio_redirect) = Some(StdioRedirect {
             stop: Arc::new(AtomicBool::new(false)),
             stdout_override: None,
@@ -2562,22 +2740,18 @@ mod tests {
             _lease: None,
         });
 
-        // Pause old cleanup after its driver has been retired but before its
-        // writer can be restored. New startup must wait for this restoration.
-        let slot = lock_recover(&root.inner.stdio_redirect);
+        // Pause cleanup while it drops the replaced writer, after retiring
+        // its driver and without holding Console's file mutex. New startup
+        // must wait for the entire restoration to finish.
         let stopping = root.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let stopper = thread::spawn(move || {
             stop_tx.send(stopping.stop()).unwrap();
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while console.live_driver().is_some() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "driver was not retired"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
+        restoring_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Console writer restoration did not begin");
+        assert!(console.live_driver().is_none(), "driver was not retired");
 
         let child = Live::with_options(console.clone(), options);
         let starting = child.clone();
@@ -2602,7 +2776,7 @@ mod tests {
         });
         attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let early_start = start_rx.recv_timeout(Duration::from_millis(50));
-        drop(slot);
+        resume_tx.send(()).unwrap();
         stop_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()

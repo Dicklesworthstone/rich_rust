@@ -3128,28 +3128,40 @@ independent line-buffered `LiveWriter`s, preserving split Unicode scalars, ANSI
 state, and incomplete lines without combining stdout and stderr bytes. Complete
 lines use the existing proxy decoder and Console output pipeline, including
 CRLF normalization and color policy; malformed UTF-8 is replaced within that
-line rather than delaying later output. On Unix, the reader is nonblocking.
-After process descriptors are restored, cancellation makes each reader snapshot
-the number of bytes pending in its pipe and drain at most that finite count.
-Already queued messages and final reader chunks are processed before the pump
-flushes both partial tails. Ordering follows received complete lines, not a
-shared byte order across the two streams. An inherited or duplicated writer
-cannot keep these readers alive or indefinitely extend their drain. Writes to
-retained capture handles after shutdown may fail with `BrokenPipe`. The
-non-Unix reader path retains its previous writer-closure dependency. Arbitrary
-rendering callbacks and output sinks remain outside any wall-clock bound.
+line rather than delaying later output. The pump receives until every reader
+sender disconnects, then each writer flushes its received partial tail. An empty
+queue between reader chunks is not treated as completion. Ordering follows
+received complete lines, not a shared byte order across the two streams.
+
+On Unix, capture readers use nonblocking pipes and poll a separate cancellation
+pipe. Stop restores stdio before signaling cancellation. Each reader takes one
+snapshot of the unread kernel byte count when it observes shutdown and drains
+that finite prefix; already queued chunks remain included. Quiet inherited or
+duplicated writers do not hold reader joins open, and continuing writers cannot
+extend the snapshot. Writes after the snapshot are outside this delivery
+guarantee and may fail once the reader closes. Reader and pump handles are
+joined, except that a pump stopping itself finishes after its callback returns.
+This bounds reader retirement, not arbitrary user callbacks or output writes.
+The non-Unix reader implementation still uses blocking reads, so its inherited
+writer and unread-pipe limitations remain tracked in `bd-lvdr`.
+
+All pipes are prepared before stdout/stderr replacement. Readers start before
+either override can receive concurrent output; the saved Console writer is
+published before the initialization transition finishes. The pump waits for
+that transition before replaying captured output. Fallible worker creation
+restores partial state and cancels and joins existing readers before returning
+the startup error.
+No pump callback survives a failed startup. Concurrent output during such a
+failure has no replay guarantee.
 
 Unix overrides own close-on-exec saved descriptors and restore idempotently.
 Teardown restores the process descriptors while Console still writes through
 its saved File, then switches the Console writer back; this avoids replaying
 pump output into its own pipe. Override mutexes are released before acquiring
-the Console writer lock. Startup prepares both pipes before installing either
-override and starts workers only after both overrides are ready. The pump waits
-for the initialization transition to finish before replaying captured output.
-Failed startup and normal teardown release saved descriptors; explicit stop
-reports a captured-stream flush or Unix restoration error after attempting both
-streams and joining workers, unless an earlier final-output error or panic takes
-precedence.
+the Console writer lock. Failed startup and normal teardown release saved
+descriptors; explicit stop reports a captured-stream flush or Unix restoration
+error after attempting both streams and joining workers, unless an earlier
+final-output error or panic takes precedence.
 
 A process stdio `flush()` does not transmit a flush event through an OS pipe;
 callers requiring immediate partial output can use and flush a `LiveWriter`

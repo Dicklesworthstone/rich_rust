@@ -249,21 +249,28 @@ regressions exercise fragmented lines, interleaved Unicode tails, and invalid
 bytes, while inline pump tests cover per-stream styles and received-tail flushing.
 The proxy output pipeline applies Console color policy to captured ANSI. Raw
 stdio flushes do not notify the pump; explicit proxy flushing supports partial
-output. On Unix, nonblocking readers snapshot and drain pending pipe bytes after
-stdio restoration, then close their senders. The pump waits for reader completion
-and flushes both partial tails. Inherited and duplicated writers cannot keep the
-readers alive or extend that finite drain; later writes may return `BrokenPipe`.
-The non-Unix reader path retains its existing writer-closure dependency.
+output. Unix readers use nonblocking data pipes and explicit cancellation. After
+stdio restoration, each reader drains a single snapshot of its pending kernel
+bytes, then closes its channel sender. The pump waits for all reader senders to
+close, consumes their complete queued prefix, and flushes partial tails. This
+avoids waiting for inherited or duplicated writer EOF and excludes later writes
+from extending shutdown indefinitely. The pump retains capture ownership through
+actual exit, including when a render callback stops its own session. Real-PTY
+regressions check retained writers, a live inherited child, worker retirement,
+subsequent capture, and 1,024 pending lines with Unicode tails while a callback
+is paused. Inline tests cover quiet pipes, pending kernel bytes, continuing
+producers, and late reader messages. Non-Unix reader cancellation remains open
+in `bd-lvdr`; blocked user callbacks or output writers are not time-bounded.
 
-The pump retains capture ownership through actual exit, including when a render
-callback stops its own session. A startup transition prevents early replay into
-the captured pipe. Unix teardown restores process descriptors before switching
-Console back to its original writer, and saved descriptors close after capture.
-Unit regressions cover pending bytes, quiet/active retained writers, and late
-reader messages. Real-PTY cases cover retained duplicate/inherited writers,
-exact stream content, subsequent capture, self-stop ownership, and repeated
-descriptor counts after normal and failed startup. Finite reader work does not
-bound arbitrary rendering callbacks or output writers.
+Capture startup allocates pipes before changing process streams and starts
+readers before a redirected writer can block. It publishes Console's saved
+stdout writer before the startup transition ends, preventing feedback into the
+capture pipe. The pump waits for that transition to finish before replaying
+captured output. Fallible worker creation restores partial stdio state and joins
+any readers before returning its I/O error. Unix teardown restores process
+descriptors before switching Console back to its original writer and reports
+restoration errors after cleanup. Descriptor-count regressions cover normal
+capture cycles and failed initial rendering.
 
 With panic unwinding enabled, Live attempts terminal and stdio cleanup before
 resuming a final-render or final-hook panic with its original payload. During an

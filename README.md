@@ -830,8 +830,8 @@ Captured stdout and stderr are buffered by line, with separate Unicode and ANSI
 state for each stream. Partial reads do not add newlines or mix fragments from
 different streams. Invalid UTF-8 becomes replacement characters within its own
 line, and decoded ANSI follows the Console's color policy. On Unix, stopping
-restores the process descriptors, then each reader drains a finite snapshot of
-the bytes pending in its pipe. The pump processes all reader messages and
+restores the process descriptors and wakes the capture readers, then each reader
+drains a finite snapshot of the bytes pending in its pipe. The pump processes all reader messages and
 flushes partial lines before releasing capture ownership. Quiet inherited or
 duplicated writers cannot keep those readers alive. Writes through retained
 pipe handles after shutdown may fail with `BrokenPipe`; they are not redirected

@@ -472,8 +472,10 @@ fn run_descriptor_rollback_child() {
     let descriptor_count = || {
         std::fs::read_dir("/proc/self/fd")
             .expect("enumerate child descriptors")
-            .map(|entry| entry.expect("read child descriptor"))
-            .count()
+            .fold(0, |count, entry| {
+                entry.expect("read child descriptor");
+                count + 1
+            })
     };
     let console = test_console();
     let warmup = Live::with_options(console.clone(), live_options(true, true));
@@ -501,6 +503,148 @@ fn run_descriptor_rollback_child() {
         );
     }
     checkpoint("DESCRIPTORS_ROLLBACK", None);
+}
+
+fn run_retained_writer_child(scenario: &str) {
+    use std::process::Stdio;
+
+    let mode = match scenario {
+        "retained_stdout" => (true, false),
+        "retained_stderr" => (false, true),
+        "retained_both" | "inherited_writers" => (true, true),
+        _ => panic!("unknown retained-writer scenario: {scenario}"),
+    };
+    let console = test_console();
+    let successor_console = test_console();
+    #[cfg(target_os = "linux")]
+    let baseline_threads = std::fs::read_dir("/proc/self/task").unwrap().count();
+    let live = Live::with_options(console, live_options(mode.0, mode.1))
+        .renderable(Text::new("RETAINED_WRITER_FRAME"));
+    live.start(true)
+        .expect("start capture with retained writers");
+    assert_capture(mode);
+
+    // Keep captured writer references alive through stop and a later capture.
+    // An inherited child waits on its private stdin, independently of either
+    // captured stream and of the PTY harness's control channel.
+    let held_stdout = mode
+        .0
+        .then(|| os_pipe::dup_stdout().expect("retain captured stdout"));
+    let held_stderr = mode
+        .1
+        .then(|| os_pipe::dup_stderr().expect("retain captured stderr"));
+    let mut child = (scenario == "inherited_writers").then(|| {
+        Command::new("python3")
+            .args([
+                "-c",
+                "import sys; print('PTY_INHERITED_WRITER_READY', flush=True); sys.stdin.buffer.read(1)",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn child retaining captured standard streams")
+    });
+    checkpoint("RETAINED_READY", None);
+    live.stop()
+        .expect("stop must not wait for retained writer EOF");
+    assert_capture((false, false));
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        std::fs::read_dir("/proc/self/task").unwrap().count(),
+        baseline_threads,
+        "stop detached a reader or pump instead of retiring its workers"
+    );
+    if let Some(child) = &mut child {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the inherited writer must still be alive when stop returns"
+        );
+    }
+    checkpoint("RETAINED_STOPPED", None);
+
+    let successor = Live::with_options(successor_console, live_options(true, true))
+        .renderable(Text::new("RETAINED_SUCCESSOR_FRAME"));
+    successor
+        .start(true)
+        .expect("retired readers release capture ownership");
+    assert_capture((true, true));
+    successor.stop().expect("stop successor capture");
+    assert_capture((false, false));
+
+    drop((held_stdout, held_stderr));
+    if let Some(mut child) = child {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"x")
+            .expect("release child after both capture sessions stop");
+        assert!(child.wait().expect("reap inherited writer child").success());
+    }
+    checkpoint("RETAINED_SUCCESSOR_STOPPED", None);
+}
+
+fn run_pending_output_child() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let callbacks = AtomicUsize::new(0);
+    let live = Live::with_options(
+        test_console(),
+        LiveOptions {
+            screen: false,
+            ..live_options(true, true)
+        },
+    )
+    .get_renderable(move || {
+        if callbacks.fetch_add(1, Ordering::SeqCst) == 0 {
+            paused_tx.send(()).expect("report paused pump callback");
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .expect("release pending-output callback");
+        }
+        Box::new(Text::new("PENDING_OUTPUT_FRAME"))
+    });
+    live.start(false).expect("start without invoking callback");
+    write_capture(true, b"PTY_PENDING_PRIME\n");
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pump paused before pending data was written");
+    for index in 0..512 {
+        write_capture(true, format!("PTY_PENDING_OUT_{index:04}\n").as_bytes());
+        write_capture(false, format!("PTY_PENDING_ERR_{index:04}\n").as_bytes());
+    }
+    write_capture(true, "PTY_PENDING_OUT_TAIL_界".as_bytes());
+    write_capture(false, "PTY_PENDING_ERR_TAIL_😀".as_bytes());
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let stopping = live.clone();
+    let stopper = std::thread::spawn(move || {
+        done_tx.send(stopping.stop()).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        assert!(Instant::now() < deadline, "stop did not restore stdio");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "stop returned before the paused pump and pending output finished"
+    );
+    release_tx.send(()).expect("let pending output drain");
+    done_rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("pending-output stop completes")
+        .expect("pending-output stop succeeds");
+    stopper.join().unwrap();
+    assert_capture((false, false));
+    checkpoint("PENDING_STOPPED", None);
 }
 
 const PTY_DRIVER: &str = r#"
@@ -608,6 +752,25 @@ def run_case(scenario):
             assert transcript.count(b'PTY_LOCK_BUFFERED_TAIL\r\n') == 1, (
                 f'{scenario}: buffered standard output was lost or duplicated'
             )
+        elif scenario.startswith('retained_') or scenario == 'inherited_writers':
+            if scenario == 'inherited_writers':
+                read_until(b'PTY_INHERITED_WRITER_READY\r\n')
+            checkpoint('RETAINED_READY', (1, 0, 1, 0))
+            checkpoint('RETAINED_STOPPED', (1, 1, 1, 1))
+            checkpoint('RETAINED_SUCCESSOR_STOPPED', (2, 2, 2, 2))
+        elif scenario == 'pending_output':
+            checkpoint('PENDING_STOPPED', (1, 1, 0, 0))
+            for stream in ('OUT', 'ERR'):
+                for index in range(512):
+                    marker = f'PTY_PENDING_{stream}_{index:04}\r\n'.encode()
+                    assert transcript.count(marker) == 1, (
+                        f'{scenario}: lost or duplicated pending output {marker!r}'
+                    )
+            for marker in ('PTY_PENDING_PRIME', 'PTY_PENDING_OUT_TAIL_界',
+                           'PTY_PENDING_ERR_TAIL_😀'):
+                assert transcript.count((marker + '\r\n').encode()) == 1, (
+                    f'{scenario}: lost or duplicated complete line or Unicode tail {marker!r}'
+                )
         elif scenario == 'pump_self_stop':
             checkpoint('PUMP_PAUSED', (1, 1, 1, 1))
             read_until(b'PTY_SELF_STOP_LINE\r\n')
@@ -1025,6 +1188,18 @@ fn run_lock_order_child(scenario: &str) {
 }
 
 #[test]
+fn live_stdio_shutdown_retires_readers_with_retained_writers() {
+    if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
+        run_retained_writer_child(&scenario);
+    } else {
+        run_pty_harness(
+            "live_stdio_shutdown_retires_readers_with_retained_writers",
+            "retained_stdout retained_stderr retained_both inherited_writers",
+        );
+    }
+}
+
+#[test]
 fn live_stdio_stop_does_not_invert_standard_stream_locks() {
     if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
         run_lock_order_child(&scenario);
@@ -1032,6 +1207,18 @@ fn live_stdio_stop_does_not_invert_standard_stream_locks() {
         run_pty_harness(
             "live_stdio_stop_does_not_invert_standard_stream_locks",
             "lock_stdout_console lock_stdout_live lock_stderr_live",
+        );
+    }
+}
+
+#[test]
+fn live_stdio_shutdown_drains_pending_output_and_unicode_tails() {
+    if std::env::var_os(CHILD_SCENARIO).is_some() {
+        run_pending_output_child();
+    } else {
+        run_pty_harness(
+            "live_stdio_shutdown_drains_pending_output_and_unicode_tails",
+            "pending_output",
         );
     }
 }
