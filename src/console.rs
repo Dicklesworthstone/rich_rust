@@ -849,9 +849,20 @@ impl Console {
         if control_codes.is_empty() {
             return Ok(());
         }
-        let segment = Segment::control(control_codes);
+        self.write_terminal_control(Segment::control(control_codes))
+    }
+
+    fn write_terminal_control(&self, segment: Segment<'static>) -> io::Result<()> {
+        if !self.is_interactive() {
+            return Ok(());
+        }
+        let Some(segments) = self.capture_or_output(vec![segment]) else {
+            return Ok(());
+        };
+        // Lifecycle controls must not invoke user render hooks. A captured
+        // control also must not change the physical alternate-screen session.
         let mut file = lock_recover(&self.file);
-        self.write_segments_raw(&mut *file, &[segment], true)
+        self.write_segments_raw(&mut *file, &segments, true)
     }
 
     pub(crate) fn screen_session(&self) -> io::Result<usize> {
@@ -886,7 +897,9 @@ impl Console {
         std::mem::replace(&mut *lock_recover(&self.file), writer)
     }
 
-    /// Show or hide the cursor.
+    /// Show or hide the cursor on an interactive terminal.
+    ///
+    /// Scoped captures receive the command without changing the output device.
     pub fn show_cursor(&self, show: bool) -> io::Result<()> {
         let control = if show {
             ControlCode::new(ControlType::ShowCursor)
@@ -896,7 +909,9 @@ impl Console {
         self.write_control_codes(vec![control])
     }
 
-    /// Enable or disable the alternate screen buffer.
+    /// Enable or disable the alternate screen buffer on an interactive terminal.
+    ///
+    /// Capturing this command does not change the physical screen session.
     pub fn set_alt_screen(&self, enable: bool) -> io::Result<()> {
         let control = if enable {
             ControlCode::new(ControlType::EnableAltScreen)
@@ -1516,7 +1531,14 @@ impl Console {
         &self,
         segments: Vec<Segment<'static>>,
     ) -> io::Result<()> {
-        let output = CAPTURES.with_borrow_mut(|stack| {
+        match self.capture_or_output(segments) {
+            Some(segments) => self.write_display_segments(segments),
+            None => Ok(()),
+        }
+    }
+
+    fn capture_or_output(&self, segments: Vec<Segment<'static>>) -> Option<Vec<Segment<'static>>> {
+        CAPTURES.with_borrow_mut(|stack| {
             if let Some(frame) = stack
                 .iter_mut()
                 .rev()
@@ -1527,11 +1549,7 @@ impl Console {
             } else {
                 Some(segments)
             }
-        });
-        match output {
-            Some(segments) => self.write_display_segments(segments),
-            None => Ok(()),
-        }
+        })
     }
 
     fn write_display_segments(&self, segments: Vec<Segment<'static>>) -> io::Result<()> {
@@ -1600,7 +1618,11 @@ impl Console {
 
         for segment in segments {
             if segment.is_control() {
-                self.write_control_segment(writer, segment, console_output)?;
+                // A forced color system can still style redirected output;
+                // cursor and screen commands require terminal capabilities.
+                if self.is_terminal() {
+                    self.write_control_segment(writer, segment, console_output)?;
+                }
                 continue;
             }
 
@@ -1739,28 +1761,31 @@ impl Console {
         let _ = self.write_rendered_segments(rule.style(self.get_style("rule.line")).render(width));
     }
 
-    /// Clear the screen.
+    /// Clear the screen on an interactive terminal.
     pub fn clear(&self) {
-        let mut file = lock_recover(&self.file);
-        let _ = terminal::control::clear_screen(&mut *file);
+        let _ = self.write_control_codes(vec![ControlCode::new(ControlType::Clear)]);
     }
 
-    /// Clear the current line.
+    /// Clear the current line on an interactive terminal.
     pub fn clear_line(&self) {
-        let mut file = lock_recover(&self.file);
-        let _ = terminal::control::clear_line(&mut *file);
+        let _ = self.write_control_codes(vec![ControlCode::with_params_vec(
+            ControlType::EraseInLine,
+            vec![2],
+        )]);
     }
 
-    /// Set the terminal title.
+    /// Set the title on an interactive terminal, removing control characters.
     pub fn set_title(&self, title: &str) {
-        let mut file = lock_recover(&self.file);
-        let _ = terminal::control::set_title(&mut *file, title);
+        let _ = self.write_terminal_control(Segment {
+            text: title.to_owned().into(),
+            style: None,
+            control: Some(vec![ControlCode::new(ControlType::SetWindowTitle)]),
+        });
     }
 
-    /// Ring the terminal bell.
+    /// Ring the bell on an interactive terminal.
     pub fn bell(&self) {
-        let mut file = lock_recover(&self.file);
-        let _ = terminal::control::bell(&mut *file);
+        let _ = self.write_control_codes(vec![ControlCode::new(ControlType::Bell)]);
     }
 
     /// Print text without parsing markup.
@@ -2564,11 +2589,19 @@ impl Drop for ThemeGuard<'_> {
     }
 }
 
+#[derive(Debug, Default)]
+enum ColorSystemSetting {
+    #[default]
+    Auto,
+    Disabled,
+    Explicit(ColorSystem),
+}
+
 /// Builder for creating a Console with custom settings.
 #[derive(Default)]
 pub struct ConsoleBuilder {
     record: bool,
-    color_system: Option<ColorSystem>,
+    color_system: ColorSystemSetting,
     force_terminal: Option<bool>,
     tab_size: Option<usize>,
     markup: Option<bool>,
@@ -2613,17 +2646,21 @@ impl ConsoleBuilder {
         self
     }
 
-    /// Set the color system.
+    /// Set an explicit color system, overriding detection and prior `no_color` calls.
     #[must_use]
     pub fn color_system(mut self, system: ColorSystem) -> Self {
-        self.color_system = Some(system);
+        self.color_system = ColorSystemSetting::Explicit(system);
         self
     }
 
-    /// Disable colors.
+    /// Disable ANSI styling, including colors, attributes, and hyperlinks.
+    ///
+    /// This overrides color detection and earlier [`Self::color_system`] calls.
+    /// A later `color_system` call re-enables styling. Terminal control commands
+    /// remain governed by terminal capabilities, independently of styling.
     #[must_use]
     pub fn no_color(mut self) -> Self {
-        self.color_system = None;
+        self.color_system = ColorSystemSetting::Disabled;
         self
     }
 
@@ -2710,18 +2747,19 @@ impl ConsoleBuilder {
         let mut console = Console::new();
         *console.record.get_mut() = self.record;
 
-        if let Some(cs) = self.color_system {
-            console.color_system = Some(cs);
-        }
-        if let Some(ft) = self.force_terminal {
-            console.force_terminal = Some(ft);
-            if console.color_system.is_none() {
-                console.detected_color_system = if ft {
-                    terminal::detect_color_system_forced(true)
-                } else {
-                    None
-                };
+        console.force_terminal = self.force_terminal;
+        match self.color_system {
+            ColorSystemSetting::Auto => {
+                if let Some(ft) = self.force_terminal {
+                    console.detected_color_system = if ft {
+                        terminal::detect_color_system_forced(true)
+                    } else {
+                        None
+                    };
+                }
             }
+            ColorSystemSetting::Disabled => console.detected_color_system = None,
+            ColorSystemSetting::Explicit(system) => console.color_system = Some(system),
         }
         if let Some(ts) = self.tab_size {
             console.tab_size = ts;
@@ -3387,8 +3425,8 @@ mod tests {
 
     #[test]
     fn test_console_builder_no_color() {
-        let console = Console::builder().no_color().build();
-        assert_eq!(console.color_system, None);
+        let console = Console::builder().no_color().force_terminal(true).build();
+        assert_eq!(console.color_system(), None);
     }
 
     #[test]

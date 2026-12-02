@@ -1080,7 +1080,7 @@ struct Console {
 ```rust
 fn detect_color_system() -> Option<ColorSystem> {
     // Check NO_COLOR env var (https://no-color.org/)
-    if std::env::var("NO_COLOR").is_ok() {
+    if std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty()) {
         return None;
     }
 
@@ -1105,6 +1105,21 @@ fn detect_color_system() -> Option<ColorSystem> {
     Some(ColorSystem::STANDARD)
 }
 ```
+
+The Rust Console builder distinguishes automatic color detection, explicit
+disabled styling, and an explicit color system. `no_color()` disables ANSI
+colors, attributes, and hyperlinks; it does not change terminal status.
+The last explicit `no_color()` or `color_system(...)` choice wins, regardless
+of `force_terminal(...)` call ordering. Automatic detection respects a nonempty
+`NO_COLOR`; explicit color systems retain precedence over detection.
+
+Structured control segments are encoded only for terminal Consoles. Built-in
+clear, clear-line, title, bell, cursor, and alternate-screen helpers additionally
+require an interactive (non-dumb) terminal. They share scoped capture and
+recording behavior with formatted output, while bypassing user render hooks.
+Title output strips control characters. Captured screen commands do not update
+the physical alternate-screen generation; raw `terminal::control` writer
+functions still emit their commands unconditionally.
 
 ### 7.5 Rendering Pipeline
 

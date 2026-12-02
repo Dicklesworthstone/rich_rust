@@ -503,6 +503,21 @@ Style::new()
 | 256-color | 256 | Most modern terminals |
 | Truecolor | 16M | iTerm2, Windows Terminal, etc. |
 
+`Console::builder().no_color()` explicitly disables ANSI styling, including
+attributes and hyperlinks, even when terminal detection or
+`force_terminal(true)` would otherwise enable it. A later
+`color_system(...)` call re-enables styling; the last explicit color choice
+wins. Automatic detection respects a nonempty `NO_COLOR` environment variable.
+An explicit color system overrides automatic detection.
+
+Terminal controls follow the Console's terminal capabilities independently of
+color. Nonterminal output omits structured cursor and screen commands. Built-in
+clear, title, bell, cursor, and alternate-screen helpers also omit commands on
+dumb terminals. The helpers participate in scoped capture and recording;
+capturing an alternate-screen command does not change the physical screen.
+Use the raw `terminal::control` writer functions when unconditional control
+sequences are required.
+
 ### Box Styles
 
 ```rust

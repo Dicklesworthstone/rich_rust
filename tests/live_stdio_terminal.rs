@@ -689,10 +689,14 @@ def run_case(scenario):
             if scenario == 'nested':
                 checkpoint('OWNER_RETIRED', (1, 0, 1, 0))
             checkpoint('OWNER_STOPPED', (1, 1, 1, 1))
-            # Explicit screen/cursor controls are emitted even when this
-            # Console cached nonterminal capabilities before its retry.
-            checkpoint('CONTENDER_READY', (2, 1, 2, 1))
-            checkpoint('CONTENDER_STOPPED', (2, 2, 2, 2))
+            if scenario == 'fresh_console':
+                # This Console cached nonterminal capabilities while stdout was
+                # redirected, so retrying capture must not emit screen controls.
+                checkpoint('CONTENDER_READY', (1, 1, 1, 1))
+                checkpoint('CONTENDER_STOPPED', (1, 1, 1, 1))
+            else:
+                checkpoint('CONTENDER_READY', (2, 1, 2, 1))
+                checkpoint('CONTENDER_STOPPED', (2, 2, 2, 2))
         status = wait_for_exit()
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
             f'{scenario}: child failed; terminal transcript={bytes(transcript)!r}'

@@ -1588,7 +1588,7 @@ fn regression_console_control_segments_emit_sequences() {
         inner: Arc::clone(&buffer),
     });
 
-    let console = Console::builder().file(writer).build();
+    let console = Console::builder().force_terminal(true).file(writer).build();
 
     let segments = vec![
         Segment::control(vec![ControlCode::new(ControlType::Bell)]),
@@ -1652,7 +1652,7 @@ fn regression_console_control_set_window_title() {
         inner: Arc::clone(&buffer),
     });
 
-    let console = Console::builder().file(writer).build();
+    let console = Console::builder().force_terminal(true).file(writer).build();
 
     let segment = Segment {
         text: "rich_rust".to_string().into(),
@@ -1668,6 +1668,354 @@ fn regression_console_control_set_window_title() {
     assert_eq!(output, expected, "Window title OSC sequence should match");
 
     tracing::info!("Regression test PASSED: set window title control");
+}
+
+/// Run environment-sensitive output checks in fresh processes so TERM changes
+/// cannot race with other tests or require unsafe environment mutation.
+#[test]
+fn regression_console_control_output_policy() {
+    for (case, term) in [
+        ("pipe", "xterm-256color"),
+        ("terminal", "xterm-256color"),
+        ("dumb", "dumb"),
+        ("unknown", "unknown"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "regression_console_control_output_policy_child",
+                "--nocapture",
+            ])
+            .env("RICH_RUST_CONTROL_POLICY_CASE", case)
+            .env("TERM", term)
+            .env_remove("NO_COLOR")
+            .output()
+            .expect("run control-policy regression child");
+        assert!(
+            output.status.success(),
+            "control policy {case} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("CONTROL_POLICY_OK:{case}")),
+            "control policy child did not run to completion",
+        );
+    }
+}
+
+#[test]
+fn regression_console_control_output_policy_child() {
+    let Ok(case) = std::env::var("RICH_RUST_CONTROL_POLICY_CASE") else {
+        return;
+    };
+    assert!(matches!(
+        case.as_str(),
+        "pipe" | "terminal" | "dumb" | "unknown"
+    ));
+    let terminal = case != "pipe";
+    let interactive = case == "terminal";
+
+    #[derive(Clone)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn emit_helpers(console: &Console) {
+        console.clear();
+        console.clear_line();
+        console.set_title("rich_rust \x1b[31mλ\x07\n");
+        console.bell();
+        console.show_cursor(false).unwrap();
+        console.show_cursor(true).unwrap();
+        console.set_alt_screen(true).unwrap();
+        console.set_alt_screen(false).unwrap();
+    }
+
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let take_output = || String::from_utf8(std::mem::take(&mut *buffer.lock().unwrap())).unwrap();
+    let console = Console::builder()
+        .force_terminal(terminal)
+        .color_system(ColorSystem::TrueColor)
+        .highlight(false)
+        .width(10)
+        .height(1)
+        .record(true)
+        .file(Box::new(SharedBuffer(Arc::clone(&buffer))))
+        .build();
+    assert_eq!(console.is_terminal(), terminal);
+    assert_eq!(console.is_interactive(), interactive);
+
+    let helper_output = if interactive {
+        concat!(
+            "\x1b[2J\x1b[2K\x1b]0;rich_rust [31mλ\x07\x07",
+            "\x1b[?25l\x1b[?25h\x1b[?1049h\x1b[?1049l",
+        )
+    } else {
+        ""
+    };
+    assert_eq!(console.capture(emit_helpers), helper_output);
+    assert!(
+        take_output().is_empty(),
+        "captured helpers reached the device"
+    );
+    assert!(
+        console.end_capture().is_empty(),
+        "scoped captures were recorded"
+    );
+
+    let captured_segments = console.capture_segments(emit_helpers);
+    assert_eq!(captured_segments.len(), if interactive { 8 } else { 0 });
+    assert!(captured_segments.iter().all(Segment::is_control));
+    assert!(take_output().is_empty());
+
+    console.begin_capture();
+    emit_helpers(&console);
+    assert_eq!(take_output(), helper_output);
+    let recorded = console.end_capture();
+    assert_eq!(recorded.len(), if interactive { 8 } else { 0 });
+    assert!(recorded.iter().all(Segment::is_control));
+
+    // Captured screen transitions must leave the physical session untouched.
+    let layout = rich_rust::renderables::Layout::from_renderable(Text::new("pane")).name("pane");
+    let captured_enable = console.capture(|c| c.set_alt_screen(true).unwrap());
+    assert_eq!(
+        captured_enable,
+        if interactive { "\x1b[?1049h" } else { "" }
+    );
+    assert_eq!(
+        layout.refresh_screen(&console, "pane").unwrap_err().kind(),
+        io::ErrorKind::Unsupported,
+    );
+    assert!(take_output().is_empty());
+    if interactive {
+        console.set_alt_screen(true).unwrap();
+        assert_eq!(take_output(), "\x1b[?1049h");
+        assert_eq!(
+            console.capture(|c| c.set_alt_screen(false).unwrap()),
+            "\x1b[?1049l",
+        );
+        assert!(take_output().is_empty());
+        layout.refresh_screen(&console, "pane").unwrap();
+        assert!(take_output().contains("pane"));
+        console.set_alt_screen(false).unwrap();
+        assert_eq!(take_output(), "\x1b[?1049l");
+        assert_eq!(
+            layout.refresh_screen(&console, "pane").unwrap_err().kind(),
+            io::ErrorKind::Unsupported,
+        );
+    }
+
+    // Explicitly forced ANSI colors and hyperlinks are independent of the
+    // structured control policy, including when output is nonterminal.
+    let styled = Segment::styled(
+        "styled",
+        Style::new()
+            .bold()
+            .link("https://example.org/control-policy"),
+    );
+    let mut styled_bytes = Vec::new();
+    console
+        .print_segments_to(&mut styled_bytes, std::slice::from_ref(&styled))
+        .unwrap();
+    let styled_output = String::from_utf8(styled_bytes).unwrap();
+    assert!(styled_output.contains("\x1b[1m"));
+    assert!(styled_output.contains("\x1b]8;"));
+    assert!(styled_output.contains("https://example.org/control-policy"));
+
+    let segments = vec![
+        Segment::plain("before"),
+        Segment::control(vec![
+            ControlCode::new(ControlType::Bell),
+            ControlCode::new(ControlType::Home),
+            ControlCode::new(ControlType::EnableAltScreen),
+            ControlCode::new(ControlType::DisableAltScreen),
+            ControlCode::with_params_vec(ControlType::CursorUp, vec![2]),
+        ]),
+        Segment {
+            text: "title".into(),
+            style: None,
+            control: Some(vec![ControlCode::new(ControlType::SetWindowTitle)]),
+        },
+        styled,
+        Segment::plain("after"),
+    ];
+    // Python Rich 13.9.4 filters controls at encoding for nonterminals. Its
+    // dumb-terminal guard applies to helpers, not explicitly printed controls.
+    let control_output = if terminal {
+        "\x07\x1b[H\x1b[?1049h\x1b[?1049l\x1b[2A\x1b]0;title\x07"
+    } else {
+        ""
+    };
+    let expected = format!("before{control_output}{styled_output}after");
+    let mut explicit = Vec::new();
+    console.print_segments_to(&mut explicit, &segments).unwrap();
+    assert_eq!(String::from_utf8(explicit).unwrap(), expected);
+    assert_eq!(console.capture(|c| c.print_segments(&segments)), expected);
+    assert!(take_output().is_empty());
+    console.print_segments(&segments);
+    assert_eq!(take_output(), expected);
+
+    // The explicit low-level writer API remains an escape hatch in every mode.
+    let mut raw = Vec::new();
+    rich_rust::terminal::control::bell(&mut raw).unwrap();
+    assert_eq!(raw, b"\x07");
+    println!("CONTROL_POLICY_OK:{case}");
+}
+
+#[test]
+fn regression_console_color_output_policy() {
+    for (case, no_color) in [
+        ("auto", None),
+        ("env_no_color", Some("1")),
+        ("empty_no_color", Some("")),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "regression_console_color_output_policy_child",
+                "--nocapture",
+            ])
+            .env("RICH_RUST_COLOR_POLICY_CASE", case)
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("FORCE_COLOR", "1")
+            .env_remove("NO_COLOR");
+        if let Some(value) = no_color {
+            child.env("NO_COLOR", value);
+        }
+        let output = child.output().expect("run color-policy regression child");
+        assert!(
+            output.status.success(),
+            "color policy {case} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("COLOR_POLICY_OK:{case}")),
+            "color policy child did not run to completion",
+        );
+    }
+}
+
+#[test]
+fn regression_console_color_output_policy_child() {
+    let Ok(case) = std::env::var("RICH_RUST_COLOR_POLICY_CASE") else {
+        return;
+    };
+    assert!(matches!(
+        case.as_str(),
+        "auto" | "env_no_color" | "empty_no_color"
+    ));
+
+    let builder = || {
+        Console::builder()
+            .width(40)
+            .highlight(false)
+            .file(Box::new(io::sink()))
+    };
+    let styled = Segment::styled(
+        "visible",
+        Style::parse("bold red")
+            .unwrap()
+            .link("https://example.org/color-policy"),
+    );
+    let assert_output = |console: Console, expected_system: Option<ColorSystem>| {
+        assert_eq!(console.color_system(), expected_system);
+        assert_eq!(console.is_color_enabled(), expected_system.is_some());
+        let mut output = Vec::new();
+        console
+            .print_segments_to(&mut output, std::slice::from_ref(&styled))
+            .unwrap();
+        if expected_system.is_some() {
+            let ansi = String::from_utf8(output.clone()).unwrap();
+            assert!(
+                ansi.contains("\x1b["),
+                "explicit colors lost their SGR codes"
+            );
+            assert!(ansi.contains("\x1b]8;"), "hyperlink formatting was lost");
+            assert!(ansi.contains("visible"));
+        } else {
+            assert_eq!(output, b"visible", "disabled styling leaked ANSI bytes");
+        }
+        assert_eq!(
+            console
+                .capture(|c| c.print_segments(std::slice::from_ref(&styled)))
+                .as_bytes(),
+            output,
+        );
+    };
+
+    // FORCE_COLOR exercises the default detection path even though the test
+    // harness itself writes to a pipe. NO_COLOR affects auto detection only;
+    // an explicit color system still overrides it, as documented by the API.
+    let auto_system = if case == "env_no_color" {
+        None
+    } else {
+        Some(ColorSystem::TrueColor)
+    };
+    assert!(builder().build().is_terminal());
+    assert_output(builder().build(), auto_system);
+    assert_output(builder().force_terminal(true).build(), auto_system);
+    assert_output(builder().force_terminal(false).build(), None);
+
+    for console in [
+        builder().no_color().build(),
+        builder().no_color().force_terminal(true).build(),
+        builder().force_terminal(true).no_color().build(),
+        builder()
+            .color_system(ColorSystem::TrueColor)
+            .no_color()
+            .force_terminal(true)
+            .build(),
+        builder()
+            .force_terminal(true)
+            .color_system(ColorSystem::Standard)
+            .no_color()
+            .build(),
+    ] {
+        assert!(
+            console.is_terminal(),
+            "no_color must not change terminal status"
+        );
+        assert_output(console, None);
+    }
+
+    for terminal in [false, true] {
+        assert_output(
+            builder()
+                .no_color()
+                .force_terminal(terminal)
+                .color_system(ColorSystem::Standard)
+                .build(),
+            Some(ColorSystem::Standard),
+        );
+        assert_output(
+            builder()
+                .color_system(ColorSystem::TrueColor)
+                .force_terminal(terminal)
+                .build(),
+            Some(ColorSystem::TrueColor),
+        );
+    }
+
+    let console = builder().no_color().force_terminal(true).build();
+    assert_eq!(
+        console.capture(|c| c.show_cursor(false).unwrap()),
+        "\x1b[?25l",
+        "disabling styling must not disable terminal control helpers",
+    );
+    println!("COLOR_POLICY_OK:{case}");
 }
 
 /// Regression test: Verify that render_ansi handles link+attributes correctly
