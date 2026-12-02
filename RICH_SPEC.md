@@ -3088,6 +3088,11 @@ extra lease reference before initial user rendering so a callback can stop and
 restart the session. Actual descriptor checks also handle Consoles constructed
 while the previous owner redirected stdout to a pipe. Cached rendering
 capabilities remain unchanged. No capture is installed for nonterminal stdout.
+Unix overrides save their original descriptors in owned, close-on-exec Files.
+Installation and restoration flush buffered Rust output while holding the
+corresponding standard-stream lock. Restoration reinstates the original
+descriptor flags and drops the saved File; capture cycles do not retain those
+copies. The non-Unix override implementation remains platform-specific.
 The pump itself retains a lease reference through its final output. When a pump
 callback stops its own session, teardown skips joining that calling thread;
 capture remains reserved until the callback, queued output, and tail flushes

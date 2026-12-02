@@ -85,6 +85,11 @@ and callback stop/restart. Each checkpoint writes a complete marker in one call
 to isolate ownership from arbitrary read-chunk framing. These cases do not claim
 that immediate stop drains all bytes still queued in the underlying pipes.
 
+An additional Linux PTY regression checks `/proc/self/fd` after each of 18
+stdout-only, stderr-only, and combined capture cycles. Every stopped cycle must
+return to the original descriptor count and restore both terminal streams. This
+targets saved descriptor ownership independently of the reader shutdown policy.
+
 Three further PTY scenarios reproduce arbitrary read-chunk framing, cross-stream
 Unicode corruption, and invalid UTF-8 blocking later output. They coordinate
 short writes and redraw checkpoints to check complete lines, CRLF normalization,

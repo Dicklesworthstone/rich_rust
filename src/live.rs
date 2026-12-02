@@ -21,7 +21,10 @@ use crate::sync::{lock_recover, read_recover, write_recover};
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
 use os_pipe::PipeReader;
-use stdio_override::{StderrOverride, StdoutOverride};
+
+mod stdio;
+
+use stdio::{StderrOverride, StdoutOverride};
 
 /// Vertical overflow handling for Live renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

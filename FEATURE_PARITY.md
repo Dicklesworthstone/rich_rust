@@ -237,6 +237,10 @@ Python Rich conformance fixture harness (51 cases).
 | Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` renders time, level, message, and linked source columns through the active console. Wrapped messages retain their column; narrow consoles stack fields when needed. Semantic themes and configurable message highlighters apply per record. Reference regressions include Python Rich 13.9.4 output at three widths, Unicode timestamps, links, hooks, and optional tracing. `RichTracingLayer` includes root-to-leaf span context, updated fields, and explicit parents. With rich tracebacks enabled, typed ERROR event fields retain their real bounded source chains and field names. The message and reports share one print transaction. Regressions cover cross-thread spans, multiple layers, literal fields/quotes, one highlighter invocation, multiple errors, source cycles, filtering, and complete-record hooks. |
 
 Captured stdout/stderr use independent line buffers and ANSI decoder state.
+Unix override guards own their saved terminal descriptors and close them after
+restoration, including failed installation cleanup. Saved copies are
+close-on-exec. A Linux real-PTY regression compares descriptor counts across
+18 stdout-only, stderr-only, and combined capture cycles.
 Partial reads preserve line boundaries and split Unicode; malformed UTF-8 is
 replaced within its own line so later output continues. Three additional real-PTY
 regressions exercise fragmented lines, interleaved Unicode tails, and invalid

@@ -807,6 +807,10 @@ Ownership is retained through failed setup, terminal restoration, and thread
 retirement. Redirection checks the current stdout descriptor, so a Console
 created during capture can retry after the original terminal is restored.
 
+On Unix, each capture owns its saved terminal descriptors and closes them after
+restoring stdout/stderr. Repeated capture cycles therefore do not accumulate
+saved handles, and those private copies are not inherited by child processes.
+
 Captured stdout and stderr are buffered by line, with separate Unicode and ANSI
 state for each stream. Partial reads do not add newlines or mix fragments from
 different streams. Invalid UTF-8 becomes replacement characters within its own

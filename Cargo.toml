@@ -37,9 +37,6 @@ smallvec = "1.13"
 # Cross-platform OS pipes (used for Live stdout/stderr redirection)
 os_pipe = "1.2.3"
 
-# Cross-platform stdin/stdout/stderr override guards (used by Live redirection)
-stdio-override = "0.2.0"
-
 # Logging integration (std feature required for set_boxed_logger)
 log = { version = "0.4", features = ["std"] }
 
@@ -75,6 +72,14 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 
 # Backtrace capture for automatic traceback rendering
 backtrace = { version = "0.3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# Safe descriptor ownership, stdio replacement, and cancellable Live pipe reads.
+rustix = { version = "1.1.6", features = ["event", "stdio"] }
+
+[target.'cfg(not(unix))'.dependencies]
+# Preserve the platform-specific standard-handle implementation on Windows.
+stdio-override = "0.2.0"
 
 [dev-dependencies]
 criterion = "0.8"

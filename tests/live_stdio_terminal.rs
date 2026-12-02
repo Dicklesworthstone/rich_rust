@@ -435,6 +435,38 @@ fn run_self_stop_child() {
     checkpoint("PUMP_SUCCESSOR_STOPPED", None);
 }
 
+#[cfg(target_os = "linux")]
+fn run_descriptor_cycles_child() {
+    fn descriptor_count() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("inspect this isolated child's descriptors")
+            .count()
+    }
+
+    let console = test_console();
+    let baseline = descriptor_count();
+    checkpoint("DESCRIPTORS_BASELINE", None);
+    for cycle in 0..18 {
+        let mode = match cycle % 3 {
+            0 => (true, false),
+            1 => (false, true),
+            _ => (true, true),
+        };
+        let live = Live::with_options(Arc::clone(&console), live_options(mode.0, mode.1))
+            .renderable(Text::new("DESCRIPTOR_CYCLE_FRAME"));
+        live.start(true).expect("start repeated capture");
+        assert_capture(mode);
+        live.stop().expect("stop repeated capture");
+        assert_capture((false, false));
+        assert_eq!(
+            descriptor_count(),
+            baseline,
+            "capture cycle {cycle} leaked saved terminal or pipe descriptors"
+        );
+    }
+    checkpoint("DESCRIPTORS_STOPPED", None);
+}
+
 const PTY_DRIVER: &str = r#"
 import errno
 import os
@@ -528,7 +560,10 @@ def run_case(scenario):
             collect(0.05)
 
     try:
-        if scenario == 'pump_self_stop':
+        if scenario == 'descriptor_cycles':
+            checkpoint('DESCRIPTORS_BASELINE', (0, 0, 0, 0))
+            checkpoint('DESCRIPTORS_STOPPED', (18, 18, 18, 18))
+        elif scenario == 'pump_self_stop':
             checkpoint('PUMP_PAUSED', (1, 1, 1, 1))
             read_until(b'PTY_SELF_STOP_LINE\r\n')
             read_until(b'PTY_SELF_STOP_TAIL\r\n')
@@ -696,6 +731,19 @@ fn live_stdio_self_stop_retains_ownership_until_pump_finishes() {
         run_pty_harness(
             "live_stdio_self_stop_retains_ownership_until_pump_finishes",
             "pump_self_stop",
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_stdio_repeated_cycles_release_descriptors() {
+    if std::env::var_os(CHILD_SCENARIO).is_some() {
+        run_descriptor_cycles_child();
+    } else {
+        run_pty_harness(
+            "live_stdio_repeated_cycles_release_descriptors",
+            "descriptor_cycles",
         );
     }
 }
