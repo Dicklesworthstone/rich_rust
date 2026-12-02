@@ -602,6 +602,12 @@ def run_case(scenario):
         elif scenario == 'descriptor_rollback':
             # One warmup and three failed initial renders.
             checkpoint('DESCRIPTORS_ROLLBACK', (4, 4, 4, 4))
+        elif scenario.startswith('lock_'):
+            read_until(b'PTY_LOCK_OPERATION_COMPLETE\r\n')
+            checkpoint('LOCK_ORDER_STOPPED', (1, 1, 0, 0))
+            assert transcript.count(b'PTY_LOCK_BUFFERED_TAIL\r\n') == 1, (
+                f'{scenario}: buffered standard output was lost or duplicated'
+            )
         elif scenario == 'pump_self_stop':
             checkpoint('PUMP_PAUSED', (1, 1, 1, 1))
             read_until(b'PTY_SELF_STOP_LINE\r\n')
@@ -936,6 +942,96 @@ fn live_stdio_shutdown_drains_and_releases_readers() {
         run_pty_harness(
             "live_stdio_shutdown_drains_and_releases_readers",
             "shutdown_duplicate shutdown_inherited",
+        );
+    }
+}
+
+fn run_lock_order_child(scenario: &str) {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn exercise_locked_stream(
+        mut stream: impl Write,
+        console: Arc<Console>,
+        live: Live,
+        rendered: mpsc::Receiver<()>,
+        print: bool,
+    ) {
+        // Stdout retains this unterminated text in its Rust line buffer.
+        // Stderr delivers it to the capture pipe's independent partial line.
+        stream.write_all(b"PTY_LOCK_BUFFERED_TAIL").unwrap();
+        let stopping = live.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            done_tx.send(stopping.stop()).unwrap();
+        });
+        rendered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop must reach its final renderer");
+        // The stopper has retired its registration and must wait for our
+        // standard-stream lock before it can flush. While waiting it must not
+        // retain either the override mutex or the Live transition mutex.
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        if print {
+            console.print_plain("PTY_LOCK_OPERATION_COMPLETE");
+        } else {
+            live.stop()
+                .expect("a retired handle remains stoppable while its stream is locked");
+            console.print_plain("PTY_LOCK_OPERATION_COMPLETE");
+        }
+        drop(stream);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop must finish after the standard-stream lock is released")
+            .expect("captured stdio restoration succeeds");
+        stopper.join().unwrap();
+        assert_capture((false, false));
+        checkpoint("LOCK_ORDER_STOPPED", None);
+    }
+
+    let console = test_console();
+    let (rendered_tx, rendered_rx) = mpsc::channel();
+    let calls = AtomicUsize::new(0);
+    let live = Live::with_options(
+        Arc::clone(&console),
+        LiveOptions {
+            screen: false,
+            ..live_options(true, true)
+        },
+    )
+    .get_renderable(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            rendered_tx.send(()).unwrap();
+        }
+        Box::new(Text::new("LOCK_ORDER_FRAME"))
+    });
+    live.start(false).expect("start lock-order capture");
+    match scenario {
+        "lock_stdout_console" | "lock_stdout_live" => exercise_locked_stream(
+            io::stdout().lock(),
+            console,
+            live,
+            rendered_rx,
+            scenario == "lock_stdout_console",
+        ),
+        "lock_stderr_live" => {
+            exercise_locked_stream(io::stderr().lock(), console, live, rendered_rx, false);
+        }
+        _ => panic!("unknown standard-stream lock scenario: {scenario}"),
+    }
+}
+
+#[test]
+fn live_stdio_stop_does_not_invert_standard_stream_locks() {
+    if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
+        run_lock_order_child(&scenario);
+    } else {
+        run_pty_harness(
+            "live_stdio_stop_does_not_invert_standard_stream_locks",
+            "lock_stdout_console lock_stdout_live lock_stderr_live",
         );
     }
 }

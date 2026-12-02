@@ -385,8 +385,8 @@ impl Live {
 
     /// Stop the Live display.
     ///
-    /// Returns errors from the final frame, terminal cleanup, or Unix stdio
-    /// restoration. Cleanup is
+    /// Returns errors from the final frame, terminal cleanup, captured stream
+    /// flushing, or Unix stdio restoration. Cleanup is
     /// attempted even if writing the frame fails, and the registration is
     /// removed so that a later start can establish a fresh session.
     /// With panic unwinding enabled, a final renderer's panic resumes after
@@ -399,6 +399,9 @@ impl Live {
     /// flushes partial lines before an ordinary stop returns. A stop from the
     /// pump's own callback returns before that pump finishes this work.
     /// Rendering callbacks and output writers may still take arbitrary time.
+    /// Captured Rust output buffers are flushed before lifecycle or override
+    /// locks are acquired. Writes concurrent with stop may cross restoration;
+    /// the drain guarantee covers bytes accepted by the capture pipes.
     pub fn stop(&self) -> io::Result<()> {
         self.inner.stop_registration(None, true)
     }
@@ -593,6 +596,11 @@ impl LiveInner {
         } else {
             (None, None)
         };
+        // A caller can hold StdoutLock/StderrLock while printing through this
+        // Console or stopping a handle. Never wait for those standard locks
+        // while owning a lifecycle, override, or Console writer lock. Readers
+        // remain active while buffered output is flushed into their pipes.
+        let flushed = self.flush_captured_stdio();
         let (finished, redirect) = {
             // Retiring the driver and restoring its process I/O are one
             // transition. A new root must not install redirects between them.
@@ -657,9 +665,26 @@ impl LiveInner {
             panic::resume_unwind(payload);
         }
         match finished {
-            Ok(result) => result.map(|_| ()).and(restored),
+            Ok(result) => result.map(|_| ()).and(flushed).and(restored),
             Err(payload) => panic::resume_unwind(payload),
         }
+    }
+
+    fn flush_captured_stdio(&self) -> io::Result<()> {
+        let (stdout, stderr) = {
+            let redirect = lock_recover(&self.stdio_redirect);
+            redirect.as_ref().map_or((false, false), |redirect| {
+                (
+                    redirect.stdout_override.is_some(),
+                    redirect.stderr_override.is_some(),
+                )
+            })
+        };
+        // Neither the redirect slot nor either override is locked here.
+        // Attempt both enabled streams even when the first flush fails.
+        let stderr = if stderr { io::stderr().flush() } else { Ok(()) };
+        let stdout = if stdout { io::stdout().flush() } else { Ok(()) };
+        stderr.and(stdout)
     }
 
     fn maybe_start_stdio_redirect(

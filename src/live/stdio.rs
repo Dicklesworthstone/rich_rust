@@ -78,18 +78,14 @@ mod unix {
             if self.restored {
                 return Ok(());
             }
-            // Normal teardown leaves readers running until buffered Rust
-            // output has been flushed and both descriptors are restored.
+            // Normal teardown flushes buffered Rust output before acquiring
+            // lifecycle or override locks. Restoration must not acquire a
+            // standard-stream lock: its owner may be waiting for this guard
+            // through Console printing, or for a Live lifecycle operation.
             if STDOUT {
-                let mut stdout = io::stdout().lock();
-                let flushed = stdout.flush();
-                let restored = self.restore_descriptor(stdout.as_fd());
-                flushed.and(restored)
+                self.restore_descriptor(rustix::stdio::stdout())
             } else {
-                let mut stderr = io::stderr().lock();
-                let flushed = stderr.flush();
-                let restored = self.restore_descriptor(stderr.as_fd());
-                flushed.and(restored)
+                self.restore_descriptor(rustix::stdio::stderr())
             }
         }
 
@@ -125,11 +121,7 @@ mod unix {
             // A failed installation may have no reader to unblock a writer
             // holding the standard-stream lock. Restore atomically without
             // acquiring that lock; normal teardown already flushed explicitly.
-            if STDOUT {
-                let _ = self.restore_descriptor(rustix::stdio::stdout());
-            } else {
-                let _ = self.restore_descriptor(rustix::stdio::stderr());
-            }
+            let _ = self.restore();
             // `original` is an owned File, so dropping this guard closes the
             // saved copy without closing the restored standard descriptor.
         }

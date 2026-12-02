@@ -3084,8 +3084,9 @@ before teardown completes, the session and its refresh driver remain active.
 Stdio overrides are released after unlocking the writer.
 
 Initialization and final retirement/restoration on one Console are serialized
-by a separate transition lock. User rendering and worker/reader/pump joins stay
-outside that lock. The stdio slot is taken and unlocked before restoration;
+by a separate transition lock. User rendering, captured Rust buffer flushes,
+and worker/reader/pump joins stay outside that lock. The stdio slot is taken and
+unlocked before restoration;
 the saved Console writer and OS overrides are restored before another root may
 start. Worker publication checks the current driver and a nonempty registration
 list while holding the transition lock, preventing a late start from leaving an
@@ -3104,12 +3105,17 @@ restart the session. Actual descriptor checks also handle Consoles constructed
 while the previous owner redirected stdout to a pipe. Cached rendering
 capabilities remain unchanged. No capture is installed for nonterminal stdout.
 Unix overrides save their original descriptors in owned, close-on-exec Files.
-Installation and normal restoration flush buffered Rust output while holding the
-corresponding standard-stream lock. Restoration reinstates the original
-descriptor flags and drops the saved File; capture cycles do not retain those
-copies. Failed installation restores without acquiring a standard-stream lock
-or flushing into a pipe that may not have a reader. The non-Unix override
-implementation remains platform-specific.
+Installation flushes buffered Rust output while holding the corresponding
+standard-stream lock. Normal teardown flushes only captured streams while their
+readers are active, before taking lifecycle, override, or Console writer locks.
+It releases the stdio slot lock before those flushes, so a standard-stream lock
+holder can still print through Console or stop an already retiring handle.
+Descriptor restoration never waits for a standard-stream lock; it reinstates
+the original flags and drops the saved File. Capture cycles do not retain those
+copies. Writes concurrent with stop may cross the restoration boundary; the
+drain guarantee covers bytes already accepted by the capture pipes. Failed
+installation restores without flushing into a pipe that may not have a reader.
+The non-Unix override implementation remains platform-specific.
 The pump itself retains a lease reference through its final output. When a pump
 callback stops its own session, teardown skips joining that calling thread;
 capture remains reserved until the callback, queued output, and tail flushes
@@ -3141,8 +3147,9 @@ the Console writer lock. Startup prepares both pipes before installing either
 override and starts workers only after both overrides are ready. The pump waits
 for the initialization transition to finish before replaying captured output.
 Failed startup and normal teardown release saved descriptors; explicit stop
-reports a Unix restoration error after attempting both streams and joining
-workers, unless an earlier final-output error or panic takes precedence.
+reports a captured-stream flush or Unix restoration error after attempting both
+streams and joining workers, unless an earlier final-output error or panic takes
+precedence.
 
 A process stdio `flush()` does not transmit a flush event through an OS pipe;
 callers requiring immediate partial output can use and flush a `LiveWriter`
