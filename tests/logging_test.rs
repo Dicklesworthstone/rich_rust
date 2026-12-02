@@ -133,6 +133,7 @@ fn test_with_rich_rust_types() {
 
 #[cfg(feature = "tracing")]
 mod rich_tracing {
+    use std::error::Error;
     use std::fmt;
     use std::sync::Arc;
 
@@ -481,5 +482,203 @@ mod rich_tracing {
         assert!(output.contains("logging_test.rs:"));
         assert!(output.ends_with('\n'));
         assert_eq!(bold_text(&segments), "GET");
+    }
+
+    #[derive(Debug)]
+    struct OperationError {
+        message: &'static str,
+        source: Option<Box<dyn Error + Send + Sync>>,
+    }
+
+    impl fmt::Display for OperationError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(self.message)
+        }
+    }
+
+    impl Error for OperationError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.source.as_deref().map(|source| source as &dyn Error)
+        }
+    }
+
+    fn error_layer(console: Arc<Console>, enabled: bool) -> RichTracingLayer {
+        RichTracingLayer::with_logger(
+            RichLogger::new(console)
+                .show_time(false)
+                .show_level(false)
+                .show_path(false)
+                .highlighter(NullHighlighter)
+                .keywords(Vec::new())
+                .rich_tracebacks(enabled),
+        )
+    }
+
+    #[test]
+    fn typed_error_events_render_the_real_source_chain() {
+        let console = capture_console();
+        let subscriber = tracing_subscriber::registry().with(error_layer(console.clone(), true));
+        let error = OperationError {
+            message: "deployment failed",
+            source: Some(Box::new(OperationError {
+                message: "reading settings.toml",
+                source: Some(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "permission denied",
+                ))),
+            })),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let request = tracing::info_span!("request", id = 42_u64);
+            request.in_scope(|| {
+                tracing::error!(error = &error as &dyn Error, "could not deploy");
+            });
+        });
+
+        assert_eq!(
+            plain(&console.end_capture()),
+            "request{id=42}: could not deploy error=deployment failed\n\
+             Error (error): deployment failed\n\
+             Caused by: reading settings.toml\n\
+             Caused by: permission denied\n"
+        );
+    }
+
+    #[test]
+    fn typed_error_fields_keep_literal_messages_and_independent_causes() {
+        let console = capture_console();
+        let logger = RichLogger::new(console.clone())
+            .show_time(false)
+            .show_level(false)
+            .show_path(false)
+            .highlighter(NullHighlighter)
+            .keywords(Vec::new())
+            .markup(true)
+            .rich_tracebacks(true);
+        let subscriber = tracing_subscriber::registry().with(RichTracingLayer::with_logger(logger));
+        let primary = OperationError {
+            message: "[red]database 東京[/]",
+            source: Some(Box::new(std::io::Error::other("[bold]connection lost[/]"))),
+        };
+        let cleanup = OperationError {
+            message: "[green]cleanup[/]",
+            source: Some(Box::new(std::io::Error::other("disk unavailable"))),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(
+                primary = &primary as &(dyn Error + Send + Sync),
+                cleanup = &cleanup as &dyn Error,
+                "[bold]failed[/]"
+            );
+        });
+
+        let segments = console.end_capture();
+        assert_eq!(
+            plain(&segments),
+            "failed primary=[red]database 東京[/] cleanup=[green]cleanup[/]\n\
+             Error (primary): [red]database 東京[/]\n\
+             Caused by: [bold]connection lost[/]\n\
+             Error (cleanup): [green]cleanup[/]\n\
+             Caused by: disk unavailable\n"
+        );
+        assert!(bold_text(&segments).starts_with("failed"));
+    }
+
+    #[test]
+    fn typed_error_source_cycles_are_bounded() {
+        #[derive(Debug)]
+        struct RecursiveError;
+
+        impl fmt::Display for RecursiveError {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("recursive source")
+            }
+        }
+
+        impl Error for RecursiveError {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(self)
+            }
+        }
+
+        let console = capture_console();
+        let subscriber = tracing_subscriber::registry().with(error_layer(console.clone(), true));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(error = &RecursiveError as &dyn Error, "failed");
+        });
+
+        let output = plain(&console.end_capture());
+        assert!(
+            output.contains("Error (error): recursive source\n"),
+            "{output}"
+        );
+        assert!(output.contains("[error source cycle detected]"), "{output}");
+        assert!(output.lines().count() <= 4, "{output}");
+    }
+
+    #[test]
+    fn typed_error_message_field_is_literal_even_with_markup_enabled() {
+        let console = capture_console();
+        let logger = RichLogger::new(console.clone())
+            .show_time(false)
+            .show_level(false)
+            .show_path(false)
+            .highlighter(NullHighlighter)
+            .keywords(Vec::new())
+            .markup(true)
+            .rich_tracebacks(true);
+        let subscriber = tracing_subscriber::registry().with(RichTracingLayer::with_logger(logger));
+        let error = OperationError {
+            message: "[bold]literal message[/]",
+            source: Some(Box::new(std::io::Error::other("[red]literal cause[/]"))),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(message = &error as &dyn Error);
+        });
+
+        assert_eq!(
+            plain(&console.end_capture()),
+            "[bold]literal message[/]\n\
+             Error (message): [bold]literal message[/]\n\
+             Caused by: [red]literal cause[/]\n"
+        );
+    }
+
+    #[test]
+    fn typed_error_sources_are_not_traversed_when_reports_are_disabled() {
+        #[derive(Debug)]
+        struct UnvisitedSource;
+
+        impl fmt::Display for UnvisitedSource {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("outer failure")
+            }
+        }
+
+        impl Error for UnvisitedSource {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                panic!("source chains must only be collected for enabled error reports");
+            }
+        }
+
+        for enabled in [false, true] {
+            let console = capture_console();
+            let subscriber =
+                tracing_subscriber::registry().with(error_layer(console.clone(), enabled));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!(error = &UnvisitedSource as &dyn Error, "warning");
+                tracing::debug!(error = &UnvisitedSource as &dyn Error, "filtered");
+                if !enabled {
+                    tracing::error!(error = &UnvisitedSource as &dyn Error, "error");
+                }
+            });
+            let output = plain(&console.end_capture());
+            let expected = if enabled {
+                "warning error=outer failure\n"
+            } else {
+                "warning error=outer failure\nerror error=outer failure\n"
+            };
+            assert_eq!(output, expected);
+        }
     }
 }

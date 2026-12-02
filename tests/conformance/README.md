@@ -86,6 +86,11 @@ log-grid output at widths 28, 32, and 40. Logger tests also exercise themes,
 highlighters, links, capture/hooks, and narrow console behavior. These behavioral
 cases supplement the existing fixture corpus; they do not redefine its output.
 
+Typed tracing-error regressions in `tests/logging_test.rs` exercise real source
+chains, multiple named errors, literal messages, cycles, and disabled/filtered
+events. An inline logger test checks that hooks receive the message and reports
+together. These specify the Rust error API without changing Python fixtures.
+
 Fixtures are stored in `tests/conformance/fixtures/python_rich.json` with this structure:
 
 ```json

@@ -4144,6 +4144,16 @@ names and structured fields remain literal while event-message markup uses the
 active theme. Prepared messages pass through the configured highlighter once.
 The subscriber must implement span lookup, as the standard tracing registry does.
 
+For enabled `ERROR` reports, typed tracing event errors retain their actual
+`std::error::Error::source` chains. Each report is labeled by field name; multiple
+error fields produce separate reports, and source cycles/depth are bounded by
+the existing `Traceback::from_error` traversal. Error text is always literal,
+including a typed error stored in the reserved `message` field. Disabled,
+filtered, and non-ERROR events do not traverse error sources. Span errors remain
+contextual field text. Display/debug-only fields (`%error`, `?error`) lack typed
+source information and keep the existing callsite traceback fallback. The log
+grid and all reports are emitted in one console print transaction.
+
 > Source: `rich/logging.py` (298 lines), `rich/_log_render.py` (95 lines)
 
 ### 18.1 Overview

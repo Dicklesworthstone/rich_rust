@@ -923,6 +923,20 @@ is parsed as optional Rich markup; span names and structured fields stay literal
 Use the layer with a subscriber supporting span lookup, such as
 `tracing_subscriber::registry()`.
 
+With `RichLogger::rich_tracebacks(true)`, the tracing layer renders the actual
+source chain of each typed error on an `ERROR` event, labeled with its field name:
+
+```rust
+let error = std::io::Error::other("could not read configuration");
+tracing::error!(error = &error as &dyn std::error::Error, "request failed");
+```
+
+Error messages and causes remain literal, including markup-looking text. Source
+cycles and excessive chain depth are bounded. The event and its reports pass
+through console hooks and output together, so concurrent logs cannot split them.
+`%error` and `?error` provide formatted text only and retain the existing callsite
+traceback behavior. Error fields on spans remain contextual field text.
+
 ### Capturing and paging a report
 
 `Console::capture` returns the formatted output from a group of print calls.

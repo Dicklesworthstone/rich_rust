@@ -24,6 +24,7 @@ use crate::console::Console;
 use crate::highlighter::{Highlighter, ReprHighlighter};
 use crate::markup;
 use crate::measure::RichMeasure;
+use crate::renderables::Group;
 use crate::renderables::table::{Column, Table};
 use crate::renderables::traceback::Traceback;
 use crate::style::Style;
@@ -178,6 +179,11 @@ impl RichLogger {
     /// When enabled, `ERROR`-level records will be followed by a rendered
     /// [`Traceback`] (captured backtrace when `backtrace` feature is enabled,
     /// otherwise a single-frame traceback at the log callsite).
+    ///
+    /// With `RichTracingLayer`, typed error fields instead render their real
+    /// [`std::error::Error::source`] chains, labeled by field name. Record an
+    /// error as `error = &error as &dyn std::error::Error`; `%error` and `?error`
+    /// expose only formatted text and retain the callsite traceback behavior.
     #[must_use]
     pub fn rich_tracebacks(mut self, enable: bool) -> Self {
         self.rich_tracebacks = enable;
@@ -357,12 +363,25 @@ impl RichLogger {
         grid
     }
 
-    fn print_formatted_record(&self, record: &Record<'_>, grid: &Table) {
-        self.console.print_renderable(grid);
-
+    fn print_formatted_record(
+        &self,
+        record: &Record<'_>,
+        grid: &Table,
+        error_reports: &[Traceback],
+    ) {
         if self.rich_tracebacks && record.level() == Level::Error {
-            let traceback = self.build_traceback_for_record(record);
-            self.console.print_exception(&traceback);
+            let fallback = error_reports
+                .is_empty()
+                .then(|| self.build_traceback_for_record(record));
+            let mut group = Group::new().push(grid);
+            for report in error_reports.iter().chain(fallback.iter()) {
+                group = group.push(report);
+            }
+            // Keep the message and all causes in one output transaction. Live
+            // hooks, recording, and concurrent logging see one complete record.
+            self.console.print_renderable(&group);
+        } else {
+            self.console.print_renderable(grid);
         }
     }
 
@@ -405,7 +424,7 @@ impl Log for RichLogger {
         }
 
         let grid = self.format_record(record);
-        self.print_formatted_record(record, &grid);
+        self.print_formatted_record(record, &grid, &[]);
     }
 
     fn flush(&self) {}
@@ -413,7 +432,7 @@ impl Log for RichLogger {
 
 #[cfg(feature = "tracing")]
 mod tracing_integration {
-    use super::{Console, RichLogger, Text, markup};
+    use super::{Console, RichLogger, Text, Traceback, markup};
     use log::Level;
     use std::fmt::Debug;
     use std::sync::Arc;
@@ -430,6 +449,10 @@ mod tracing_integration {
     /// Explicit event parents and events with `parent: None` are respected.
     /// Only the event message is parsed as markup when enabled on the logger;
     /// span names and structured fields are always literal text.
+    /// With [`RichLogger::rich_tracebacks`] enabled, typed errors on `ERROR`
+    /// events are followed by their bounded source chains. These reports use
+    /// the actual error values, without capturing the logging stack. Error
+    /// fields on spans remain contextual field text.
     ///
     /// Use with a subscriber that supports span lookup, such as
     /// `tracing_subscriber::registry()`.
@@ -464,7 +487,10 @@ mod tracing_integration {
     #[derive(Default)]
     struct EventVisitor {
         message: Option<String>,
+        message_is_literal: bool,
         fields: Vec<(String, String)>,
+        capture_errors: bool,
+        error_reports: Vec<Traceback>,
     }
 
     impl Visit for EventVisitor {
@@ -476,9 +502,23 @@ mod tracing_integration {
         fn record_str(&mut self, field: &Field, value: &str) {
             if field.name() == "message" {
                 self.message = Some(value.to_string());
+                self.message_is_literal = false;
             } else {
                 self.fields
                     .push((field.name().to_string(), value.to_string()));
+            }
+        }
+
+        fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+            self.record_str(field, &value.to_string());
+            if field.name() == "message" {
+                self.message_is_literal = true;
+            }
+            if self.capture_errors {
+                self.error_reports.push(
+                    Traceback::from_error(value)
+                        .exception_type(format!("Error ({})", field.name())),
+                );
             }
         }
     }
@@ -562,7 +602,10 @@ mod tracing_integration {
                 return;
             }
 
-            let mut visitor = EventVisitor::default();
+            let mut visitor = EventVisitor {
+                capture_errors: self.logger.rich_tracebacks && level == Level::Error,
+                ..EventVisitor::default()
+            };
             event.record(&mut visitor);
 
             let mut message = Text::new("");
@@ -582,7 +625,7 @@ mod tracing_integration {
             }
 
             let event_message = visitor.message.unwrap_or_default();
-            let mut event_text = if self.logger.markup {
+            let mut event_text = if self.logger.markup && !visitor.message_is_literal {
                 markup::render_or_plain_with_style_resolver(&event_message, |name| {
                     self.logger.console.get_style(name)
                 })
@@ -610,7 +653,8 @@ mod tracing_integration {
 
             self.logger.highlight_message(&mut message);
             let grid = self.logger.format_record_with_message(&record, message);
-            self.logger.print_formatted_record(&record, &grid);
+            self.logger
+                .print_formatted_record(&record, &grid, &visitor.error_reports);
         }
     }
 
@@ -1100,6 +1144,47 @@ mod tests {
                 "         payload=42"
             ]
         );
+    }
+
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn tracing_error_message_and_sources_pass_through_hooks_together() {
+        use crate::console::RenderHook;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::prelude::*;
+
+        struct CompleteRecordHook(Arc<AtomicUsize>);
+
+        impl RenderHook for CompleteRecordHook {
+            fn process(&self, _: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                let output = plain_segments(segments);
+                assert!(output.contains("operation failed"));
+                assert!(output.contains("Error (error): permission denied"));
+                self.0.fetch_add(1, Ordering::SeqCst);
+                segments.to_vec()
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let console = Arc::new(
+            Console::builder()
+                .width(60)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        console.push_render_hook(Arc::new(CompleteRecordHook(Arc::clone(&calls))));
+        let logger = RichLogger::new(console)
+            .show_time(false)
+            .show_path(false)
+            .highlighter(NullHighlighter)
+            .rich_tracebacks(true);
+        let subscriber = tracing_subscriber::registry().with(RichTracingLayer::with_logger(logger));
+        tracing::subscriber::with_default(subscriber, || {
+            let error =
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+            tracing::error!(error = &error as &dyn std::error::Error, "operation failed");
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     // =========================================================================
