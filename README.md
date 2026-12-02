@@ -770,6 +770,13 @@ obsolete registration is discarded before output. Final rendering and terminal
 cleanup are serialized with console output, so concurrent log messages stay
 above the display while its final frame is being prepared.
 
+If `start` fails during terminal setup or the initial refresh, it removes that
+registration and attempts cursor/screen restoration before returning the error.
+A later start can retry. A child or replacement display started by a callback
+keeps its own registration. `stop` now returns the first final-output or cleanup
+I/O error while still attempting all terminal cleanup controls; dropping the
+last handle performs the same cleanup on a best-effort basis.
+
 ### Layouts
 
 ```rust

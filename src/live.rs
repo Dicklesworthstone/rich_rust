@@ -195,11 +195,31 @@ pub(crate) struct LiveInner {
     get_renderable: Mutex<Option<RenderableFactory>>,
     user_handles: AtomicUsize,
     session_generation: AtomicUsize,
+    start_generation: Mutex<usize>,
     started: AtomicBool,
     alt_screen_active: AtomicBool,
     refresh_thread: Mutex<Option<RefreshWorker>>,
     live_render: Mutex<LiveRender>,
     stdio_redirect: Mutex<Option<StdioRedirect>>,
+}
+
+/// Roll back only the registration created by this call. A render callback may
+/// stop and restart the same handle before the initial frame has been written.
+struct LiveStartup<'a> {
+    live: &'a Live,
+    generation: usize,
+    complete: bool,
+}
+
+impl Drop for LiveStartup<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self
+                .live
+                .inner
+                .stop_registration(Some(self.generation), false);
+        }
+    }
 }
 
 impl Live {
@@ -228,6 +248,7 @@ impl Live {
                 get_renderable: Mutex::new(None),
                 user_handles: AtomicUsize::new(1),
                 session_generation: AtomicUsize::new(0),
+                start_generation: Mutex::new(0),
                 started: AtomicBool::new(false),
                 alt_screen_active: AtomicBool::new(false),
                 refresh_thread: Mutex::new(None),
@@ -258,20 +279,39 @@ impl Live {
     }
 
     /// Start the Live display.
+    ///
+    /// If terminal setup or the initial refresh fails, this registration is
+    /// removed and terminal cleanup is attempted before returning the error.
+    /// Another display started by a render callback keeps its session running.
     pub fn start(&self, refresh: bool) -> io::Result<()> {
-        if self.inner.started.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-
-        if !self.inner.console.set_live(&self.inner) {
-            return Ok(());
-        }
+        let generation = {
+            // Serialize registration changes, not terminal writes or callbacks.
+            let mut generation = lock_recover(&self.inner.start_generation);
+            if self.inner.started.swap(true, Ordering::SeqCst) {
+                return Ok(());
+            }
+            *generation = generation.wrapping_add(1);
+            if !self.inner.console.set_live(&self.inner) {
+                return Ok(());
+            }
+            *generation
+        };
+        let mut startup = LiveStartup {
+            live: self,
+            generation,
+            complete: false,
+        };
 
         *lock_recover(&self.inner.live_render) = LiveRender::default();
+        self.inner
+            .console
+            .push_render_hook(Arc::clone(&self.inner) as Arc<dyn RenderHook>);
         let options = self.inner.options();
         if options.screen {
-            self.inner.console.set_alt_screen(true)?;
+            // A writer can accept the escape sequence and then fail to flush.
+            // Rollback must attempt to leave the screen in that case too.
             self.inner.alt_screen_active.store(true, Ordering::SeqCst);
+            self.inner.console.set_alt_screen(true)?;
         }
 
         self.inner.console.show_cursor(false)?;
@@ -282,32 +322,31 @@ impl Live {
         // to avoid interfering with piped output and parallel test harnesses.
         self.inner.maybe_start_stdio_redirect()?;
 
-        self.inner
-            .console
-            .push_render_hook(Arc::clone(&self.inner) as Arc<dyn RenderHook>);
-
         if refresh {
             self.refresh()?;
         }
 
-        if options.auto_refresh {
+        if options.auto_refresh
+            && self
+                .inner
+                .console
+                .live_driver()
+                .is_some_and(|driver| Arc::ptr_eq(&driver, &self.inner))
+        {
             Arc::clone(&self.inner).start_refresh_thread();
         }
 
+        startup.complete = true;
         Ok(())
     }
 
     /// Stop the Live display.
+    ///
+    /// Returns errors from the final frame or terminal cleanup. Cleanup is
+    /// attempted even if writing the frame fails, and the registration is
+    /// removed so that a later start can establish a fresh session.
     pub fn stop(&self) -> io::Result<()> {
-        if !self.inner.started.swap(false, Ordering::SeqCst) {
-            return Ok(());
-        }
-
-        if let Some(driver) = self.inner.console.clear_live(&self.inner) {
-            driver.stop_root(&self.inner);
-        }
-
-        Ok(())
+        self.inner.stop_registration(None, true)
     }
 
     /// Update the renderable content.
@@ -352,6 +391,37 @@ impl LiveInner {
         lock_recover(&self.options).clone()
     }
 
+    fn stop_registration(
+        self: &Arc<Self>,
+        expected_generation: Option<usize>,
+        render_final: bool,
+    ) -> io::Result<()> {
+        let driver = {
+            let generation = lock_recover(&self.start_generation);
+            if expected_generation.is_some_and(|expected| expected != *generation)
+                || !self.started.swap(false, Ordering::SeqCst)
+            {
+                return Ok(());
+            }
+            self.console.clear_live(self)
+        };
+        if let Some(driver) = driver {
+            return driver.stop_root(render_final.then_some(self.as_ref()));
+        }
+        // An initial render may have started a child before its own output
+        // failed. Keep the original driver and refresh policy for that child.
+        if !render_final
+            && self.options().auto_refresh
+            && self
+                .console
+                .live_driver()
+                .is_some_and(|driver| Arc::ptr_eq(&driver, self))
+        {
+            self.start_refresh_thread();
+        }
+        Ok(())
+    }
+
     pub(crate) fn invalidate_render(&self) {
         self.session_generation.fetch_add(1, Ordering::AcqRel);
     }
@@ -380,12 +450,13 @@ impl LiveInner {
         })
     }
 
-    fn stop_root(self: &Arc<Self>, final_live: &Self) {
+    fn stop_root(self: &Arc<Self>, final_live: Option<&Self>) -> io::Result<()> {
         self.stop_refresh_thread();
         let options = self.options();
         let alt_screen = self.alt_screen_active.load(Ordering::SeqCst);
         let console_options = self.console.options();
-        let raw = if !alt_screen
+        let raw = if let Some(final_live) = final_live
+            && !alt_screen
             && self.console.is_terminal()
             && (self.console.is_interactive() || !options.transient)
         {
@@ -419,8 +490,7 @@ impl LiveInner {
             } else if options.transient && !alt_screen {
                 controls.extend(render.restore_cursor_controls());
             }
-            segments.push(Segment::control(controls));
-            segments
+            (segments, controls)
         });
         if matches!(finished, Ok(false)) {
             if options.auto_refresh {
@@ -429,6 +499,7 @@ impl LiveInner {
         } else {
             self.stop_stdio_redirect();
         }
+        finished.map(|_| ())
     }
 
     fn maybe_start_stdio_redirect(&self) -> io::Result<()> {

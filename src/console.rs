@@ -774,7 +774,7 @@ impl Console {
     pub(crate) fn finish_live(
         &self,
         live: &Arc<LiveInner>,
-        final_segments: impl FnOnce() -> Vec<Segment<'static>>,
+        final_segments: impl FnOnce() -> (Vec<Segment<'static>>, Vec<ControlCode>),
     ) -> io::Result<bool> {
         let mut file = lock_recover(&self.file);
         {
@@ -797,11 +797,25 @@ impl Console {
         self.remove_render_hook(&hook);
         // All user rendering is complete. Only cursor placement and terminal
         // cleanup are computed here, atomically with the final output.
-        let segments = final_segments();
-        let hooks = lock_recover(&self.render_hooks).clone();
-        let segments = self.apply_render_hooks(segments, &hooks);
-        self.write_segments_raw(&mut *file, &segments, true)?;
-        Ok(true)
+        let (segments, cleanup) = final_segments();
+        let mut result = if segments.is_empty() {
+            Ok(())
+        } else {
+            let hooks = lock_recover(&self.render_hooks).clone();
+            let segments = self.apply_render_hooks(segments, &hooks);
+            self.write_segments_raw(&mut *file, &segments, true)
+        };
+        // Cleanup bypasses user hooks and is attempted even after a failed
+        // final write. Keep the writer locked so a new session cannot have its
+        // cursor or alternate screen undone by this session's cleanup.
+        for control in cleanup {
+            let cleanup_result =
+                self.write_segments_raw(&mut *file, &[Segment::control(vec![control])], true);
+            if result.is_ok() {
+                result = cleanup_result;
+            }
+        }
+        result.map(|()| true)
     }
 
     pub(crate) fn live_driver(&self) -> Option<Arc<LiveInner>> {

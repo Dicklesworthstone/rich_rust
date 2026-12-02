@@ -58,6 +58,11 @@ Debug presentation API: depth and entry elision, decoded string scalar counts,
 escape preservation, unchanged custom output, measurement, and per-field Inspect
 behavior. They are separate from Python output conformance.
 
+Live failure-injection regressions in `tests/e2e_live.rs` exercise setup flush
+errors, failed final writes, cursor/screen cleanup, retries, callback-created
+children, and callback restarts. These test the Rust writer/lifecycle contracts
+without changing the Python fixture corpus.
+
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.
 

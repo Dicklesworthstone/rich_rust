@@ -83,6 +83,236 @@ fn lifecycle_options() -> LiveOptions {
     }
 }
 
+#[derive(Clone)]
+struct FaultyLiveWriter {
+    buffer: SharedBuffer,
+    fail_write: Arc<std::sync::atomic::AtomicBool>,
+    fail_flush: Arc<std::sync::atomic::AtomicUsize>,
+    flushes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FaultyLiveWriter {
+    fn new() -> Self {
+        Self {
+            buffer: SharedBuffer::new(),
+            fail_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_flush: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn console(&self) -> Arc<Console> {
+        Console::builder()
+            .force_terminal(true)
+            .width(60)
+            .markup(false)
+            .highlight(false)
+            .file(Box::new(self.clone()))
+            .build()
+            .shared()
+    }
+}
+
+impl Write for FaultyLiveWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self
+            .fail_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("injected live write failure"));
+        }
+        self.buffer.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let call = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+        if self
+            .fail_flush
+            .compare_exchange(call, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err(std::io::Error::other("injected live flush failure"));
+        }
+        self.buffer.flush()
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_failed_start_restores_terminal_and_can_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Failure can follow a successful write: flush errors must restore a screen
+    // that the terminal has already entered, even if start never returned Ok.
+    for failed_flush in 1..=3 {
+        let writer = FaultyLiveWriter::new();
+        writer.fail_flush.store(failed_flush, Ordering::SeqCst);
+        let console = writer.console();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                screen: true,
+                ..lifecycle_options()
+            },
+        )
+        .get_renderable(move || {
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            Box::new(Text::new("retryable frame"))
+        });
+
+        let error = live.start(true).unwrap_err();
+        assert_eq!(error.to_string(), "injected live flush failure");
+        let output = writer.buffer.contents();
+        assert!(output.contains("\x1b[?25h"), "{output:?}");
+        assert!(output.contains("\x1b[?1049l"), "{output:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(failed_flush == 3));
+
+        writer.buffer.clear();
+        console.print_plain("ordinary after failure");
+        assert_eq!(writer.buffer.contents(), "ordinary after failure\n");
+        writer.buffer.clear();
+        live.start(true).unwrap();
+        assert!(writer.buffer.contents().contains("retryable frame"));
+        assert_eq!(writer.buffer.contents().matches("\x1b[?25l").count(), 1);
+        assert_eq!(writer.buffer.contents().matches("\x1b[?1049h").count(), 1);
+        live.stop().unwrap();
+        assert_eq!(writer.buffer.contents().matches("\x1b[?1049l").count(), 1);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_failed_stop_reports_error_and_still_restores_cursor() {
+    use std::sync::atomic::Ordering;
+
+    let writer = FaultyLiveWriter::new();
+    let console = writer.console();
+    let live = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("final frame"));
+    live.start(true).unwrap();
+    writer.buffer.clear();
+    writer.fail_write.store(true, Ordering::SeqCst);
+
+    let error = live.stop().unwrap_err();
+    assert_eq!(error.to_string(), "injected live write failure");
+    assert_eq!(writer.buffer.contents(), "\x1b[?25h");
+    writer.buffer.clear();
+    console.print_plain("ordinary after stop");
+    assert_eq!(writer.buffer.contents(), "ordinary after stop\n");
+    writer.buffer.clear();
+    live.start(true).unwrap();
+    assert!(writer.buffer.contents().contains("final frame"));
+    assert_eq!(writer.buffer.contents().matches("\x1b[?25l").count(), 1);
+    live.stop().unwrap();
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_failed_cursor_cleanup_still_leaves_alternate_screen() {
+    use std::sync::atomic::Ordering;
+
+    let writer = FaultyLiveWriter::new();
+    let console = writer.console();
+    let live = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            screen: true,
+            ..lifecycle_options()
+        },
+    );
+    live.start(false).unwrap();
+    writer.buffer.clear();
+    writer.fail_write.store(true, Ordering::SeqCst);
+    assert_eq!(
+        live.stop().unwrap_err().to_string(),
+        "injected live write failure"
+    );
+    assert_eq!(writer.buffer.contents(), "\x1b[?1049l");
+    writer.buffer.clear();
+    console.print_plain("after screen");
+    assert_eq!(writer.buffer.contents(), "after screen\n");
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_failed_start_preserves_child_joined_by_callback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        let writer = FaultyLiveWriter::new();
+        let console = writer.console();
+        let child = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("surviving child"));
+        let callback_child = child.clone();
+        let fail_write = Arc::clone(&writer.fail_write);
+        let join_once = AtomicBool::new(true);
+        let root =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                if join_once.swap(false, Ordering::SeqCst) {
+                    callback_child.start(false).unwrap();
+                    fail_write.store(true, Ordering::SeqCst);
+                }
+                Box::new(Text::new("failed root"))
+            });
+
+        assert_eq!(
+            root.start(true).unwrap_err().to_string(),
+            "injected live write failure"
+        );
+        assert!(!writer.buffer.contents().contains("\x1b[?25h"));
+        writer.buffer.clear();
+        child.refresh().unwrap();
+        let output = writer.buffer.contents();
+        assert!(output.contains("surviving child"), "{output:?}");
+        assert!(!output.contains("failed root"), "{output:?}");
+        child.stop().unwrap();
+        assert_eq!(writer.buffer.contents().matches("\x1b[?25h").count(), 1);
+        writer.buffer.clear();
+        console.print_plain("after child");
+        assert_eq!(writer.buffer.contents(), "after child\n");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_failed_old_start_preserves_callback_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        let writer = FaultyLiveWriter::new();
+        let console = writer.console();
+        let handle = Arc::new(Mutex::new(None::<Live>));
+        let callback_handle = Arc::clone(&handle);
+        let restart_once = AtomicBool::new(true);
+        let fail_write = Arc::clone(&writer.fail_write);
+        let live =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                if restart_once.swap(false, Ordering::SeqCst) {
+                    let live = callback_handle.lock().unwrap().take().unwrap();
+                    live.stop().unwrap();
+                    live.start(false).unwrap();
+                    fail_write.store(true, Ordering::SeqCst);
+                }
+                Box::new(Text::new("restarted frame"))
+            });
+        *handle.lock().unwrap() = Some(live.clone());
+
+        assert_eq!(
+            live.start(true).unwrap_err().to_string(),
+            "injected live write failure"
+        );
+        writer.buffer.clear();
+        live.refresh().unwrap();
+        assert!(writer.buffer.contents().contains("restarted frame"));
+        assert!(!writer.buffer.contents().contains("\x1b[?25h"));
+        live.stop().unwrap();
+        assert_eq!(writer.buffer.contents().matches("\x1b[?25h").count(), 1);
+    });
+}
+
 fn progress_callback_completes(test: impl FnOnce() + Send + 'static) {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {

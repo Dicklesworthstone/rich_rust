@@ -3050,6 +3050,15 @@ output remains above the display during preparation. If another display joins
 before teardown completes, the session and its refresh driver remain active.
 Stdio overrides are released after unlocking the writer.
 
+Startup owns a registration generation. Failed terminal setup or initial
+refresh removes only that registration and attempts cleanup without rendering
+the failed content again. A callback-started child retains the original driver;
+a callback restart of the same Live has a newer generation and survives rollback
+of the earlier attempt. Explicit stopping returns the first I/O error from final
+output or cleanup. Each cleanup control is attempted even when an earlier write
+fails, with the writer held throughout to preserve terminal output ordering.
+`Drop` remains best-effort because it cannot return an I/O result.
+
 **Implementation note (Rust):** `src/live.rs` implements Live with nested Live stacking,
 alternate screen support, overflow handling, and an auto-refresh thread. Stdout/stderr
 redirection is supported via process-wide stdio overrides in interactive terminals
