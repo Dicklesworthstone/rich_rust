@@ -68,6 +68,14 @@ destructors, deferred updates to active siblings, and inactive or factory-hidden
 static content. They distinguish immediate refresh invalidation from deferred
 snapshot replacement and use bounded waits to detect lock or retry regressions.
 
+Additional Live regressions exercise concurrent startup failure, retry, callback
+replacement, and propagation of stop errors. Synthetic stdio resources in the
+inline Live tests verify writer restoration before a new root starts and release
+of both lifecycle locks before joining a reentrant pump. They do not establish
+real-PTY or cross-Console process-global redirection behavior.
+Two further coordinated unit cases verify retained-driver refresh after an
+obsolete startup fails and prevent worker publication during final retirement.
+
 Measured Align regressions in `src/renderables/align.rs` exercise expanding
 panels and Syntax, nested borrowed Padding/Group/Panel compositions, active
 console options, and one render per draw. They also check empty/blank content

@@ -792,6 +792,11 @@ keeps its own registration. `stop` now returns the first final-output or cleanup
 I/O error while still attempting all terminal cleanup controls; dropping the
 last handle performs the same cleanup on a best-effort basis.
 
+Starts on a shared Console serialize terminal initialization. Teardown restores
+the Console writer and stdio overrides before a new root can start, then joins
+reader/pump threads after releasing lifecycle locks. A pump callback can restart
+Live without teardown waiting on a lock that the callback needs.
+
 ### Layouts
 
 ```rust
@@ -1464,7 +1469,7 @@ cargo run --bin demo_showcase --features showcase -- \
 - **No input:** This is an output library; use `crossterm` or `dialoguer` for input
 - **Limited input:** rich_rust includes prompts/pager/status helpers, but it is not a full TUI/input widget framework. For complex input, use crates like `dialoguer`, `rustyline`, or `inquire`.
 - **No async:** Rendering is synchronous; wrap in `spawn_blocking` if needed
-- **Live redirection:** `Live` can redirect process-wide stdout/stderr in interactive terminals (TTY-only). In piped/non-interactive contexts it stays disabled; use `live.stdout_proxy()` / `live.stderr_proxy()` for external writers.
+- **Live redirection:** `Live` can redirect process-wide stdout/stderr in interactive terminals (TTY-only). In piped/non-interactive contexts it stays disabled; use `live.stdout_proxy()` / `live.stderr_proxy()` for external writers. Use one shared Console for concurrent Live displays; independent Consoles do not coordinate process-wide redirection ownership.
 - **HTML/SVG export:** Exports use Rich-style templates with corrections for literal content, Unicode cell geometry, and final-row clipping; exact byte-for-byte parity is not claimed.
 
 ---

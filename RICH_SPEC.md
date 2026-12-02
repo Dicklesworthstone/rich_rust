@@ -3068,6 +3068,17 @@ output remains above the display during preparation. If another display joins
 before teardown completes, the session and its refresh driver remain active.
 Stdio overrides are released after unlocking the writer.
 
+Initialization and final retirement/restoration on one Console are serialized
+by a separate transition lock. User rendering and worker/reader/pump joins stay
+outside that lock. The stdio slot is taken and unlocked before restoration;
+the saved Console writer and OS overrides are restored before another root may
+start. Worker publication checks the current driver and a nonempty registration
+list while holding the transition lock, preventing a late start from leaving an
+orphan refresh thread. Rollback of an obsolete startup still reconciles the
+worker for surviving registrations. This coordinates one Console only;
+process-global redirection ownership across
+independent Consoles remains a separate concern.
+
 Startup owns a registration generation. Failed terminal setup or initial
 refresh removes only that registration and attempts cleanup without rendering
 the failed content again. A callback-started child retains the original driver;

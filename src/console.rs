@@ -501,6 +501,8 @@ pub struct Console {
     render_hooks: Mutex<Vec<Arc<dyn RenderHook>>>,
     /// Active registrations and the owner of the shared Live terminal session.
     live_state: Mutex<LiveState>,
+    /// Serialize Live registration and terminal initialization before rendering.
+    live_transition: Mutex<()>,
 }
 
 impl std::fmt::Debug for Console {
@@ -561,6 +563,7 @@ impl Console {
             detected_color_system,
             render_hooks: Mutex::new(Vec::new()),
             live_state: Mutex::new(LiveState::default()),
+            live_transition: Mutex::new(()),
         }
     }
 
@@ -738,6 +741,10 @@ impl Console {
 
     pub(crate) fn remove_render_hook(&self, hook: &Arc<dyn RenderHook>) {
         lock_recover(&self.render_hooks).retain(|entry| !Arc::ptr_eq(entry, hook));
+    }
+
+    pub(crate) fn live_transition(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock_recover(&self.live_transition)
     }
 
     pub(crate) fn set_live(&self, live: &Arc<LiveInner>) -> bool {

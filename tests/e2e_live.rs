@@ -539,6 +539,419 @@ fn progress_callback_completes(test: impl FnOnce() + Send + 'static) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LiveWriteFailure {
+    Text(&'static str),
+    Flush,
+}
+
+struct FailingLiveWriter {
+    buffer: SharedBuffer,
+    failure: Arc<Mutex<Option<LiveWriteFailure>>>,
+}
+
+impl Write for FailingLiveWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut failure = self.failure.lock().unwrap();
+        if let Some(LiveWriteFailure::Text(text)) = *failure
+            && String::from_utf8_lossy(bytes).contains(text)
+        {
+            *failure = None;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected Live write failure",
+            ));
+        }
+        self.buffer.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut failure = self.failure.lock().unwrap();
+        if matches!(*failure, Some(LiveWriteFailure::Flush)) {
+            *failure = None;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected Live flush failure",
+            ));
+        }
+        self.buffer.flush()
+    }
+}
+
+fn failing_live_console(
+    buffer: &SharedBuffer,
+    failure: &Arc<Mutex<Option<LiveWriteFailure>>>,
+) -> Arc<Console> {
+    Console::builder()
+        .force_terminal(true)
+        .width(60)
+        .markup(false)
+        .highlight(false)
+        .file(Box::new(FailingLiveWriter {
+            buffer: buffer.clone(),
+            failure: failure.clone(),
+        }))
+        .build()
+        .shared()
+}
+
+#[test]
+fn test_live_failed_cursor_start_rolls_back_and_same_handle_retries() {
+    let buffer = SharedBuffer::new();
+    let failure = Arc::new(Mutex::new(Some(LiveWriteFailure::Text("\x1b[?25l"))));
+    let console = failing_live_console(&buffer, &failure);
+    let live = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("retry content"));
+
+    assert_eq!(
+        live.start(true).unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(!buffer.contents().contains("retry content"));
+    assert!(buffer.contents().contains("\x1b[?25h"));
+    buffer.clear();
+    console.print_plain("ordinary after failed startup");
+    assert_eq!(buffer.contents(), "ordinary after failed startup\n");
+
+    buffer.clear();
+    live.start(true).unwrap();
+    assert!(buffer.contents().contains("retry content"));
+    assert!(buffer.contents().contains("\x1b[?25l"));
+    live.stop().unwrap();
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
+#[test]
+fn test_live_failed_screen_flush_restores_terminal_and_retries() {
+    let buffer = SharedBuffer::new();
+    let failure = Arc::new(Mutex::new(Some(LiveWriteFailure::Flush)));
+    let console = failing_live_console(&buffer, &failure);
+    let live = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            screen: true,
+            ..lifecycle_options()
+        },
+    );
+    assert_eq!(
+        live.start(false).unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    let output = buffer.contents();
+    assert!(output.starts_with("\x1b[?1049h"));
+    assert!(output.ends_with("\x1b[?25h\x1b[?1049l"));
+    let layout = Layout::from_renderable(Text::new("pane")).name("pane");
+    assert_eq!(
+        layout.refresh_screen(&console, "pane").unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+
+    buffer.clear();
+    live.start(false).unwrap();
+    layout.refresh_screen(&console, "pane").unwrap();
+    live.stop().unwrap();
+    assert_eq!(buffer.contents().matches("\x1b[?1049h").count(), 1);
+    assert_eq!(buffer.contents().matches("\x1b[?1049l").count(), 1);
+}
+
+#[test]
+fn test_live_failed_initial_render_does_not_repeat_callback_during_cleanup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let buffer = SharedBuffer::new();
+    let failure = Arc::new(Mutex::new(Some(LiveWriteFailure::Text("initial frame"))));
+    let console = failing_live_console(&buffer, &failure);
+    let renders = Arc::new(AtomicUsize::new(0));
+    let callback_renders = Arc::clone(&renders);
+    let live = Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+        callback_renders.fetch_add(1, Ordering::SeqCst);
+        Box::new(Text::new("initial frame"))
+    });
+
+    assert_eq!(
+        live.start(true).unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    buffer.clear();
+    console.print_plain("ordinary");
+    assert_eq!(buffer.contents(), "ordinary\n");
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    live.start(true).unwrap();
+    assert_eq!(renders.load(Ordering::SeqCst), 2);
+    live.stop().unwrap();
+}
+
+#[test]
+fn test_live_initial_render_unwind_rolls_back_and_can_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let panic_once = AtomicBool::new(true);
+        let live =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                assert!(
+                    !panic_once.swap(false, Ordering::SeqCst),
+                    "initial render panic"
+                );
+                Box::new(Text::new("frame after retry"))
+            });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.start(true)));
+        assert!(result.is_err());
+        assert!(buffer.contents().contains("\x1b[?25h"));
+        buffer.clear();
+        console.print_plain("ordinary after panic");
+        assert_eq!(buffer.contents(), "ordinary after panic\n");
+        buffer.clear();
+        live.start(true).unwrap();
+        assert!(buffer.contents().contains("frame after retry"));
+        live.stop().unwrap();
+    });
+}
+
+#[test]
+fn test_live_failed_initial_render_preserves_newer_callback_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let failure = Arc::new(Mutex::new(None));
+        let console = failing_live_console(&buffer, &failure);
+        let handle = Arc::new(Mutex::new(None::<Live>));
+        let callback_handle = Arc::clone(&handle);
+        let callback_failure = Arc::clone(&failure);
+        let restart = AtomicBool::new(true);
+        let live =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                if restart.swap(false, Ordering::SeqCst) {
+                    let live = callback_handle.lock().unwrap().take().unwrap();
+                    live.stop().unwrap();
+                    live.start(false).unwrap();
+                    *callback_failure.lock().unwrap() = Some(LiveWriteFailure::Flush);
+                }
+                Box::new(Text::new("restarted frame"))
+            });
+        *handle.lock().unwrap() = Some(live.clone());
+
+        assert_eq!(
+            live.start(true).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+        buffer.clear();
+        console.print_plain("ordinary");
+        assert!(buffer.contents().contains("ordinary\n"));
+        assert!(buffer.contents().contains("restarted frame"));
+        live.stop().unwrap();
+        assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+    });
+}
+
+#[test]
+fn test_live_failed_initial_render_preserves_joined_child() {
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let failure = Arc::new(Mutex::new(Some(LiveWriteFailure::Text("failed root"))));
+        let console = failing_live_console(&buffer, &failure);
+        let child = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("active child"));
+        let callback_child = child.clone();
+        let root =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                callback_child.start(false).unwrap();
+                Box::new(Text::new("failed root"))
+            });
+
+        assert_eq!(
+            root.start(true).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(!buffer.contents().contains("\x1b[?25h"));
+        buffer.clear();
+        console.print_plain("ordinary");
+        let output = buffer.contents();
+        assert!(output.contains("ordinary\n"));
+        assert!(output.contains("active child"));
+        assert!(!output.contains("failed root"));
+        child.stop().unwrap();
+        assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+    });
+}
+
+#[test]
+fn test_live_concurrent_start_waits_for_failed_terminal_setup_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    struct BlockFirstHide {
+        buffer: SharedBuffer,
+        block: AtomicBool,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Write for BlockFirstHide {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes == b"\x1b[?25l" && self.block.swap(false, Ordering::SeqCst) {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "initial terminal setup failed",
+                ));
+            }
+            self.buffer.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.buffer.flush()
+        }
+    }
+
+    let buffer = SharedBuffer::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let console = Console::builder()
+        .force_terminal(true)
+        .width(60)
+        .file(Box::new(BlockFirstHide {
+            buffer: buffer.clone(),
+            block: AtomicBool::new(true),
+            entered: entered_tx,
+            release: release_rx,
+        }))
+        .build()
+        .shared();
+    let root = Live::with_options(console.clone(), lifecycle_options());
+    let starting_root = root.clone();
+    let (root_done_tx, root_done_rx) = mpsc::channel();
+    let root_thread = thread::spawn(move || {
+        root_done_tx.send(starting_root.start(false)).unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let child = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("independent child"));
+    let starting_child = child.clone();
+    let (attempt_tx, attempt_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let child_thread = thread::spawn(move || {
+        attempt_tx.send(()).unwrap();
+        done_tx.send(starting_child.start(false)).unwrap();
+    });
+    attempt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let early_result = done_rx.recv_timeout(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        root_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    root_thread.join().unwrap();
+    assert!(matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)));
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    child_thread.join().unwrap();
+
+    child.refresh().unwrap();
+    assert!(buffer.contents().contains("independent child"));
+    assert_eq!(buffer.contents().matches("\x1b[?25l").count(), 1);
+    child.stop().unwrap();
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 2);
+    buffer.clear();
+    console.print_plain("ordinary");
+    assert_eq!(buffer.contents(), "ordinary\n");
+}
+
+#[test]
+fn test_live_stop_reports_output_failure_and_releases_registration() {
+    let buffer = SharedBuffer::new();
+    let failure = Arc::new(Mutex::new(None));
+    let console = failing_live_console(&buffer, &failure);
+    let live = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("final frame"));
+    live.start(false).unwrap();
+    *failure.lock().unwrap() = Some(LiveWriteFailure::Text("final frame"));
+    assert_eq!(
+        live.stop().unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(buffer.contents().ends_with("\x1b[?25h"));
+
+    buffer.clear();
+    console.print_plain("ordinary after failed shutdown");
+    assert_eq!(buffer.contents(), "ordinary after failed shutdown\n");
+    live.start(true).unwrap();
+    live.stop().unwrap();
+}
+
+#[test]
+fn test_live_renderable_can_replace_itself_without_locking_its_callback() {
+    use rich_rust::renderables::Renderable;
+
+    struct ReplaceSelf(Arc<Mutex<Option<Live>>>);
+    impl Renderable for ReplaceSelf {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            let live = self.0.lock().unwrap().take().unwrap();
+            live.update(Text::new("replacement frame"), false);
+            vec![Segment::plain("original frame")]
+        }
+    }
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let handle = Arc::new(Mutex::new(None));
+        let live = Live::with_options(console, lifecycle_options())
+            .renderable(ReplaceSelf(Arc::clone(&handle)));
+        *handle.lock().unwrap() = Some(live.clone());
+        live.start(true).unwrap();
+        buffer.clear();
+        live.refresh().unwrap();
+        assert!(buffer.contents().contains("replacement frame"));
+        assert!(!buffer.contents().contains("original frame"));
+        live.stop().unwrap();
+    });
+}
+
+#[test]
+fn test_live_replacing_renderable_drops_old_value_outside_slot_lock() {
+    use rich_rust::renderables::Renderable;
+
+    struct UpdateOnDrop(Arc<Mutex<Option<Live>>>);
+    impl Renderable for UpdateOnDrop {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            vec![Segment::plain("old frame")]
+        }
+    }
+    impl Drop for UpdateOnDrop {
+        fn drop(&mut self) {
+            if let Some(live) = self.0.lock().unwrap().take() {
+                live.update(Text::new("destructor update"), false);
+            }
+        }
+    }
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let handle = Arc::new(Mutex::new(None));
+        let live = Live::with_options(console, lifecycle_options())
+            .renderable(UpdateOnDrop(Arc::clone(&handle)));
+        *handle.lock().unwrap() = Some(live.clone());
+        live.update(Text::new("replacement"), false);
+        live.start(true).unwrap();
+        assert!(buffer.contents().contains("destructor update"));
+        live.stop().unwrap();
+    });
+}
+
 #[test]
 fn named_layout_refresh_writes_only_the_requested_rectangle() {
     use rich_rust::renderables::Renderable;

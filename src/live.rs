@@ -195,29 +195,30 @@ pub(crate) struct LiveInner {
     get_renderable: Mutex<Option<RenderableFactory>>,
     user_handles: AtomicUsize,
     session_generation: AtomicUsize,
-    start_generation: Mutex<usize>,
     started: AtomicBool,
+    lifecycle_generation: Mutex<usize>,
     alt_screen_active: AtomicBool,
     refresh_thread: Mutex<Option<RefreshWorker>>,
     live_render: Mutex<LiveRender>,
     stdio_redirect: Mutex<Option<StdioRedirect>>,
 }
 
-/// Roll back only the registration created by this call. A render callback may
-/// stop and restart the same handle before the initial frame has been written.
+/// Roll back only this startup attempt, including when its initial render
+/// unwinds. This guard is declared outside the terminal-initialization scope
+/// so transition locks are always released before rollback runs.
 struct LiveStartup<'a> {
     live: &'a Live,
-    generation: usize,
-    complete: bool,
+    generation: Option<usize>,
 }
 
 impl Drop for LiveStartup<'_> {
     fn drop(&mut self) {
-        if !self.complete {
-            let _ = self
-                .live
-                .inner
-                .stop_registration(Some(self.generation), false);
+        if let Some(generation) = self.generation {
+            let _ = self.live.inner.stop_registration(Some(generation), false);
+            // A callback may have re-registered this driver as a nested
+            // display before the old attempt failed. Its deferred start still
+            // needs a worker even when the generation no longer matches.
+            self.live.inner.start_refresh_thread_if_current();
         }
     }
 }
@@ -248,8 +249,8 @@ impl Live {
                 get_renderable: Mutex::new(None),
                 user_handles: AtomicUsize::new(1),
                 session_generation: AtomicUsize::new(0),
-                start_generation: Mutex::new(0),
                 started: AtomicBool::new(false),
+                lifecycle_generation: Mutex::new(0),
                 alt_screen_active: AtomicBool::new(false),
                 refresh_thread: Mutex::new(None),
                 live_render: Mutex::new(LiveRender::default()),
@@ -264,7 +265,7 @@ impl Live {
     where
         R: Renderable + Send + Sync + 'static,
     {
-        self.inner.replace_renderable(Arc::new(renderable), false);
+        self.update(renderable, false);
         self
     }
 
@@ -282,13 +283,20 @@ impl Live {
 
     /// Start the Live display.
     ///
-    /// If terminal setup or the initial refresh fails, this registration is
-    /// removed and terminal cleanup is attempted before returning the error.
-    /// Another display started by a render callback keeps its session running.
+    /// Failed initialization releases this registration and attempts terminal
+    /// cleanup, so the same handle may be started again. The original startup
+    /// error is returned even if cleanup also encounters an I/O error.
     pub fn start(&self, refresh: bool) -> io::Result<()> {
-        let generation = {
-            // Serialize registration changes, not terminal writes or callbacks.
-            let mut generation = lock_recover(&self.inner.start_generation);
+        let mut startup = LiveStartup {
+            live: self,
+            generation: None,
+        };
+        {
+            // Publish a fully initialized terminal session before another
+            // handle can join it. Rendering and worker joins remain outside
+            // this transition; only terminal setup writes occur inside it.
+            let _transition = self.inner.console.live_transition();
+            let mut generation = lock_recover(&self.inner.lifecycle_generation);
             if self.inner.started.swap(true, Ordering::SeqCst) {
                 return Ok(());
             }
@@ -296,49 +304,36 @@ impl Live {
             if !self.inner.console.set_live(&self.inner) {
                 return Ok(());
             }
-            *generation
-        };
-        let mut startup = LiveStartup {
-            live: self,
-            generation,
-            complete: false,
-        };
-
-        *lock_recover(&self.inner.live_render) = LiveRender::default();
-        self.inner
-            .console
-            .push_render_hook(Arc::clone(&self.inner) as Arc<dyn RenderHook>);
-        let options = self.inner.options();
-        if options.screen {
-            // A writer can accept the escape sequence and then fail to flush.
-            // Rollback must attempt to leave the screen in that case too.
-            self.inner.alt_screen_active.store(true, Ordering::SeqCst);
-            self.inner.console.set_alt_screen(true)?;
+            startup.generation = Some(*generation);
+            if let Err(error) = self.inner.initialize_root() {
+                self.inner.started.store(false, Ordering::SeqCst);
+                *generation = generation.wrapping_add(1);
+                if let Some(driver) = self.inner.console.clear_live(&self.inner) {
+                    // No worker or render callback has been started. Complete
+                    // rollback while other starts are still excluded, without
+                    // joining threads or rendering a final frame.
+                    let _ = self.inner.console.finish_live(&driver, || {
+                        let mut controls = vec![ControlCode::new(ControlType::ShowCursor)];
+                        if self.inner.alt_screen_active.swap(false, Ordering::SeqCst) {
+                            controls.push(ControlCode::new(ControlType::DisableAltScreen));
+                        }
+                        (Vec::new(), controls)
+                    });
+                }
+                startup.generation = None;
+                return Err(error);
+            }
         }
-
-        self.inner.console.show_cursor(false)?;
-
-        // Redirect stdout/stderr (process-wide) so external prints can be routed through Live.
-        //
-        // This only activates when stdout is actually a TTY (not when force_terminal is used),
-        // to avoid interfering with piped output and parallel test harnesses.
-        self.inner.maybe_start_stdio_redirect()?;
 
         if refresh {
             self.refresh()?;
         }
-
-        if options.auto_refresh
-            && self
-                .inner
-                .console
-                .live_driver()
-                .is_some_and(|driver| Arc::ptr_eq(&driver, &self.inner))
-        {
-            Arc::clone(&self.inner).start_refresh_thread();
-        }
-
-        startup.complete = true;
+        // Initial rendering may have stopped or restarted this handle, or
+        // left a nested display using its driver. Launch only for a driver
+        // still registered on this console, and publish the worker before a
+        // concurrent stop can begin its join.
+        self.inner.start_refresh_thread_if_current();
+        startup.generation = None;
         Ok(())
     }
 
@@ -395,6 +390,27 @@ impl Drop for Live {
 }
 
 impl LiveInner {
+    fn initialize_root(self: &Arc<Self>) -> io::Result<()> {
+        *lock_recover(&self.live_render) = LiveRender::default();
+        let options = self.options();
+        if options.screen {
+            // A writer may report an error after partially delivering the
+            // escape sequence (or while flushing). Rollback must still try to
+            // leave the alternate screen in that case.
+            self.alt_screen_active.store(true, Ordering::SeqCst);
+            self.console.set_alt_screen(true)?;
+        }
+
+        self.console.show_cursor(false)?;
+
+        // Process-wide redirection is enabled only for a real interactive
+        // terminal, never for forced-terminal test writers or piped output.
+        self.maybe_start_stdio_redirect()?;
+        self.console
+            .push_render_hook(Arc::clone(self) as Arc<dyn RenderHook>);
+        Ok(())
+    }
+
     fn options(&self) -> LiveOptions {
         lock_recover(&self.options).clone()
     }
@@ -430,29 +446,38 @@ impl LiveInner {
         render_final: bool,
     ) -> io::Result<()> {
         let driver = {
-            let generation = lock_recover(&self.start_generation);
+            let _transition = self.console.live_transition();
+            let mut generation = lock_recover(&self.lifecycle_generation);
             if expected_generation.is_some_and(|expected| expected != *generation)
                 || !self.started.swap(false, Ordering::SeqCst)
             {
                 return Ok(());
             }
+            *generation = generation.wrapping_add(1);
             self.console.clear_live(self)
         };
         if let Some(driver) = driver {
-            return driver.stop_root(render_final.then_some(self.as_ref()));
+            return driver.stop_root(self, render_final);
         }
-        // An initial render may have started a child before its own output
-        // failed. Keep the original driver and refresh policy for that child.
-        if !render_final
-            && self.options().auto_refresh
+        // An initial render may have started a child before failing or
+        // unwinding. Preserve the original driver's refresh policy for it.
+        if !render_final {
+            self.start_refresh_thread_if_current();
+        }
+        Ok(())
+    }
+
+    fn start_refresh_thread_if_current(self: &Arc<Self>) {
+        let _transition = self.console.live_transition();
+        if self.options().auto_refresh
             && self
                 .console
                 .live_driver()
-                .is_some_and(|driver| Arc::ptr_eq(&driver, self))
+                .is_some_and(|driver| Arc::ptr_eq(self, &driver))
+            && !self.console.live_stack_snapshot().is_empty()
         {
             self.start_refresh_thread();
         }
-        Ok(())
     }
 
     pub(crate) fn invalidate_render(&self) {
@@ -483,12 +508,12 @@ impl LiveInner {
         })
     }
 
-    fn stop_root(self: &Arc<Self>, final_live: Option<&Self>) -> io::Result<()> {
+    fn stop_root(self: &Arc<Self>, final_live: &Self, render_final: bool) -> io::Result<()> {
         self.stop_refresh_thread();
         let options = self.options();
         let alt_screen = self.alt_screen_active.load(Ordering::SeqCst);
         let console_options = self.console.options();
-        let raw = if let Some(final_live) = final_live
+        let raw = if render_final
             && !alt_screen
             && self.console.is_terminal()
             && (self.console.is_interactive() || !options.transient)
@@ -499,38 +524,51 @@ impl LiveInner {
         } else {
             None
         };
-        let finished = self.console.finish_live(self, || {
-            let mut render = lock_recover(&self.live_render);
-            let mut segments = Vec::new();
-            if let Some(raw) = raw {
-                if self.console.is_interactive() {
-                    let controls = render.position_cursor_controls();
-                    if !controls.is_empty() {
-                        segments.push(Segment::control(controls));
+        let (finished, redirect) = {
+            // Retiring the driver and restoring its process I/O are one
+            // transition. A new root must not install redirects between them.
+            // Final user rendering above and thread joins below stay outside.
+            let _transition = self.console.live_transition();
+            let finished = self.console.finish_live(self, || {
+                let mut render = lock_recover(&self.live_render);
+                let mut segments = Vec::new();
+                if let Some(raw) = raw {
+                    if self.console.is_interactive() {
+                        let controls = render.position_cursor_controls();
+                        if !controls.is_empty() {
+                            segments.push(Segment::control(controls));
+                        }
                     }
+                    segments.extend(Self::render_live_segments(
+                        &mut render,
+                        &console_options,
+                        VerticalOverflowMethod::Visible,
+                        raw,
+                    ));
+                    segments.push(Segment::line());
                 }
-                segments.extend(Self::render_live_segments(
-                    &mut render,
-                    &console_options,
-                    VerticalOverflowMethod::Visible,
-                    raw,
-                ));
-                segments.push(Segment::line());
-            }
-            let mut controls = vec![ControlCode::new(ControlType::ShowCursor)];
-            if self.alt_screen_active.swap(false, Ordering::SeqCst) {
-                controls.push(ControlCode::new(ControlType::DisableAltScreen));
-            } else if options.transient && !alt_screen {
-                controls.extend(render.restore_cursor_controls());
-            }
-            (segments, controls)
-        });
+                let mut controls = vec![ControlCode::new(ControlType::ShowCursor)];
+                if self.alt_screen_active.swap(false, Ordering::SeqCst) {
+                    controls.push(ControlCode::new(ControlType::DisableAltScreen));
+                } else if options.transient && !alt_screen {
+                    controls.extend(render.restore_cursor_controls());
+                }
+                (segments, controls)
+            });
+            let redirect = if matches!(finished, Ok(false)) {
+                None
+            } else {
+                self.detach_stdio_redirect()
+            };
+            (finished, redirect)
+        };
+        if let Some(mut redirect) = redirect {
+            // A pump callback may start another Live session. Both the slot
+            // and transition locks must be released before waiting for it.
+            redirect.join_threads();
+        }
         if matches!(finished, Ok(false)) {
-            if options.auto_refresh {
-                self.start_refresh_thread();
-            }
-        } else {
-            self.stop_stdio_redirect();
+            self.start_refresh_thread_if_current();
         }
         finished.map(|_| ())
     }
@@ -570,18 +608,17 @@ impl LiveInner {
         Ok(())
     }
 
-    fn stop_stdio_redirect(&self) {
-        let mut slot = lock_recover(&self.stdio_redirect);
-        let Some(mut redirect) = slot.take() else {
-            return;
-        };
+    /// Detach while holding the Console's transition lock, then join outside it.
+    fn detach_stdio_redirect(&self) -> Option<StdioRedirect> {
+        let mut redirect = lock_recover(&self.stdio_redirect).take()?;
 
         // Restore console writer first so any final output is not forced to original stdout.
         if let Some(original) = redirect.console_original_writer.take() {
             let _ = self.console.swap_file(original);
         }
 
-        redirect.stop();
+        redirect.restore_stdio();
+        Some(redirect)
     }
 
     fn current_renderable(
@@ -881,7 +918,7 @@ impl StdioRedirect {
         })
     }
 
-    fn stop(&mut self) {
+    fn restore_stdio(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
 
         // Drop overrides first: this restores stdio and closes the pipe writer ends, unblocking readers.
@@ -889,7 +926,9 @@ impl StdioRedirect {
         // Drop stderr before stdout if it was created after stdout (out-of-order drops panic).
         self.stderr_override.take();
         self.stdout_override.take();
+    }
 
+    fn join_threads(&mut self) {
         // A render callback reached from redirected output may stop the final
         // Live display on the pump itself. Let that thread finish after this
         // cleanup returns rather than attempting to join itself.
@@ -1691,6 +1730,150 @@ mod tests {
     // =========================================================================
 
     #[test]
+    fn test_failed_old_start_keeps_nested_restart_auto_refreshing() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            struct FailNextWrite {
+                buffer: SharedBuffer,
+                fail: Arc<AtomicBool>,
+            }
+            impl Write for FailNextWrite {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    if self.fail.swap(false, Ordering::SeqCst) {
+                        return Err(io::Error::other("initial frame failed"));
+                    }
+                    self.buffer.write(bytes)
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.buffer.flush()
+                }
+            }
+
+            let fail = Arc::new(AtomicBool::new(false));
+            let console = Console::builder()
+                .force_terminal(true)
+                .file(Box::new(FailNextWrite {
+                    buffer: SharedBuffer::new(),
+                    fail: Arc::clone(&fail),
+                }))
+                .build()
+                .shared();
+            let options = LiveOptions {
+                auto_refresh: false,
+                refresh_per_second: 1.0 / 60.0,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            };
+            let child = Live::with_options(console.clone(), options.clone())
+                .renderable(Text::new("surviving child"));
+            let callback_child = child.clone();
+            let handle = Arc::new(Mutex::new(None::<Live>));
+            let callback_handle = Arc::clone(&handle);
+            let live = Live::with_options(
+                console,
+                LiveOptions {
+                    auto_refresh: true,
+                    ..options
+                },
+            )
+            .get_renderable(move || {
+                let restart = lock_recover(&callback_handle).take();
+                if let Some(live) = restart {
+                    callback_child.start(false).unwrap();
+                    live.stop().unwrap();
+                    live.start(false).unwrap();
+                    fail.store(true, Ordering::SeqCst);
+                }
+                Box::new(Text::new("restarted root"))
+            });
+            *lock_recover(&handle) = Some(live.clone());
+            assert_eq!(
+                live.start(true).unwrap_err().to_string(),
+                "initial frame failed"
+            );
+            assert!(live.inner.started.load(Ordering::SeqCst));
+            assert!(lock_recover(&live.inner.refresh_thread).is_some());
+            live.stop().unwrap();
+            child.stop().unwrap();
+            assert!(lock_recover(&live.inner.refresh_thread).is_none());
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("nested restart did not reconcile its refresh worker");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn test_start_finishing_during_final_stop_does_not_spawn_orphan_worker() {
+        let console = make_test_console(SharedBuffer::new());
+        let (initial_tx, initial_rx) = std::sync::mpsc::channel();
+        let (release_initial_tx, release_initial_rx) = std::sync::mpsc::channel();
+        let (final_tx, final_rx) = std::sync::mpsc::channel();
+        let (release_final_tx, release_final_rx) = std::sync::mpsc::channel();
+        let release_initial = Mutex::new(Some(release_initial_rx));
+        let release_final = Mutex::new(Some(release_final_rx));
+        let calls = AtomicUsize::new(0);
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                refresh_per_second: 1.0 / 60.0,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .get_renderable(move || {
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    initial_tx.send(()).unwrap();
+                    lock_recover(&release_initial)
+                        .take()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }
+                1 => {
+                    final_tx.send(()).unwrap();
+                    lock_recover(&release_final)
+                        .take()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            Box::new(Text::new("frame"))
+        });
+        let starting = live.clone();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let starter = thread::spawn(move || start_tx.send(starting.start(true)).unwrap());
+        initial_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stopping = live.clone();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let stopper = thread::spawn(move || stop_tx.send(stopping.stop()).unwrap());
+        final_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        release_initial_tx.send(()).unwrap();
+        start_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        starter.join().unwrap();
+        assert!(lock_recover(&live.inner.refresh_thread).is_none());
+        release_final_tx.send(()).unwrap();
+        stop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        stopper.join().unwrap();
+        assert!(console.live_driver().is_none());
+        assert!(lock_recover(&live.inner.refresh_thread).is_none());
+    }
+
+    #[test]
     fn test_stdio_redirect_can_stop_from_its_own_pump() {
         let (handle_tx, handle_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1705,7 +1888,8 @@ mod tests {
                 console_original_writer: None,
             };
 
-            redirect.stop();
+            redirect.restore_stdio();
+            redirect.join_threads();
 
             assert!(redirect.stop.load(Ordering::Relaxed));
             assert!(redirect.stdout_reader.is_none());
@@ -1717,6 +1901,143 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("stdio redirect cleanup must not join its own pump");
+    }
+
+    #[test]
+    fn test_stdio_teardown_releases_locks_before_joining_reentrant_pump() {
+        let console = make_test_console(SharedBuffer::new());
+        let live = Live::with_options(
+            console,
+            LiveOptions {
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        );
+        live.start(false).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump_stop = Arc::clone(&stop);
+        let restarting = live.clone();
+        let pump = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !pump_stop.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline, "teardown never began");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Model a pump callback inspecting/reinitializing its own slot.
+            // No actual process stdio is changed by this synthetic redirect.
+            assert!(lock_recover(&restarting.inner.stdio_redirect).is_none());
+            restarting.start(false).unwrap();
+        });
+        *lock_recover(&live.inner.stdio_redirect) = Some(StdioRedirect {
+            stop,
+            stdout_override: None,
+            stderr_override: None,
+            stdout_reader: None,
+            stderr_reader: None,
+            pump: Some(pump),
+            console_original_writer: None,
+        });
+
+        let stopping = live.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stopper = thread::spawn(move || {
+            done_tx.send(stopping.stop()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("teardown joined its pump while retaining a lifecycle lock")
+            .unwrap();
+        stopper.join().unwrap();
+        assert!(live.inner.started.load(Ordering::SeqCst));
+        assert!(lock_recover(&live.inner.stdio_redirect).is_none());
+        live.stop().unwrap();
+    }
+
+    #[test]
+    fn test_stdio_teardown_restores_writer_before_new_root_can_start() {
+        let original = SharedBuffer::new();
+        let redirected = SharedBuffer::new();
+        let replacement = SharedBuffer::new();
+        let console = make_test_console(original.clone());
+        let options = LiveOptions {
+            auto_refresh: false,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        };
+        let root = Live::with_options(console.clone(), options.clone());
+        root.start(false).unwrap();
+        let saved_writer = console.swap_file(Box::new(redirected));
+        *lock_recover(&root.inner.stdio_redirect) = Some(StdioRedirect {
+            stop: Arc::new(AtomicBool::new(false)),
+            stdout_override: None,
+            stderr_override: None,
+            stdout_reader: None,
+            stderr_reader: None,
+            pump: None,
+            console_original_writer: Some(saved_writer),
+        });
+
+        // Pause old cleanup after its driver has been retired but before its
+        // writer can be restored. New startup must wait for this restoration.
+        let slot = lock_recover(&root.inner.stdio_redirect);
+        let stopping = root.clone();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let stopper = thread::spawn(move || {
+            stop_tx.send(stopping.stop()).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while console.live_driver().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "driver was not retired"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let child = Live::with_options(console.clone(), options);
+        let starting = child.clone();
+        let new_writer = replacement.clone();
+        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let starter = thread::spawn(move || {
+            attempt_tx.send(()).unwrap();
+            starting.start(false).unwrap();
+            let saved_writer = starting.inner.console.swap_file(Box::new(new_writer));
+            *lock_recover(&starting.inner.stdio_redirect) = Some(StdioRedirect {
+                stop: Arc::new(AtomicBool::new(false)),
+                stdout_override: None,
+                stderr_override: None,
+                stdout_reader: None,
+                stderr_reader: None,
+                pump: None,
+                console_original_writer: Some(saved_writer),
+            });
+            start_tx.send(()).unwrap();
+        });
+        attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early_start = start_rx.recv_timeout(Duration::from_millis(50));
+        drop(slot);
+        stop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        stopper.join().unwrap();
+        assert!(matches!(
+            early_start,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        starter.join().unwrap();
+
+        console.print_plain("new session output");
+        assert!(replacement.text().contains("new session output"));
+        assert!(!original.text().contains("new session output"));
+        child.stop().unwrap();
+        console.print_plain("restored original");
+        assert!(original.text().contains("restored original"));
     }
 
     #[test]
