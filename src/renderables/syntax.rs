@@ -977,20 +977,22 @@ impl Syntax {
 
         // If enabled, wrap the *code content* to this cell width (excluding gutter).
         //
-        // Python Rich's `Syntax` wraps to the full available console width (minus any line number
-        // gutter) and then applies padding externally, which can crop a character that no longer
-        // fits once padding is added. Preserve that automatic-width behavior; an explicit
-        // code column takes its width from the space inside both the padding and gutter.
+        // Reserve the frame before splitting source into visual rows. Wrapping
+        // to the outer width and cropping after adding padding silently loses
+        // the rightmost source characters on every row. The requested wrap
+        // width is already a code-cell limit, including when Markdown supplies
+        // it, so cap it by the available interior rather than subtracting the
+        // frame from the requested limit a second time.
         //
         // Wrapping is whitespace-preserving (tuned for code rather than prose reflow).
         let wrap_width = self.word_wrap.and_then(|w| {
             if w == 0 {
                 return None;
             }
-            let available = if let Some(frame) = max_width.filter(|_| self.code_width.is_some()) {
+            let available = if let Some(frame) = max_width {
                 frame
+                    .saturating_sub(horizontal_padding.saturating_mul(2))
                     .saturating_sub(line_prefix_width)
-                    .saturating_sub(side_padding)
             } else {
                 wrapping_cap.saturating_sub(line_prefix_width)
             };
@@ -2166,6 +2168,23 @@ mod tests {
         assert_eq!(syntax.code, "let x = 1;");
         assert_eq!(syntax.language, "rust");
         assert!(!syntax.line_numbers);
+    }
+
+    #[test]
+    fn padded_wrap_at_natural_width_keeps_the_requested_code_width() {
+        let syntax = Syntax::new("abcdefghij", "text")
+            .word_wrap(Some(4))
+            .padding(0, 1);
+        let segments = syntax.render(None).unwrap();
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(output, " abcd \n efgh \n ij ");
+        assert_eq!(
+            syntax.rich_measure(&Console::new(), &ConsoleOptions::default()),
+            Measurement::new(0, 6)
+        );
     }
 
     #[test]

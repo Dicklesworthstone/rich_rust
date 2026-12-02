@@ -794,6 +794,198 @@ fn test_syntax_html_export_has_colors() {
 // Word Wrap
 // =============================================================================
 
+#[test]
+fn padded_wrapping_uses_content_width_for_implicit_and_fixed_columns() {
+    let console = Console::builder().width(10).force_terminal(false).build();
+    for (wrap, code_width, expected) in [
+        (usize::MAX, None, " abcdefgh \n ij       \n"),
+        (4, None, " abcd     \n efgh     \n ij       \n"),
+        (usize::MAX, Some(4), " abcd     \n efgh     \n ij       \n"),
+        (
+            3,
+            Some(4),
+            " abc      \n def      \n ghi      \n j        \n",
+        ),
+        (usize::MAX, Some(40), " abcdefgh \n ij       \n"),
+    ] {
+        let syntax = Syntax::new("abcdefghij", "text")
+            .word_wrap(Some(wrap))
+            .code_width(code_width)
+            .padding(0, 1);
+        assert_eq!(
+            console.export_renderable_text(&syntax),
+            expected,
+            "wrap={wrap}, code_width={code_width:?}"
+        );
+    }
+}
+
+#[test]
+fn padded_wrapping_preserves_styled_unicode_source_through_panel_resizes() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::style::Attributes;
+
+    let source = "界e\u{301}🙂ab cd\tef";
+    let destination = "https://example.com/source";
+    let syntax = Syntax::new(source, "text")
+        .word_wrap(Some(usize::MAX))
+        .padding(0, 1)
+        .stylize_range(
+            Style::new().bold().underline().link(destination),
+            (1, 0)..(1, usize::MAX),
+        );
+    let panel = Panel::default().padding(0).with_renderable(&syntax);
+
+    for width in [8, 14, 6, 24, 8] {
+        let console = Console::builder()
+            .width(width)
+            .force_terminal(false)
+            .build();
+        let segments = Renderable::render(&panel, &console, &console.options());
+        let mut recovered = String::new();
+        for segment in &segments {
+            if let Some(style) = &segment.style
+                && style.link.as_deref() == Some(destination)
+            {
+                assert!(
+                    style
+                        .attributes
+                        .contains(Attributes::BOLD | Attributes::UNDERLINE)
+                );
+                recovered.push_str(&segment.text);
+            }
+        }
+        // The tab starts at terminal column 10 and expands to two spaces.
+        // Padding, borders, and inserted line endings have no source hyperlink.
+        assert_eq!(recovered, "界e\u{301}🙂ab cd  ef", "panel width {width}");
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            output
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width),
+            "panel width {width}: {output:?}"
+        );
+    }
+    assert_eq!(syntax.plain_text(), source);
+}
+
+#[test]
+fn padded_wrapping_keeps_numbers_and_highlights_on_the_first_visual_row() {
+    let console = Console::builder().width(11).force_terminal(false).build();
+    let syntax = Syntax::new("abcdefghij\nklmnopqrst", "text")
+        .start_line(9)
+        .line_numbers(true)
+        .highlight_lines([10])
+        .word_wrap(Some(usize::MAX))
+        .padding(0, 1);
+    assert_eq!(
+        console.export_renderable_text(&syntax),
+        "    9 abcd \n      efgh \n      ij   \n ❱ 10 klmn \n      opqr \n      st   \n"
+    );
+}
+
+#[test]
+fn padded_wrapping_respects_explicit_heights_and_preserves_the_visible_prefix() {
+    use rich_rust::renderables::Renderable;
+
+    let console = Console::builder().width(10).force_terminal(false).build();
+    let syntax = Syntax::new("abcdefghij\nklmnopqrst", "text")
+        .word_wrap(Some(usize::MAX))
+        .padding(1, 1);
+    let expected = [
+        "          ",
+        " abcdefgh ",
+        " ij       ",
+        " klmnopqr ",
+        " st       ",
+        "          ",
+    ];
+    for (height, max_height) in [
+        (0, 8),
+        (1, 8),
+        (2, 8),
+        (3, 8),
+        (4, 8),
+        (5, 8),
+        (6, 8),
+        (8, 8),
+        (6, 3),
+    ] {
+        let mut options = console.options();
+        options.height = Some(height);
+        options.max_height = max_height;
+        let segments = Renderable::render(&syntax, &console, &options);
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(
+            output.lines().collect::<Vec<_>>(),
+            expected
+                .iter()
+                .copied()
+                .take(height.min(max_height))
+                .collect::<Vec<_>>(),
+            "height={height}, max_height={max_height}"
+        );
+    }
+}
+
+#[test]
+fn padded_wrapping_handles_empty_and_narrow_code_allocations() {
+    let syntax = Syntax::new("abcd", "text")
+        .word_wrap(Some(usize::MAX))
+        .padding(0, 1);
+    for (width, expected) in [
+        (0, ""),
+        (1, " \n"),
+        (2, "  \n"),
+        (3, " a \n b \n c \n d \n"),
+        (4, " ab \n cd \n"),
+    ] {
+        let console = Console::builder()
+            .width(width)
+            .force_terminal(false)
+            .build();
+        assert_eq!(
+            console.export_renderable_text(&syntax),
+            expected,
+            "width={width}"
+        );
+    }
+    // A single code cell cannot contain a double-width glyph. Preserve the
+    // existing partial-cell replacement and continue with the following text.
+    let console = Console::builder().width(3).force_terminal(false).build();
+    assert_eq!(
+        console.export_renderable_text(
+            &Syntax::new("界a", "text")
+                .word_wrap(Some(usize::MAX))
+                .padding(0, 1)
+        ),
+        "   \n a \n"
+    );
+}
+
+#[test]
+fn padded_wrapping_leaves_disabled_wrapping_and_unpadded_output_unchanged() {
+    let console = Console::builder().width(10).force_terminal(false).build();
+    for wrap in [None, Some(0)] {
+        let syntax = Syntax::new("abcdefghij", "text")
+            .word_wrap(wrap)
+            .padding(0, 1);
+        assert_eq!(console.export_renderable_text(&syntax), " abcdefgh \n");
+    }
+    let console = Console::builder().width(6).force_terminal(false).build();
+    assert_eq!(
+        console
+            .export_renderable_text(&Syntax::new("abcdefghij", "text").word_wrap(Some(usize::MAX))),
+        "abcdef\nghij  \n"
+    );
+}
+
 /// Test: word_wrap limits line width.
 #[test]
 fn test_word_wrap_limits_width() {

@@ -151,6 +151,16 @@ builders. Custom theme registries take precedence for matching names. The public
 E2E cases include independent Python Rich 13.9.4 token-style references; Syntect
 and Pygments token classifications are not claimed to match for every language.
 
+Wrapped Syntax reserves its actual horizontal padding and line-number gutter
+before splitting source into visual rows. Automatic and fixed code columns use
+the available interior, so subsequent cropping does not discard the ends of
+source rows. Explicit wrap limits remain code-cell limits; Markdown's existing
+interior limit is not reduced twice. Six public regressions cover exact source
+preservation, styled Unicode and tabs across panel resizes, gutters, explicit
+heights, narrow interiors, and unchanged disabled wrapping. Natural-width
+rendering keeps the requested code width. This source-preserving behavior is
+consistent with the documented Markdown correction; Python fixtures are unchanged.
+
 Markdown's nested quote/list regressions in `tests/e2e_markdown.rs` cover restored
 outer quote context, ordered marker widths, styled links, and available-width
 accounting for contained code, tables, and rules. The tests check structure and

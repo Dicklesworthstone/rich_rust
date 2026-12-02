@@ -1101,6 +1101,11 @@ visible area, while horizontal cropping preserves lexer context for following
 lines. Direct `Syntax::render(None)` and `render(Some(0))` retain natural-width
 output.
 
+Enable `.word_wrap(Some(usize::MAX))` to wrap code to the available interior.
+Syntax reserves horizontal padding and the line-number gutter before wrapping,
+preserving source characters as a panel narrows. A smaller explicit wrap limit
+still caps the code width. Disabling wrapping keeps horizontal cropping.
+
 ### Markdown Rendering (requires `markdown` feature)
 
 ```rust

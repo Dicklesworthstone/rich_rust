@@ -138,6 +138,12 @@ console options, and one render per draw. They also check empty/blank content
 and zero/extreme dimensions. These Rust API cases extend the existing alignment
 fixtures without changing any Python expectations.
 
+Padded Syntax regressions in `tests/e2e_syntax.rs` reserve padding and gutters
+before wrapping, then reconstruct styled Unicode source across panel resizes.
+Exact output cases cover automatic/fixed columns, line numbering, height limits,
+narrow interiors, and disabled wrapping. These source-preservation checks follow
+the documented Markdown correction without changing existing Python fixtures.
+
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.
 

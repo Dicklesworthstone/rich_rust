@@ -2924,6 +2924,14 @@ or cropping. `stylize_range` overlays existing styles; `stylize_range_before`
 applies underneath them. Excerpts retain source coordinates, and visible range
 styles and links survive wrapping and viewport clipping.
 
+When Syntax wrapping is enabled, the effective code width is the smaller of
+the requested wrap limit and the allocated frame minus actual horizontal
+padding and the line-number gutter. Reserving that space before wrapping keeps
+source characters from being discarded by a later crop. Explicit `code_width`
+still bounds the code column, and natural-width rendering adds padding outside
+the requested wrap width. Disabled wrapping retains the existing crop behavior;
+an allocation too narrow for its padding and gutter has no visible code cells.
+
 The Syntax and Markdown `Renderable` adapters return no segments for zero-width
 or zero-height allocations. An explicit `ConsoleOptions::height` clips output
 to `min(height, max_height)`; `max_height` alone does not truncate ordinary
