@@ -3088,20 +3088,27 @@ extra lease reference before initial user rendering so a callback can stop and
 restart the session. Actual descriptor checks also handle Consoles constructed
 while the previous owner redirected stdout to a pipe. Cached rendering
 capabilities remain unchanged. No capture is installed for nonterminal stdout.
+The pump itself retains a lease reference through its final output. When a pump
+callback stops its own session, teardown skips joining that calling thread;
+capture remains reserved until the callback, queued output, and tail flushes
+finish. A capture restart from that callback receives `WouldBlock` and can retry
+after the pump exits. This does not affect restart from the initial caller-side
+render callback, which has no retiring pump output to finish.
 
 Capture readers tag chunks with their source stream. The pump routes them to
 independent line-buffered `LiveWriter`s, preserving split Unicode scalars, ANSI
 state, and incomplete lines without combining stdout and stderr bytes. Complete
 lines use the existing proxy decoder and Console output pipeline, including
 CRLF normalization and color policy; malformed UTF-8 is replaced within that
-line rather than delaying later output. Each writer flushes its received partial
-tail when the pump exits. Ordering follows received complete lines, not a shared
-byte order across the two streams. A process stdio `flush()` does not transmit a
+line rather than delaying later output. Once stopped, the pump drains available
+channel messages without waiting for future input or sender EOF, then each
+writer flushes its received partial tail. Ordering follows received complete
+lines, not a shared byte order across the two streams. A process stdio `flush()` does not transmit a
 flush event through an OS pipe; callers requiring immediate partial output can
 use and flush a `LiveWriter` proxy. The existing stop policy can still leave
-unread pipe bytes or queued chunks undelivered, and inherited open pipe writers
-can delay reader retirement. These shutdown limitations are separate from
-stream decoding and line assembly.
+unread pipe bytes or reader messages arriving after the queue becomes empty
+undelivered, and inherited open pipe writers can delay reader retirement.
+These shutdown limitations require separate reader cancellation/draining work.
 
 Startup owns a registration generation. Failed terminal setup or initial
 refresh removes only that registration and attempts cleanup without rendering

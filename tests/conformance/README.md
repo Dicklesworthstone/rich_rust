@@ -92,7 +92,17 @@ Console color policy, and independent split scalars without relying on sleeps.
 Inline Live tests exercise the same pump with tagged chunks and check independent
 ANSI styles, malformed input recovery, and flushing only received partial tails.
 These are Rust capture regressions, not new Python fixtures or proof that stop
-drains unread pipes and queued messages.
+drains unread pipes.
+
+A further real-PTY scenario stops Live inside its redirected-output callback,
+pauses that callback, and verifies that another Console receives `WouldBlock`
+without terminal side effects. The old line and partial tail must appear before
+the next capture starts successfully. An inline pump regression starts with
+mixed-stream messages already queued and the stop flag set, keeps a sender open,
+and checks complete output plus bounded termination. These cases establish
+lease retention through actual pump exit and draining available channel data;
+they do not establish draining unread kernel bytes or cancelling inherited pipe
+writers.
 
 Live unwind regressions preserve the original final-render or hook panic while
 checking terminal cleanup, preceding log rows, and callback-created sessions.

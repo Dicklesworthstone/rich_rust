@@ -794,8 +794,9 @@ last handle performs the same cleanup on a best-effort basis.
 
 Starts on a shared Console serialize terminal initialization. Teardown restores
 the Console writer and stdio overrides before a new root can start, then joins
-reader/pump threads after releasing lifecycle locks. A pump callback can restart
-Live without teardown waiting on a lock that the callback needs.
+reader/pump threads after releasing lifecycle locks. Stopping from a pump
+callback does not join that calling thread. A new capture request returns
+`WouldBlock` until the retiring pump actually exits.
 
 Process-wide stdout/stderr capture has one owner at a time, including when
 different Consoles request different streams. A conflicting `start` returns
@@ -809,11 +810,14 @@ created during capture can retry after the original terminal is restored.
 Captured stdout and stderr are buffered by line, with separate Unicode and ANSI
 state for each stream. Partial reads do not add newlines or mix fragments from
 different streams. Invalid UTF-8 becomes replacement characters within its own
-line, and decoded ANSI follows the Console's color policy. A received partial
-line is flushed when the capture pump exits. Flushing the process stdout/stderr
+line, and decoded ANSI follows the Console's color policy. On stop, the pump
+drains messages already queued and flushes its received partial lines before
+releasing capture ownership. A stop called from the pump's own render callback
+returns before that pump finishes this work. Flushing the process stdout/stderr
 handle does not send a flush event through its pipe; use a proxy writer and its
 `flush()` method when partial output must be displayed immediately. Stopping
-still does not guarantee delivery of bytes waiting in the capture pipes or queue.
+still does not guarantee delivery of unread pipe bytes or messages arriving
+after the pump has observed an empty queue.
 
 When panic unwinding is enabled, a panic in the final renderer or a final render
 hook resumes after Live attempts the required terminal and stdio cleanup.

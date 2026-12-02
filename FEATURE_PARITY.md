@@ -243,7 +243,13 @@ regressions exercise fragmented lines, interleaved Unicode tails, and invalid
 bytes, while inline pump tests cover per-stream styles and received-tail flushing.
 The proxy output pipeline applies Console color policy to captured ANSI. Raw
 stdio flushes do not notify the pump; explicit proxy flushing supports partial
-output. Immediate stop still does not guarantee draining unread or queued bytes.
+output. On stop, available queued messages drain without waiting for sender EOF,
+then received partial tails flush. The pump retains capture ownership through
+actual exit, including when a render callback stops its own session. A further
+real-PTY regression checks refusal during the paused callback, pending output,
+and successful capture after retirement. Unread pipe bytes and later reader
+messages remain outside the drain guarantee; inherited open writers can still
+delay reader retirement.
 
 With panic unwinding enabled, Live attempts terminal and stdio cleanup before
 resuming a final-render or final-hook panic with its original payload. During an

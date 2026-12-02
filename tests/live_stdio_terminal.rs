@@ -361,6 +361,80 @@ fn run_stream_child(scenario: &str) {
     checkpoint("STREAM_STOPPED", None);
 }
 
+fn run_self_stop_child() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let console = test_console();
+    let next_console = test_console();
+    let handle = Arc::new(Mutex::new(None::<Live>));
+    let callback_handle = Arc::clone(&handle);
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let live = Live::with_options(console, live_options(true, true)).get_renderable(move || {
+        let stopping = callback_handle.lock().unwrap().take();
+        if let Some(live) = stopping {
+            live.stop().expect("capture callback can stop its own Live");
+            paused_tx.send(()).expect("report self-stop completion");
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .expect("release paused capture callback");
+        }
+        Box::new(Text::new("retired frame"))
+    });
+    *handle.lock().unwrap() = Some(live.clone());
+    let (contender, calls) = counted_live(next_console, (true, true), "SUCCESSOR_FRAME");
+    live.start(false)
+        .expect("start capture without invoking its callback");
+    assert_capture((true, true));
+
+    // LiveWriter receives its partial tail before printing the completed line,
+    // which is what invokes the callback paused below.
+    write_capture(true, b"PTY_SELF_STOP_LINE\nPTY_SELF_STOP_TAIL");
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture callback stopped its session and paused");
+    assert_capture((false, false));
+    let refusal = contender.start(true);
+    if refusal.is_ok() {
+        contender
+            .stop()
+            .expect("clean up unexpectedly admitted contender");
+        let _ = release_tx.send(());
+        panic!("self-stop released capture ownership before pending pump output finished");
+    }
+    assert_eq!(refusal.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    checkpoint("PUMP_PAUSED", None);
+
+    release_tx
+        .send(())
+        .expect("let the old pump finish its output");
+    receive_stream_control("old_tail_seen");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match contender.start(true) {
+            Ok(()) => break,
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                assert!(
+                    Instant::now() < deadline,
+                    "completed pump retained stdio ownership"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    assert_capture((true, true));
+    checkpoint("PUMP_SUCCESSOR_READY", Some(&calls));
+    contender.stop().expect("stop the next independent owner");
+    assert_capture((false, false));
+    checkpoint("PUMP_SUCCESSOR_STOPPED", None);
+}
+
 const PTY_DRIVER: &str = r#"
 import errno
 import os
@@ -454,7 +528,16 @@ def run_case(scenario):
             collect(0.05)
 
     try:
-        if scenario.startswith('stream_'):
+        if scenario == 'pump_self_stop':
+            checkpoint('PUMP_PAUSED', (1, 1, 1, 1))
+            read_until(b'PTY_SELF_STOP_LINE\r\n')
+            read_until(b'PTY_SELF_STOP_TAIL\r\n')
+            assert transcript.count(b'PTY_SELF_STOP_LINE') == 1, 'completed line was duplicated'
+            assert transcript.count(b'PTY_SELF_STOP_TAIL') == 1, 'pending tail was duplicated'
+            os.write(master, b'old_tail_seen\n')
+            checkpoint('PUMP_SUCCESSOR_READY', (2, 1, 2, 1))
+            checkpoint('PUMP_SUCCESSOR_STOPPED', (2, 2, 2, 2))
+        elif scenario.startswith('stream_'):
             frame = b'PTY_STREAM_FRAME'
             read_until(frame)
             os.write(master, b'begin\n')
@@ -603,4 +686,16 @@ fn live_stdio_stream_unicode() {
 #[test]
 fn live_stdio_stream_invalid() {
     run_stream_test("live_stdio_stream_invalid", "stream_invalid");
+}
+
+#[test]
+fn live_stdio_self_stop_retains_ownership_until_pump_finishes() {
+    if std::env::var_os(CHILD_SCENARIO).is_some() {
+        run_self_stop_child();
+    } else {
+        run_pty_harness(
+            "live_stdio_self_stop_retains_ownership_until_pump_finishes",
+            "pump_self_stop",
+        );
+    }
 }

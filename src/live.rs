@@ -937,7 +937,14 @@ impl StdioRedirect {
 
         let pump_console = Arc::clone(console);
         let pump_stop = Arc::clone(&stop);
-        let pump = thread::spawn(move || Self::pump_output(pump_console, &rx, &pump_stop));
+        let pump_lease = Arc::clone(&lease);
+        let pump = thread::spawn(move || {
+            // A callback can stop Live from this worker, where teardown cannot
+            // join itself. Keep capture ownership until its last output and
+            // buffered tails have actually finished reaching the old console.
+            let _lease = pump_lease;
+            Self::pump_output(pump_console, &rx, &pump_stop);
+        });
 
         let mut stdout_override = None;
         let mut stderr_override = None;
@@ -992,8 +999,15 @@ impl StdioRedirect {
         // ANSI state independent, using the same proxy behavior as LiveWriter.
         let mut stdout = LiveWriter::new(Arc::clone(&console));
         let mut stderr = LiveWriter::new(console);
-        while !stop.load(Ordering::Relaxed) {
-            let Ok((stream, chunk)) = rx.recv() else {
+        loop {
+            // Once shutdown is observed, consume messages already available
+            // without waiting for another sender write or channel closure.
+            let message = if stop.load(Ordering::Relaxed) {
+                rx.try_recv().ok()
+            } else {
+                rx.recv().ok()
+            };
+            let Some((stream, chunk)) = message else {
                 break;
             };
             let writer = match stream {
@@ -1849,6 +1863,41 @@ mod tests {
             (StdioStream::Stdout, b"\xac\n"),
         ]);
         assert_eq!(output, "error\nanother\n\u{20ac}\n");
+    }
+
+    #[test]
+    fn test_stdio_pump_drains_queued_messages_without_waiting_for_senders() {
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((StdioStream::Stdout, b"queued one\npartial".to_vec()))
+            .unwrap();
+        tx.send((StdioStream::Stderr, b"queued error\n".to_vec()))
+            .unwrap();
+        tx.send((StdioStream::Stdout, b" tail\nlast".to_vec()))
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            StdioRedirect::pump_output(console, &rx, &AtomicBool::new(true));
+            done_tx.send(()).unwrap();
+        });
+
+        // Keep a producer alive: shutdown may drain what's queued, but must
+        // not wait for a future message or EOF. Close it before any timeout
+        // assertion so a regressed blocking receiver can still be released.
+        let completed = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(tx);
+        if let Err(error) = completed {
+            if done_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                let _ = worker.join();
+            }
+            panic!("stopped pump waited for a live sender instead of draining its queue: {error}");
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            buffer.text(),
+            "queued one\nqueued error\npartial tail\nlast\n"
+        );
     }
 
     #[test]
