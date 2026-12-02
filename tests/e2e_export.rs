@@ -10,6 +10,168 @@ use common::init_test_logging;
 use rich_rust::prelude::*;
 
 #[test]
+fn html_export_preserves_literal_template_fields_and_escapes_link_attributes() {
+    let console = Console::builder()
+        .record(true)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let content = "<tag> {stylesheet} {foreground} {background} {code}";
+    let link = "https://example.test/?q=\"quoted\"&literal=&copy;#{background}";
+    console.print_segments(&[Segment::styled(content, Style::new().bold().link(link))]);
+
+    for inline_styles in [false, true] {
+        let html = console.export_html_with_options(&ExportHtmlOptions {
+            clear: false,
+            inline_styles,
+            code_format: Some("<main>{code}</main><style>{stylesheet}</style>".into()),
+            ..ExportHtmlOptions::default()
+        });
+        assert!(html.contains("&lt;tag&gt; {stylesheet} {foreground} {background} {code}"));
+        assert!(html.contains(
+            "href=\"https://example.test/?q=&quot;quoted&quot;&amp;literal=&amp;copy;#{background}\""
+        ));
+        assert!(html.contains("font-weight: bold"));
+        assert!(!html.contains("href=\"https://example.test/?q=\"quoted\""));
+    }
+}
+
+#[test]
+fn svg_export_preserves_template_fields_in_titles_and_recorded_text() {
+    let console = Console::builder()
+        .record(true)
+        .width(80)
+        .file(Box::new(std::io::sink()))
+        .build();
+    console.print_segments(&[Segment::plain("{lines} {matrix} {styles}")]);
+    let svg = console.export_svg_with_options(&ExportSvgOptions {
+        title: "{matrix} {lines} {backgrounds}".into(),
+        unique_id: Some("literal-fields".into()),
+        ..ExportSvgOptions::default()
+    });
+    assert!(svg.contains(">{matrix}&#160;{lines}&#160;{backgrounds}</text>"));
+    assert!(svg.contains(">{lines}&#160;{matrix}&#160;{styles}</text>"));
+}
+
+#[test]
+fn svg_export_uses_terminal_cells_for_unicode_geometry() {
+    let console = Console::builder()
+        .record(true)
+        .width(10)
+        .file(Box::new(std::io::sink()))
+        .build();
+    console.print_segments(&[
+        Segment::styled(
+            "界",
+            Style::new().bold().bgcolor(Color::parse("blue").unwrap()),
+        ),
+        Segment::styled("e\u{301}", Style::new().italic()),
+        Segment::plain("Z"),
+    ]);
+    let svg = console.export_svg_with_options(&ExportSvgOptions {
+        unique_id: Some("geometry".into()),
+        font_aspect_ratio: 0.5,
+        code_format: Some("{matrix}|{backgrounds}".into()),
+        ..ExportSvgOptions::default()
+    });
+    assert!(svg.contains(
+        "x=\"0\" y=\"20\" textLength=\"20\" clip-path=\"url(#geometry-line-0)\">界</text>"
+    ));
+    assert!(svg.contains(
+        "x=\"20\" y=\"20\" textLength=\"10\" clip-path=\"url(#geometry-line-0)\">e\u{301}</text>"
+    ));
+    assert!(svg.contains(
+        "x=\"30\" y=\"20\" textLength=\"10\" clip-path=\"url(#geometry-line-0)\">Z</text>"
+    ));
+    assert!(svg.contains("x=\"0\" y=\"1.5\" width=\"20\""));
+}
+
+#[test]
+fn svg_export_defines_every_referenced_clip_path_without_a_final_newline() {
+    let references = regex::Regex::new(r#"clip-path="url\(#([^)]*)\)""#).unwrap();
+    for content in ["", "one", "one\ntwo", "one\n\ntwo", "one\n", "\n\n"] {
+        let console = Console::builder()
+            .record(true)
+            .file(Box::new(std::io::sink()))
+            .build();
+        console.print_segments(&[Segment::plain(content)]);
+        let svg = console.export_svg_with_options(&ExportSvgOptions {
+            unique_id: Some("clips".into()),
+            ..ExportSvgOptions::default()
+        });
+        for reference in references.captures_iter(&svg) {
+            assert!(
+                svg.contains(&format!("<clipPath id=\"{}\">", &reference[1])),
+                "undefined clip path {} for {content:?}",
+                &reference[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn svg_export_encodes_identifiers_for_xml_css_and_fragment_references() {
+    let console = Console::builder()
+        .record(true)
+        .file(Box::new(std::io::sink()))
+        .build();
+    console.print_segments(&[Segment::plain("identifier test")]);
+    let ids =
+        regex::Regex::new(r#"<clipPath id="([A-Za-z_][A-Za-z0-9_-]*)-clip-terminal">"#).unwrap();
+    for id in [
+        "",
+        "9 terminal",
+        "quote\"&<tag>",
+        "a} .injected {",
+        "日本語",
+    ] {
+        let svg = console.export_svg_with_options(&ExportSvgOptions {
+            clear: false,
+            unique_id: Some(id.into()),
+            ..ExportSvgOptions::default()
+        });
+        let safe_id = ids
+            .captures(&svg)
+            .expect("export must use an identifier valid in both XML and CSS")[1]
+            .to_owned();
+        assert!(svg.contains(&format!(".{safe_id}-matrix {{")));
+        assert!(svg.contains(&format!("class=\"{safe_id}-matrix\"")));
+        assert!(svg.contains(&format!("clip-path=\"url(#{safe_id}-line-0)\"")));
+        assert!(svg.contains(&format!("<clipPath id=\"{safe_id}-line-0\">")));
+    }
+}
+
+#[test]
+fn svg_export_normalizes_invalid_geometry_options() {
+    let console = Console::builder()
+        .record(true)
+        .width(0)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let options = ExportSvgOptions {
+        clear: false,
+        unique_id: Some("empty-width".into()),
+        code_format: Some("{terminal_width}|{char_width}|{width}".into()),
+        ..ExportSvgOptions::default()
+    };
+    let expected = console.export_svg_with_options(&options);
+    assert_eq!(expected, "0|12.2|18");
+    for ratio in [
+        0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MAX,
+    ] {
+        let actual = console.export_svg_with_options(&ExportSvgOptions {
+            font_aspect_ratio: ratio,
+            ..options.clone()
+        });
+        assert_eq!(actual, expected, "invalid font aspect ratio: {ratio}");
+    }
+}
+
+#[test]
 fn recorded_transcript_exports_plain_and_styled_output_even_to_a_pipe() {
     let console = Console::builder()
         .record(true)

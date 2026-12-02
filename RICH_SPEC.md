@@ -4926,6 +4926,20 @@ const TRAFFIC_LIGHT_SPACING: f64 = 22.0;
 
 ### 19.8 Rust Implementation Notes
 
+The Rust exporters substitute fields only in the original template. Placeholder
+names inside recorded text, hyperlink URLs, or titles are literal data. HTML
+hyperlink attributes escape quotes, ampersands, and angle brackets in both inline
+and stylesheet modes.
+
+SVG text lengths and horizontal positions use the same terminal-cell widths as
+the rendering pipeline. Clipping definitions include the final physical row,
+even when it has no terminating newline. A zero-width console produces a
+zero-width clip rectangle. Nonpositive font ratios and ratios that produce
+nonfinite geometry fall back to 0.61. Custom identifiers retain ASCII letters,
+digits, underscores, and hyphens when they start with a letter or underscore;
+other values receive a deterministic ASCII encoding shared by IDs, CSS classes,
+and fragment references. These behaviors are covered by `tests/e2e_export.rs`.
+
 ```rust
 // Re-export format templates
 pub const CONSOLE_HTML_FORMAT: &str = include_str!("html_template.html");

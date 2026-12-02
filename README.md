@@ -944,6 +944,13 @@ let svg = console.export_svg(true);     // true = clear buffer after
 terminal-window chrome). SVG is rendered with SVG primitives (`<text>`, `<rect>`, clip paths),
 so it works in browsers and in many SVG-capable viewers (no `<foreignObject>` required).
 
+Exported text and titles retain literal template-looking strings such as
+`{background}`. HTML links preserve quoted and entity-containing URLs through
+attribute escaping. SVG positions and text lengths follow terminal-cell widths,
+and clipping works for output without a final newline. Custom SVG identifiers
+are encoded when necessary for valid XML/CSS references; invalid font ratios
+fall back to the default geometry.
+
 For a quick demo of export capabilities, run:
 ```bash
 cargo run --bin demo_showcase --features showcase -- --export

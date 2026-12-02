@@ -213,8 +213,8 @@ Python Rich conformance fixture harness (51 cases).
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | ANSI output | Styled ANSI rendering | Implemented | `Style::render_ansi` + `Console::write_segments` | Unit/regression tests |
-| HTML export | Console export to HTML | Implemented | `Console::export_html`, `Console::export_html_with_options` | Mirrors Python Rich's HTML export templates (stylesheet mode by default; optional inline styles). |
-| SVG export | Console export to SVG | Implemented | `Console::export_svg`, `Console::export_svg_with_options` | Mirrors Python Rich's SVG export template (SVG primitives: `<text>`, `<rect>`, clip paths) with optional terminal-window chrome. |
+| HTML export | Console export to HTML | Implemented | `Console::export_html`, `Console::export_html_with_options` | Rich-style templates, stylesheet mode by default, and optional inline styles. Hyperlink attributes are escaped, and template fields inside recorded text remain literal. Public export regressions cover both style modes. |
+| SVG export | Console export to SVG | Implemented | `Console::export_svg`, `Console::export_svg_with_options` | SVG primitives and terminal-window chrome. Text lengths and positions use terminal cells, including CJK and combining text within a segment. Every row has a clipping definition, including unterminated final rows. Literal template fields, custom identifiers, zero-width output, and invalid font ratios have public regressions. |
 
 ---
 

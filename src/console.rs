@@ -1951,6 +1951,7 @@ pub struct ExportHtmlOptions {
     pub theme: TerminalTheme,
     pub clear: bool,
     /// Optional template override. If `None`, uses [`CONSOLE_HTML_FORMAT`].
+    /// Fields are substituted once; recorded text is never treated as a template.
     pub code_format: Option<String>,
     pub inline_styles: bool,
 }
@@ -1973,8 +1974,15 @@ pub struct ExportSvgOptions {
     pub theme: TerminalTheme,
     pub clear: bool,
     /// Optional template override. If `None`, uses [`CONSOLE_SVG_FORMAT`].
+    /// Fields are substituted once; recorded text and titles remain literal.
     pub code_format: Option<String>,
+    /// Cell width relative to the font height. Values that produce nonpositive
+    /// or nonfinite geometry fall back to the default ratio of 0.61.
     pub font_aspect_ratio: f64,
+    /// Prefix for generated element IDs and CSS classes. ASCII identifiers
+    /// starting with a letter or underscore and containing only letters,
+    /// digits, underscores, and hyphens are preserved. Other values are encoded
+    /// as a deterministic ASCII identifier valid in XML, CSS, and URL fragments.
     pub unique_id: Option<String>,
 }
 
@@ -2012,7 +2020,7 @@ fn export_segments_to_html_rich(segments: &[Segment<'_>], options: &ExportHtmlOp
             if let Some(style) = &segment.style {
                 let rule = style.get_html_style(theme);
                 if let Some(link) = &style.link {
-                    text = format!("<a href=\"{link}\">{text}</a>");
+                    text = format!("<a href=\"{}\">{text}</a>", escape_html_rich(link));
                 }
                 if !rule.is_empty() {
                     text = format!("<span style=\"{rule}\">{text}</span>");
@@ -2044,7 +2052,10 @@ fn export_segments_to_html_rich(segments: &[Segment<'_>], options: &ExportHtmlOp
                 let rule = style.get_html_style(theme);
                 let style_no = get_no(&rule);
                 if let Some(link) = &style.link {
-                    text = format!("<a class=\"r{style_no}\" href=\"{link}\">{text}</a>");
+                    text = format!(
+                        "<a class=\"r{style_no}\" href=\"{}\">{text}</a>",
+                        escape_html_rich(link)
+                    );
                 } else {
                     text = format!("<span class=\"r{style_no}\">{text}</span>");
                 }
@@ -2093,6 +2104,11 @@ fn export_segments_to_svg_rich(
     let width = console_width;
     let char_height = 20.0_f64;
     let char_width = char_height * options.font_aspect_ratio;
+    let char_width = if char_width > 0.0 && (char_width * width.max(1) as f64).is_finite() {
+        char_width
+    } else {
+        char_height * 0.61
+    };
     let line_height = char_height * 1.22;
 
     let margin_top = 1.0_f64;
@@ -2145,24 +2161,28 @@ fn export_segments_to_svg_rich(
         .filter(|seg| !seg.is_control())
         .collect();
 
-    let unique_id = options.unique_id.clone().unwrap_or_else(|| {
-        let mut repr = String::new();
-        for seg in &segments {
-            if seg.is_control() {
-                continue;
+    let unique_id = options
+        .unique_id
+        .as_deref()
+        .map(svg_identifier)
+        .unwrap_or_else(|| {
+            let mut repr = String::new();
+            for seg in &segments {
+                if seg.is_control() {
+                    continue;
+                }
+                let _ = FmtWrite::write_fmt(
+                    &mut repr,
+                    format_args!(
+                        "Segment(text={:?},style={:?},control={:?})",
+                        seg.text, seg.style, seg.control
+                    ),
+                );
             }
-            let _ = FmtWrite::write_fmt(
-                &mut repr,
-                format_args!(
-                    "Segment(text={:?},style={:?},control={:?})",
-                    seg.text, seg.style, seg.control
-                ),
-            );
-        }
-        repr.push_str(&options.title);
-        let checksum = adler32(repr.as_bytes());
-        format!("terminal-{checksum}")
-    });
+            repr.push_str(&options.title);
+            let checksum = adler32(repr.as_bytes());
+            format!("terminal-{checksum}")
+        });
 
     let mut y_last = 0usize;
     let mut lines = crate::segment::split_lines(segments.into_iter());
@@ -2216,33 +2236,30 @@ fn export_segments_to_svg_rich(
 
             let all_spaces = text.chars().all(|ch| ch == ' ');
             if !all_spaces {
-                let text_len_chars = text.chars().count();
                 text_group.push(format!(
                     "<text class=\"{unique_id}-{class_name}\" x=\"{}\" y=\"{}\" textLength=\"{}\" clip-path=\"url(#{unique_id}-line-{y})\">{}</text>",
                     (x_cells as f64) * char_width,
                     (y as f64) * line_height + char_height,
-                    char_width * (text_len_chars as f64),
+                    char_width * (text_length as f64),
                     escape_text(text)
                 ));
             }
 
-            x_cells = x_cells.saturating_add(cell_len(text));
+            x_cells = x_cells.saturating_add(text_length);
         }
     }
 
     let mut lines_defs = String::new();
-    if y_last > 0 {
-        for line_no in 0..y_last {
-            let offset = (line_no as f64) * line_height + 1.5;
-            let _ = FmtWrite::write_fmt(
-                &mut lines_defs,
-                format_args!(
-                    "<clipPath id=\"{unique_id}-line-{line_no}\">\n    <rect x=\"0\" y=\"{offset}\" width=\"{}\" height=\"{}\"/>\n            </clipPath>",
-                    char_width * (width as f64),
-                    line_height + 0.25
-                ),
-            );
-        }
+    for line_no in 0..lines.len() {
+        let offset = (line_no as f64) * line_height + 1.5;
+        let _ = FmtWrite::write_fmt(
+            &mut lines_defs,
+            format_args!(
+                "<clipPath id=\"{unique_id}-line-{line_no}\">\n    <rect x=\"0\" y=\"{offset}\" width=\"{}\" height=\"{}\"/>\n            </clipPath>",
+                char_width * (width as f64),
+                line_height + 0.25
+            ),
+        );
     }
 
     let mut styles = String::new();
@@ -2288,7 +2305,7 @@ fn export_segments_to_svg_rich(
     let char_width_s = char_width.to_string();
     let char_height_s = char_height.to_string();
     let line_height_s = line_height.to_string();
-    let terminal_width_s = (char_width * (width as f64) - 1.0).to_string();
+    let terminal_width_s = (char_width * (width as f64) - 1.0).max(0.0).to_string();
     let terminal_height_s = (((y_last as f64) + 1.0) * line_height - 1.0).to_string();
     let width_s = (outer_terminal_width + margin_width).to_string();
     let height_s = (outer_terminal_height + margin_height).to_string();
@@ -2318,11 +2335,47 @@ fn export_segments_to_svg_rich(
 }
 
 fn apply_template(template: &str, vars: &[(&str, &str)]) -> String {
-    let mut out = template.to_string();
-    for (key, value) in vars {
-        out = out.replace(&format!("{{{key}}}"), value);
+    let mut out = String::with_capacity(template.len());
+    let mut remaining = template;
+    while let Some(start) = remaining.find('{') {
+        out.push_str(&remaining[..start]);
+        let after_open = &remaining[start + 1..];
+        if let Some((key, value)) = vars.iter().find(|(key, _)| {
+            after_open
+                .strip_prefix(*key)
+                .is_some_and(|tail| tail.starts_with('}'))
+        }) {
+            // Only scan the original template, never an inserted value. This
+            // also leaves literal CSS braces and unknown fields unchanged.
+            out.push_str(value);
+            remaining = &after_open[key.len() + 1..];
+        } else {
+            out.push('{');
+            remaining = after_open;
+        }
     }
+    out.push_str(remaining);
     out
+}
+
+fn svg_identifier(value: &str) -> String {
+    let valid_start = value
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_');
+    if valid_start
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return value.to_string();
+    }
+
+    let mut identifier = String::from("terminal-id");
+    for byte in value.bytes() {
+        let _ = write!(identifier, "-{byte:02x}");
+    }
+    identifier
 }
 
 fn escape_html_rich(text: &str) -> String {
