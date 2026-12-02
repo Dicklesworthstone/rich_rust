@@ -4521,10 +4521,16 @@ Note how:
 
 Rich can export recorded console output to HTML and SVG formats, preserving colors, styles, and formatting. This enables sharing Rich output as static documents, embedding in web pages, or generating terminal screenshots.
 
-**Implementation note (Rust):** `Console::export_html` / `Console::export_svg` mirror Python Rich's
-HTML/SVG exporters, including the Rich template formats and optional terminal-window chrome.
+**Implementation note (Rust):** `Console::export_html` / `Console::export_svg` use Rich-style
+HTML/SVG template formats and optional terminal-window chrome.
 Advanced knobs are exposed via `Console::export_html_with_options(...)` and
 `Console::export_svg_with_options(...)`.
+Template substitution scans only the original template, preserving literal tokens
+inside inserted source text, titles, and links. HTML hyperlink targets escape
+attribute delimiters. SVG text lengths, background widths, and run positions use
+terminal-cell widths; every rendered row receives a clip definition, including
+the last unterminated row. These intentional correctness fixes are tested through
+the public export APIs; the original Python sample is retained unchanged.
 
 **Requirements:**
 - Console must be created with `record=True` to capture output

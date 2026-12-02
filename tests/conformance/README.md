@@ -227,3 +227,12 @@ HTML/SVG export output is intended to match Python Rich's export templates (incl
 window chrome). For a small, human-readable reference sample, see:
 
 - `tests/conformance/fixtures/python_rich_export.md`
+
+The manual sample is retained unchanged, including its incomplete final-row SVG
+clip definitions. The public `export_fidelity` tests in `tests/e2e_export.rs`
+independently check complete clip coverage and terminal-cell geometry, which
+intentionally correct that upstream behavior and scalar-count text lengths.
+They also verify that inserted text, titles, and URLs cannot be reinterpreted as
+template placeholders, and that HTML links retain properly escaped attributes.
+Additional export regressions cover valid shared SVG identifiers, zero-width
+clipping, and invalid font-ratio fallback without altering the Python sample.

@@ -211,6 +211,183 @@ fn export_html_stylesheet(console: &Console, clear: bool) -> String {
     })
 }
 
+#[test]
+fn export_fidelity_html_templates_preserve_literal_tokens_in_recorded_text() {
+    let console = Console::builder()
+        .record(true)
+        .force_terminal(false)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let source = "{code}|{stylesheet}|{foreground}|{background}|{unknown}";
+    console.print_segments(&[Segment::plain(source)]);
+
+    for inline_styles in [false, true] {
+        let html = console.export_html_with_options(&ExportHtmlOptions {
+            clear: false,
+            inline_styles,
+            code_format: Some(
+                "<style>.example { color: {foreground}; }</style><pre>{code}</pre>|{code}|{unknown}|{"
+                    .to_owned(),
+            ),
+            ..ExportHtmlOptions::default()
+        });
+        assert_eq!(
+            html,
+            format!(
+                "<style>.example {{ color: #000000; }}</style><pre>{source}</pre>|{source}|{{unknown}}|{{"
+            ),
+            "template values must not be parsed as another template"
+        );
+        assert!(console.export_html(false).contains(source));
+    }
+}
+
+#[test]
+fn export_fidelity_html_hyperlinks_escape_attributes_without_changing_targets() {
+    let console = Console::builder()
+        .record(true)
+        .force_terminal(false)
+        .file(Box::new(std::io::sink()))
+        .build();
+    console.print_segments(&[Segment::styled(
+        "<Open & inspect>",
+        Style::new()
+            .bold()
+            .link("https://example.test/?q=\"quoted\"&raw=<value>&template={background}"),
+    )]);
+
+    for inline_styles in [false, true] {
+        let html = console.export_html_with_options(&ExportHtmlOptions {
+            clear: false,
+            inline_styles,
+            code_format: Some("{code}".to_owned()),
+            ..ExportHtmlOptions::default()
+        });
+        assert!(html.contains(
+            "href=\"https://example.test/?q=&quot;quoted&quot;&amp;raw=&lt;value&gt;&amp;template={background}\""
+        ));
+        assert!(html.contains("&lt;Open &amp; inspect&gt;"));
+        assert_eq!(html.matches("<a ").count(), 1);
+        assert_eq!(html.matches("</a>").count(), 1);
+    }
+}
+
+#[test]
+fn export_fidelity_svg_templates_preserve_literal_tokens_in_text_and_titles() {
+    let console = Console::builder()
+        .width(160)
+        .record(true)
+        .force_terminal(false)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let source = "{lines}|{matrix}|{backgrounds}|{styles}|{width}|{unknown}";
+    console.print_segments(&[Segment::plain(source)]);
+    let svg = console.export_svg_with_options(&ExportSvgOptions {
+        clear: false,
+        title: "{lines}{matrix}&<title>".to_owned(),
+        unique_id: Some("literal-tokens".to_owned()),
+        ..ExportSvgOptions::default()
+    });
+    assert!(svg.contains(&format!(">{source}</text>")));
+    assert!(svg.contains(">{lines}{matrix}&amp;&lt;title&gt;</text>"));
+    assert!(svg.contains("viewBox=\"0 0 "));
+
+    let custom = console.export_svg_with_options(&ExportSvgOptions {
+        code_format: Some("{char_width}|{matrix}|{matrix}|{unknown}".to_owned()),
+        font_aspect_ratio: 1.0,
+        ..ExportSvgOptions::default()
+    });
+    assert!(custom.starts_with("20|<text "));
+    assert_eq!(custom.matches(&format!(">{source}</text>")).count(), 2);
+    assert!(custom.ends_with("|{unknown}"));
+}
+
+#[test]
+fn export_fidelity_svg_text_geometry_uses_terminal_cells() {
+    for (source, expected_length) in [
+        ("界", 40),
+        ("e\u{301}", 20),
+        ("a界e\u{301}", 80),
+        ("😀", 40),
+    ] {
+        let console = Console::builder()
+            .width(20)
+            .record(true)
+            .force_terminal(false)
+            .file(Box::new(std::io::sink()))
+            .build();
+        console.print_segments(&[Segment::styled(
+            source,
+            Style::new().bgcolor(Color::parse("red").unwrap()),
+        )]);
+        let svg = console.export_svg_with_options(&ExportSvgOptions {
+            font_aspect_ratio: 1.0,
+            code_format: Some("{matrix}{backgrounds}".to_owned()),
+            ..ExportSvgOptions::default()
+        });
+        assert!(
+            svg.contains(&format!(
+                "x=\"0\" y=\"20\" textLength=\"{expected_length}\""
+            )),
+            "wrong terminal-cell geometry for {source:?}: {svg}"
+        );
+        assert!(svg.contains(&format!("x=\"0\" y=\"1.5\" width=\"{expected_length}\"")));
+    }
+}
+
+#[test]
+fn export_fidelity_svg_styled_runs_share_cell_geometry() {
+    let console = Console::builder()
+        .width(20)
+        .record(true)
+        .force_terminal(false)
+        .file(Box::new(std::io::sink()))
+        .build();
+    console.print_segments(&[
+        Segment::styled("界", Style::new().bold()),
+        Segment::styled("e\u{301}", Style::new().italic()),
+        Segment::plain("X"),
+    ]);
+    let svg = console.export_svg_with_options(&ExportSvgOptions {
+        font_aspect_ratio: 1.0,
+        code_format: Some("{matrix}".to_owned()),
+        ..ExportSvgOptions::default()
+    });
+    assert!(svg.contains("x=\"0\" y=\"20\" textLength=\"40\""));
+    assert!(svg.contains("x=\"40\" y=\"20\" textLength=\"20\""));
+    assert!(svg.contains("x=\"60\" y=\"20\" textLength=\"20\""));
+}
+
+#[test]
+fn export_fidelity_svg_defines_clipping_for_every_referenced_line() {
+    let clip_reference = regex::Regex::new(r#"clip-path="url\(#([^)]*)\)""#).unwrap();
+    for source in ["one", "one\ntwo", "one\ntwo\n", ""] {
+        let console = Console::builder()
+            .width(20)
+            .record(true)
+            .force_terminal(false)
+            .file(Box::new(std::io::sink()))
+            .build();
+        console.print_segments(&[Segment::plain(source)]);
+        let svg = console.export_svg_with_options(&ExportSvgOptions {
+            unique_id: Some("complete-lines".to_owned()),
+            ..ExportSvgOptions::default()
+        });
+        for (line_no, line) in source.lines().enumerate() {
+            assert!(svg.contains(&format!(
+                "clip-path=\"url(#complete-lines-line-{line_no})\">{line}</text>"
+            )));
+        }
+        for reference in clip_reference.captures_iter(&svg) {
+            let id = &reference[1];
+            assert!(
+                svg.contains(&format!("<clipPath id=\"{id}\">")),
+                "undefined clip {id:?} when exporting {source:?}"
+            );
+        }
+    }
+}
+
 // =============================================================================
 // HTML Export: Basic Structure
 // =============================================================================

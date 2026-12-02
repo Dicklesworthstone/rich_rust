@@ -959,12 +959,12 @@ let svg = console.export_svg(true);     // true = clear buffer after
 terminal-window chrome). SVG is rendered with SVG primitives (`<text>`, `<rect>`, clip paths),
 so it works in browsers and in many SVG-capable viewers (no `<foreignObject>` required).
 
-Exported text and titles retain literal template-looking strings such as
-`{background}`. HTML links preserve quoted and entity-containing URLs through
-attribute escaping. SVG positions and text lengths follow terminal-cell widths,
-and clipping works for output without a final newline. Custom SVG identifiers
-are encoded when necessary for valid XML/CSS references; invalid font ratios
-fall back to the default geometry.
+Recorded text and titles remain literal even when they contain template tokens
+such as `{foreground}` or `{lines}`. HTML escapes hyperlink attributes. SVG text,
+backgrounds, and styled runs share terminal-cell geometry for CJK, emoji, and
+combining marks, and clipping includes the final row without a trailing newline.
+Custom SVG identifiers are encoded when necessary for valid XML/CSS references;
+invalid font ratios fall back to the default geometry.
 
 For a quick demo of export capabilities, run:
 ```bash
@@ -1444,7 +1444,7 @@ cargo run --bin demo_showcase --features showcase -- \
 - **Limited input:** rich_rust includes prompts/pager/status helpers, but it is not a full TUI/input widget framework. For complex input, use crates like `dialoguer`, `rustyline`, or `inquire`.
 - **No async:** Rendering is synchronous; wrap in `spawn_blocking` if needed
 - **Live redirection:** `Live` can redirect process-wide stdout/stderr in interactive terminals (TTY-only). In piped/non-interactive contexts it stays disabled; use `live.stdout_proxy()` / `live.stderr_proxy()` for external writers.
-- **HTML/SVG export:** Export is intended to match Python Rich's HTML/SVG export behavior and templates.
+- **HTML/SVG export:** Exports use Rich-style templates with corrections for literal content, Unicode cell geometry, and final-row clipping; exact byte-for-byte parity is not claimed.
 
 ---
 

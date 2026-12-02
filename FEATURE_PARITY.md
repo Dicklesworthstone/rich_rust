@@ -223,8 +223,8 @@ Python Rich conformance fixture harness (51 cases).
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | ANSI output | Styled ANSI rendering | Implemented | `Style::render_ansi` + `Console::write_segments` | Unit/regression tests |
-| HTML export | Console export to HTML | Implemented | `Console::export_html`, `Console::export_html_with_options` | Rich-style templates, stylesheet mode by default, and optional inline styles. Hyperlink attributes are escaped, and template fields inside recorded text remain literal. Public export regressions cover both style modes. |
-| SVG export | Console export to SVG | Implemented | `Console::export_svg`, `Console::export_svg_with_options` | SVG primitives and terminal-window chrome. Text lengths and positions use terminal cells, including CJK and combining text within a segment. Every row has a clipping definition, including unterminated final rows. Literal template fields, custom identifiers, zero-width output, and invalid font ratios have public regressions. |
+| HTML export | Console export to HTML | Implemented | `Console::export_html`, `Console::export_html_with_options` | Rich-style templates with stylesheet or inline styles. Template values remain literal; hyperlink targets are escaped as HTML attributes. Public `export_fidelity` regressions cover source tokens, custom templates, and quoted URLs in both modes. |
+| SVG export | Console export to SVG | Implemented | `Console::export_svg`, `Console::export_svg_with_options` | Rich-style SVG primitives and optional terminal-window chrome. Text and background geometry use terminal cells, and every rendered row has a clip definition. Public export regressions cover CJK, emoji, combining marks, styled runs, literal source/title tokens, unterminated final rows, custom identifiers, zero-width output, and invalid font ratios. These correctness fixes intentionally differ from upstream scalar-count geometry and incomplete row clips; the original Python reference is retained. |
 
 ---
 
