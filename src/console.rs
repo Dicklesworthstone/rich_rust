@@ -606,15 +606,6 @@ impl Console {
         self.force_terminal.unwrap_or(self.is_terminal)
     }
 
-    /// Terminal detection result without `force_terminal` overrides.
-    ///
-    /// This is used for behaviors that must not affect non-TTY contexts even if
-    /// a caller forces terminal rendering (e.g. process-wide stdio redirection).
-    #[must_use]
-    pub(crate) const fn is_terminal_detected(&self) -> bool {
-        self.is_terminal
-    }
-
     /// Get the color system in use.
     #[must_use]
     pub fn color_system(&self) -> Option<ColorSystem> {

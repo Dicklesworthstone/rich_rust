@@ -1,0 +1,456 @@
+//! Process-wide Live redirection through a real terminal.
+//!
+//! Each scenario runs in its own Python-created PTY. This exercises actual
+//! stdout/stderr descriptors without redirecting the integration-test runner,
+//! and bounds ownership failures that can otherwise deadlock during teardown.
+
+#![cfg(unix)]
+#![forbid(unsafe_code)]
+
+use std::io::{self, IsTerminal, Write};
+use std::process::Command;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use rich_rust::Console;
+use rich_rust::live::{Live, LiveOptions};
+use rich_rust::text::Text;
+
+const CHILD_SCENARIO: &str = "RICH_RUST_INTERNAL_LIVE_STDIO_PTY_SCENARIO";
+
+fn test_console() -> Arc<Console> {
+    Console::builder()
+        .width(80)
+        .markup(false)
+        .highlight(false)
+        .emoji(false)
+        .build()
+        .shared()
+}
+
+fn live_options(stdout: bool, stderr: bool) -> LiveOptions {
+    LiveOptions {
+        screen: true,
+        auto_refresh: false,
+        transient: true,
+        redirect_stdout: stdout,
+        redirect_stderr: stderr,
+        ..LiveOptions::default()
+    }
+}
+
+fn assert_capture(mode: (bool, bool)) {
+    assert_eq!(
+        io::stdout().is_terminal(),
+        !mode.0,
+        "stdout descriptor does not match the requested capture"
+    );
+    assert_eq!(
+        io::stderr().is_terminal(),
+        !mode.1,
+        "stderr descriptor does not match the requested capture"
+    );
+}
+
+fn counted_live(
+    console: Arc<Console>,
+    mode: (bool, bool),
+    label: &'static str,
+) -> (Live, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let render_calls = Arc::clone(&calls);
+    let live =
+        Live::with_options(console, live_options(mode.0, mode.1)).get_renderable(move || {
+            render_calls.fetch_add(1, Ordering::SeqCst);
+            Box::new(Text::new(label))
+        });
+    (live, calls)
+}
+
+fn checkpoint(stage: &str, calls: Option<&AtomicUsize>) {
+    let before = calls.map(|calls| calls.load(Ordering::SeqCst));
+    {
+        let mut stdout = io::stdout().lock();
+        // Format before writing so the pipe sees one short marker, not the
+        // formatter's fragments separated by asynchronous Live redraws.
+        stdout
+            .write_all(format!("PTY_{stage}_OUT\n").as_bytes())
+            .expect("write stdout checkpoint");
+        stdout.flush().expect("flush stdout checkpoint");
+    }
+    {
+        let mut stderr = io::stderr().lock();
+        stderr
+            .write_all(format!("PTY_{stage}_ERR\n").as_bytes())
+            .expect("write stderr checkpoint");
+        stderr.flush().expect("flush stderr checkpoint");
+    }
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .expect("receive PTY harness control");
+    assert_eq!(input.trim_end(), stage, "unexpected PTY harness control");
+    if let (Some(calls), Some(before)) = (calls, before) {
+        assert!(
+            calls.load(Ordering::SeqCst) > before,
+            "redirected stream output bypassed its owning Live display"
+        );
+    }
+}
+
+fn require_conflict(owner: &Live, contender: &Live) {
+    match contender.start(true) {
+        Err(error) => assert_eq!(
+            error.kind(),
+            io::ErrorKind::WouldBlock,
+            "another Console must receive a nonblocking ownership error"
+        ),
+        Ok(()) => {
+            // Preserve a diagnostic even if the broken redirection graph
+            // cannot deliver stdout or stderr. Owner-first teardown exposes
+            // the original out-of-order restoration / pipe-reader deadlock.
+            let mut terminal = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/tty")
+                .expect("open child controlling terminal");
+            writeln!(terminal, "PTY_CONFLICT_ACCEPTED")
+                .expect("report overlapping process-wide redirection");
+            terminal.flush().expect("flush overlap diagnostic");
+            let _ = owner.stop();
+            let _ = contender.stop();
+            panic!("independent Consoles installed overlapping Live stdio sessions");
+        }
+    }
+}
+
+fn run_ownership_child(scenario: &str) {
+    let (owner_mode, contender_mode) = match scenario {
+        "stdout_stdout" => ((true, false), (true, false)),
+        "stderr_stderr" => ((false, true), (false, true)),
+        "stdout_stderr" => ((true, false), (false, true)),
+        "stderr_stdout" => ((false, true), (true, false)),
+        "both" | "fresh_console" | "nested" => ((true, true), (true, true)),
+        _ => panic!("unknown Live ownership scenario: {scenario}"),
+    };
+    let owner_console = test_console();
+    assert!(
+        owner_console.is_terminal(),
+        "PTY must enable real redirection"
+    );
+    // Most scenarios intentionally cache terminal detection before the first
+    // redirect; the late-constructed Console case checks the opposite order.
+    let contender_console = (scenario != "fresh_console").then(test_console);
+    if let Some(console) = &contender_console {
+        assert!(console.is_terminal());
+    }
+    let (owner, owner_calls) = counted_live(Arc::clone(&owner_console), owner_mode, "OWNER_FRAME");
+    owner.start(true).expect("start first Console's Live");
+    assert_capture(owner_mode);
+    let contender_console = contender_console.unwrap_or_else(|| {
+        assert!(!io::stdout().is_terminal());
+        let console = test_console();
+        assert!(
+            !console.is_terminal(),
+            "captured stdout is currently a pipe"
+        );
+        console
+    });
+    let (contender, contender_calls) =
+        counted_live(contender_console, contender_mode, "CONTENDER_FRAME");
+    checkpoint("OWNER_READY", Some(&owner_calls));
+
+    require_conflict(&owner, &contender);
+    assert_capture(owner_mode);
+    assert_eq!(contender_calls.load(Ordering::SeqCst), 0);
+    // Stopping a refused handle must not restore somebody else's terminal.
+    if scenario != "stderr_stdout" {
+        contender.stop().expect("stop refused handle before owner");
+    }
+    checkpoint("REFUSED", Some(&owner_calls));
+
+    if scenario == "nested" {
+        let (child, child_calls) = counted_live(owner_console, (true, true), "CHILD_FRAME");
+        child
+            .start(true)
+            .expect("same-Console child shares ownership");
+        owner
+            .stop()
+            .expect("retire original registration before child");
+        require_conflict(&child, &contender);
+        assert_capture(owner_mode);
+        checkpoint("OWNER_RETIRED", Some(&child_calls));
+        child
+            .stop()
+            .expect("last same-Console child releases ownership");
+    } else {
+        owner.stop().expect("stop original stdio owner");
+    }
+    contender.stop().expect("stop refused handle after owner");
+    assert_capture((false, false));
+    checkpoint("OWNER_STOPPED", None);
+
+    contender
+        .start(true)
+        .expect("retry refused handle after release");
+    assert_capture(contender_mode);
+    // A late-created Console retains its nonterminal rendering capabilities,
+    // while the restored descriptors now allow actual stdio capture. Its
+    // transient noninteractive display does not invoke a render factory.
+    let retry_calls = (scenario != "fresh_console").then_some(contender_calls.as_ref());
+    checkpoint("CONTENDER_READY", retry_calls);
+    contender.stop().expect("stop subsequent owner");
+    assert_capture((false, false));
+    checkpoint("CONTENDER_STOPPED", None);
+}
+
+struct FailFirstFlush(bool);
+
+impl Write for FailFirstFlush {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        io::stdout().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.0) {
+            Err(io::Error::other("injected terminal setup failure"))
+        } else {
+            io::stdout().flush()
+        }
+    }
+}
+
+fn run_rollback_child(scenario: &str) {
+    let next_console = test_console();
+    if scenario == "setup_failure" {
+        let console = Console::builder()
+            .width(80)
+            .file(Box::new(FailFirstFlush(true)))
+            .build()
+            .shared();
+        let failed = Live::with_options(console, live_options(true, true));
+        let error = failed.start(false).expect_err("terminal setup must fail");
+        assert_eq!(error.to_string(), "injected terminal setup failure");
+    } else {
+        let failed = Live::with_options(test_console(), live_options(true, true))
+            .get_renderable(|| std::panic::panic_any(97_u64));
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failed.start(true)))
+            .expect_err("initial renderer should unwind after installing redirects");
+        assert_eq!(payload.downcast_ref::<u64>(), Some(&97));
+    }
+    assert_capture((false, false));
+    checkpoint("ROLLBACK_READY", None);
+    let (next, calls) = counted_live(next_console, (true, true), "RECOVERED_FRAME");
+    next.start(true)
+        .expect("failed startup releases process ownership");
+    assert_capture((true, true));
+    checkpoint("RECOVERED_READY", Some(&calls));
+    next.stop().expect("stop recovered session");
+    assert_capture((false, false));
+    checkpoint("RECOVERED_STOPPED", None);
+}
+
+fn run_restart_child() {
+    let console = test_console();
+    let next_console = test_console();
+    let handle = Arc::new(Mutex::new(None::<Live>));
+    let callback_handle = Arc::clone(&handle);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let render_calls = Arc::clone(&calls);
+    let live = Live::with_options(console, live_options(true, true)).get_renderable(move || {
+        render_calls.fetch_add(1, Ordering::SeqCst);
+        let restarting = callback_handle.lock().unwrap().take();
+        if let Some(live) = restarting {
+            live.stop()
+                .expect("initial callback stops its first session");
+            live.start(false)
+                .expect("startup guard must release its obsolete ownership lease");
+        }
+        Box::new(Text::new("RESTARTED_FRAME"))
+    });
+    *handle.lock().unwrap() = Some(live.clone());
+    live.start(true)
+        .expect("initial callback can establish a replacement session");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    assert_capture((true, true));
+    checkpoint("RESTARTED_READY", Some(&calls));
+    live.stop().expect("stop replacement session");
+    assert_capture((false, false));
+    checkpoint("RESTARTED_STOPPED", None);
+
+    let (next, next_calls) = counted_live(next_console, (true, true), "NEXT_OWNER_FRAME");
+    next.start(true)
+        .expect("another Console can claim ownership after callback restart");
+    assert_capture((true, true));
+    checkpoint("NEXT_OWNER_READY", Some(&next_calls));
+    next.stop().expect("stop next independent owner");
+    assert_capture((false, false));
+    checkpoint("NEXT_OWNER_STOPPED", None);
+}
+
+const PTY_DRIVER: &str = r#"
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+
+def global_timeout(_signal, _frame):
+    raise TimeoutError('Live stdio PTY harness exceeded its 90-second deadline')
+
+
+signal.signal(signal.SIGALRM, global_timeout)
+signal.alarm(90)
+BINARY = sys.argv[1]
+SCENARIO_ENV = 'RICH_RUST_INTERNAL_LIVE_STDIO_PTY_SCENARIO'
+CONTROLS = (b'\x1b[?25l', b'\x1b[?25h', b'\x1b[?1049h', b'\x1b[?1049l')
+
+
+def run_case(scenario):
+    pid, master = pty.fork()
+    if pid == 0:
+        env = os.environ.copy()
+        env[SCENARIO_ENV] = scenario
+        env['TERM'] = 'xterm-256color'
+        env['NO_COLOR'] = '1'
+        env['RUST_BACKTRACE'] = '0'
+        os.execve(BINARY, [BINARY, '--exact', 'live_stdio_terminal_ownership',
+                          '--nocapture', '--test-threads=1'], env)
+
+    transcript = bytearray()
+    status = None
+    eof = False
+
+    def collect(timeout):
+        nonlocal eof
+        if eof:
+            return
+        ready, _, _ = select.select([master], [], [], timeout)
+        if not ready:
+            return
+        try:
+            chunk = os.read(master, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            chunk = b''
+        if chunk:
+            transcript.extend(chunk)
+        else:
+            eof = True
+
+    def read_until(marker):
+        deadline = time.monotonic() + 8
+        while marker not in transcript:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or eof:
+                raise AssertionError(
+                    f'{scenario}: missing {marker!r}; terminal transcript={bytes(transcript)!r}'
+                )
+            collect(min(remaining, 0.1))
+
+    def checkpoint(stage, expected_controls):
+        read_until(f'PTY_{stage}_OUT'.encode())
+        read_until(f'PTY_{stage}_ERR'.encode())
+        counts = tuple(transcript.count(control) for control in CONTROLS)
+        assert counts == expected_controls, (
+            f'{scenario}/{stage}: changed terminal ownership; '
+            f'cursor-hide/show and alternate-enter/leave counts {counts}, '
+            f'expected {expected_controls}; transcript={bytes(transcript)!r}'
+        )
+        os.write(master, stage.encode() + b'\n')
+
+    def wait_for_exit():
+        nonlocal status
+        deadline = time.monotonic() + 8
+        while True:
+            done, child_status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = child_status
+                while not eof and select.select([master], [], [], 0)[0]:
+                    collect(0)
+                return child_status
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'{scenario}: child did not exit after final checkpoint')
+            collect(0.05)
+
+    try:
+        if scenario == 'initial_restart':
+            checkpoint('RESTARTED_READY', (2, 1, 2, 1))
+            checkpoint('RESTARTED_STOPPED', (2, 2, 2, 2))
+            checkpoint('NEXT_OWNER_READY', (3, 2, 3, 2))
+            checkpoint('NEXT_OWNER_STOPPED', (3, 3, 3, 3))
+        elif scenario in ('setup_failure', 'initial_panic'):
+            hides = 0 if scenario == 'setup_failure' else 1
+            checkpoint('ROLLBACK_READY', (hides, 1, 1, 1))
+            checkpoint('RECOVERED_READY', (hides + 1, 1, 2, 1))
+            checkpoint('RECOVERED_STOPPED', (hides + 1, 2, 2, 2))
+        else:
+            checkpoint('OWNER_READY', (1, 0, 1, 0))
+            checkpoint('REFUSED', (1, 0, 1, 0))
+            if scenario == 'nested':
+                checkpoint('OWNER_RETIRED', (1, 0, 1, 0))
+            checkpoint('OWNER_STOPPED', (1, 1, 1, 1))
+            # Explicit screen/cursor controls are emitted even when this
+            # Console cached nonterminal capabilities before its retry.
+            checkpoint('CONTENDER_READY', (2, 1, 2, 1))
+            checkpoint('CONTENDER_STOPPED', (2, 2, 2, 2))
+        status = wait_for_exit()
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
+            f'{scenario}: child failed; terminal transcript={bytes(transcript)!r}'
+        )
+        print(f'PASS Live stdio PTY {scenario}')
+    finally:
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        os.close(master)
+
+
+for scenario in ('both', 'stdout_stdout', 'stderr_stderr', 'stdout_stderr',
+                 'stderr_stdout', 'fresh_console', 'nested', 'setup_failure',
+                 'initial_panic', 'initial_restart'):
+    run_case(scenario)
+"#;
+
+#[test]
+fn live_stdio_terminal_ownership() {
+    if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
+        match scenario.as_str() {
+            "setup_failure" | "initial_panic" => run_rollback_child(&scenario),
+            "initial_restart" => run_restart_child(),
+            _ => run_ownership_child(&scenario),
+        }
+        return;
+    }
+
+    let binary = std::env::current_exe().expect("locate Live terminal integration-test executable");
+    let output = match Command::new("python3")
+        .args(["-c", PTY_DRIVER])
+        .arg(binary)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("SKIP Live stdio terminal regression: python3 is unavailable");
+            return;
+        }
+        Err(error) => panic!("could not launch Live stdio terminal regression: {error}"),
+    };
+    assert!(
+        output.status.success(),
+        "Live stdio terminal regression failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

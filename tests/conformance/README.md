@@ -76,6 +76,15 @@ real-PTY or cross-Console process-global redirection behavior.
 Two further coordinated unit cases verify retained-driver refresh after an
 obsolete startup fails and prevent worker publication during final retirement.
 
+The separate `tests/live_stdio_terminal.rs` harness uses Python's standard-library
+PTY support to execute ten isolated Unix scenarios with real stdout/stderr
+descriptors. It reproduces overlapping capture and owner-first teardown hanging
+before the lease fix, then checks `WouldBlock` before terminal changes, descriptor
+ownership, mixed streams, nested lifetime, retry, setup rollback, initial unwind,
+and callback stop/restart. Each checkpoint writes a complete marker in one call
+to isolate ownership from arbitrary read-chunk framing. These cases do not claim
+that immediate stop drains all bytes still queued in the underlying pipes.
+
 Live unwind regressions preserve the original final-render or hook panic while
 checking terminal cleanup, preceding log rows, and callback-created sessions.
 A bounded subprocess verifies that dropping during an existing unwind skips

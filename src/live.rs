@@ -3,7 +3,7 @@
 //! This module implements Rich-style Live updates with cursor control.
 
 use std::io;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -216,6 +216,7 @@ pub(crate) struct LiveFinish {
 struct LiveStartup<'a> {
     live: &'a Live,
     generation: Option<usize>,
+    stdio_lease: Option<Arc<StdioRedirectLease>>,
 }
 
 impl Drop for LiveStartup<'_> {
@@ -293,10 +294,17 @@ impl Live {
     /// Failed initialization releases this registration and attempts terminal
     /// cleanup, so the same handle may be started again. The original startup
     /// error is returned even if cleanup also encounters an I/O error.
+    ///
+    /// Process-wide stdout/stderr capture belongs to one Console at a time.
+    /// A new root requesting capture returns [`io::ErrorKind::WouldBlock`]
+    /// while another capture is active or completing shutdown, before changing
+    /// the display. Reuse the active Console, disable both redirection options,
+    /// or retry after its final stop completes.
     pub fn start(&self, refresh: bool) -> io::Result<()> {
         let mut startup = LiveStartup {
             live: self,
             generation: None,
+            stdio_lease: None,
         };
         {
             // Publish a fully initialized terminal session before another
@@ -304,15 +312,26 @@ impl Live {
             // this transition; only terminal setup writes occur inside it.
             let _transition = self.inner.console.live_transition();
             let mut generation = lock_recover(&self.inner.lifecycle_generation);
-            if self.inner.started.swap(true, Ordering::SeqCst) {
+            if self.inner.started.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            // An existing driver retains its original capture policy. New
+            // roots reserve process stdio before registration or terminal
+            // writes, so refusal cannot undo another Console's cursor state.
+            startup.stdio_lease = if self.inner.console.live_driver().is_none() {
+                StdioRedirectLease::reserve(&self.inner.console, &self.inner.options())?
+            } else {
+                None
+            };
+            self.inner.started.store(true, Ordering::SeqCst);
             *generation = generation.wrapping_add(1);
             if !self.inner.console.set_live(&self.inner) {
                 return Ok(());
             }
             startup.generation = Some(*generation);
-            if let Err(error) = self.inner.initialize_root() {
+            // Retain this lease through rollback even if redirect construction
+            // fails or terminal setup returns before it can install a capture.
+            if let Err(error) = self.inner.initialize_root(startup.stdio_lease.clone()) {
                 self.inner.started.store(false, Ordering::SeqCst);
                 *generation = generation.wrapping_add(1);
                 if let Some(driver) = self.inner.console.clear_live(&self.inner) {
@@ -339,6 +358,9 @@ impl Live {
             }
         }
 
+        // The installed redirect now owns its reservation. Do not retain an
+        // extra lease across user code that may stop and restart this display.
+        drop(startup.stdio_lease.take());
         if refresh {
             self.refresh()?;
         }
@@ -408,7 +430,10 @@ impl Drop for Live {
 }
 
 impl LiveInner {
-    fn initialize_root(self: &Arc<Self>) -> io::Result<()> {
+    fn initialize_root(
+        self: &Arc<Self>,
+        stdio_lease: Option<Arc<StdioRedirectLease>>,
+    ) -> io::Result<()> {
         *lock_recover(&self.live_render) = LiveRender::default();
         let options = self.options();
         if options.screen {
@@ -423,7 +448,7 @@ impl LiveInner {
 
         // Process-wide redirection is enabled only for a real interactive
         // terminal, never for forced-terminal test writers or piped output.
-        self.maybe_start_stdio_redirect()?;
+        self.maybe_start_stdio_redirect(stdio_lease)?;
         self.console
             .push_render_hook(Arc::clone(self) as Arc<dyn RenderHook>);
         Ok(())
@@ -615,26 +640,25 @@ impl LiveInner {
         }
     }
 
-    fn maybe_start_stdio_redirect(&self) -> io::Result<()> {
-        let options = self.options();
-        if !options.redirect_stdout && !options.redirect_stderr {
+    fn maybe_start_stdio_redirect(
+        &self,
+        stdio_lease: Option<Arc<StdioRedirectLease>>,
+    ) -> io::Result<()> {
+        let Some(lease) = stdio_lease else {
             return Ok(());
-        }
-
-        // Never override process stdio when stdout isn't a real terminal.
-        if !self.console.is_terminal_detected() || self.console.is_dumb_terminal() {
-            return Ok(());
-        }
+        };
 
         // Idempotent: only one redirect instance per LiveInner.
         if lock_recover(&self.stdio_redirect).is_some() {
             return Ok(());
         }
 
+        let options = self.options();
         let mut redirect = StdioRedirect::start(
             &self.console,
             options.redirect_stdout,
             options.redirect_stderr,
+            lease,
         )?;
 
         // If we redirected stdout, keep Console writing to the original stdout to avoid recursion.
@@ -837,6 +861,43 @@ impl<T: Write> Write for OverrideWriter<T> {
     }
 }
 
+static STDIO_REDIRECT_OWNED: Mutex<bool> = Mutex::new(false);
+
+/// A shared startup/session reservation, never a lock held across user code.
+struct StdioRedirectLease;
+
+impl StdioRedirectLease {
+    fn reserve(console: &Console, options: &LiveOptions) -> io::Result<Option<Arc<Self>>> {
+        if (!options.redirect_stdout && !options.redirect_stderr) || console.is_dumb_terminal() {
+            return Ok(None);
+        }
+
+        // Check ownership before probing stdout: an owner's pipe is not a
+        // terminal, including for Consoles constructed while capture is active.
+        // Serialize this short probe so concurrent non-TTY starts never see a
+        // temporary reservation as a real owner. No writes or callbacks occur
+        // under this mutex.
+        let mut owned = lock_recover(&STDIO_REDIRECT_OWNED);
+        if *owned {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Live stdout/stderr capture is active or completing shutdown; reuse the active Console, disable redirection, or retry after its final stop",
+            ));
+        }
+        if !io::stdout().is_terminal() {
+            return Ok(None);
+        }
+        *owned = true;
+        Ok(Some(Arc::new(Self)))
+    }
+}
+
+impl Drop for StdioRedirectLease {
+    fn drop(&mut self) {
+        *lock_recover(&STDIO_REDIRECT_OWNED) = false;
+    }
+}
+
 struct StdioRedirect {
     stop: Arc<AtomicBool>,
     stdout_override: Option<Arc<Mutex<StdoutOverride>>>,
@@ -845,6 +906,9 @@ struct StdioRedirect {
     stderr_reader: Option<JoinHandle<()>>,
     pump: Option<JoinHandle<()>>,
     console_original_writer: Option<Box<dyn Write + Send>>,
+    // Release only after overrides, writers and joined workers are finished.
+    // Startup also retains a clone until terminal rollback has completed.
+    _lease: Option<Arc<StdioRedirectLease>>,
 }
 
 impl StdioRedirect {
@@ -852,6 +916,7 @@ impl StdioRedirect {
         console: &Arc<Console>,
         redirect_stdout: bool,
         redirect_stderr: bool,
+        lease: Arc<StdioRedirectLease>,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -938,6 +1003,7 @@ impl StdioRedirect {
             stderr_reader,
             pump: Some(pump),
             console_original_writer: None,
+            _lease: Some(lease),
         })
     }
 
@@ -1968,6 +2034,7 @@ mod tests {
                 stderr_reader: Some(thread::spawn(|| {})),
                 pump: Some(handle_rx.recv().unwrap()),
                 console_original_writer: None,
+                _lease: None,
             };
 
             redirect.restore_stdio();
@@ -2020,6 +2087,7 @@ mod tests {
             stderr_reader: None,
             pump: Some(pump),
             console_original_writer: None,
+            _lease: None,
         });
 
         let stopping = live.clone();
@@ -2060,6 +2128,7 @@ mod tests {
             stderr_reader: None,
             pump: None,
             console_original_writer: Some(saved_writer),
+            _lease: None,
         });
 
         // Pause old cleanup after its driver has been retired but before its
@@ -2096,6 +2165,7 @@ mod tests {
                 stderr_reader: None,
                 pump: None,
                 console_original_writer: Some(saved_writer),
+                _lease: None,
             });
             start_tx.send(()).unwrap();
         });

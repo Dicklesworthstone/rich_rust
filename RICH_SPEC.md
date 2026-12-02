@@ -3075,9 +3075,19 @@ the saved Console writer and OS overrides are restored before another root may
 start. Worker publication checks the current driver and a nonempty registration
 list while holding the transition lock, preventing a late start from leaving an
 orphan refresh thread. Rollback of an obsolete startup still reconciles the
-worker for surviving registrations. This coordinates one Console only;
-process-global redirection ownership across
-independent Consoles remains a separate concern.
+worker for surviving registrations.
+
+Process-wide stdout/stderr capture has an exclusive shared lease across
+Consoles. A new root reserves it before registration or terminal writes; an
+active or retiring capture causes `WouldBlock` without changing the refused
+display. Nested displays reuse their Console's driver and capture policy. The
+registry mutex protects only the ownership check, actual stdout terminal probe,
+and reservation. The lease, rather than a mutex guard, survives initialization,
+rollback, restoration, and worker retirement. The startup guard releases its
+extra lease reference before initial user rendering so a callback can stop and
+restart the session. Actual descriptor checks also handle Consoles constructed
+while the previous owner redirected stdout to a pipe. Cached rendering
+capabilities remain unchanged. No capture is installed for nonterminal stdout.
 
 Startup owns a registration generation. Failed terminal setup or initial
 refresh removes only that registration and attempts cleanup without rendering
