@@ -301,8 +301,8 @@ impl FakeTerminal {
 
     /// Move cursor by relative amount.
     pub fn move_cursor(&mut self, col_delta: isize, row_delta: isize) {
-        let new_col = (self.cursor_col as isize + col_delta).max(0) as usize;
-        let new_row = (self.cursor_row as isize + row_delta).max(0) as usize;
+        let new_col = self.cursor_col.saturating_add_signed(col_delta);
+        let new_row = self.cursor_row.saturating_add_signed(row_delta);
         self.set_cursor(new_col, new_row);
     }
 

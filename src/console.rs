@@ -91,7 +91,7 @@ use time::OffsetDateTime;
 use crate::color::{ColorSystem, DEFAULT_TERMINAL_THEME, SVG_EXPORT_THEME, TerminalTheme};
 use crate::emoji;
 use crate::highlighter::{Highlighter, ReprHighlighter};
-use crate::live::LiveInner;
+use crate::live::{LiveFinish, LiveInner};
 use crate::markup;
 use crate::measure::{Measurement, RichMeasure};
 use crate::protocol::{RichCast, RichCastOutput};
@@ -781,7 +781,7 @@ impl Console {
     pub(crate) fn finish_live(
         &self,
         live: &Arc<LiveInner>,
-        final_segments: impl FnOnce() -> (Vec<Segment<'static>>, Vec<ControlCode>),
+        final_segments: impl FnOnce() -> LiveFinish,
     ) -> io::Result<bool> {
         let mut file = lock_recover(&self.file);
         {
@@ -804,23 +804,39 @@ impl Console {
         self.remove_render_hook(&hook);
         // All user rendering is complete. Only cursor placement and terminal
         // cleanup are computed here, atomically with the final output.
-        let (segments, cleanup) = final_segments();
-        let mut result = if segments.is_empty() {
-            Ok(())
+        let LiveFinish {
+            segments,
+            cleanup,
+            unwritten_cleanup,
+        } = final_segments();
+        let (mut result, hook_panic) = if segments.is_empty() {
+            (Ok(()), None)
         } else {
             let hooks = lock_recover(&self.render_hooks).clone();
-            let segments = self.apply_render_hooks(segments, &hooks);
-            self.write_segments_raw(&mut *file, &segments, true)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.apply_render_hooks(segments, &hooks)
+            })) {
+                Ok(segments) => (self.write_segments_raw(&mut *file, &segments, true), None),
+                Err(payload) => (Ok(()), Some(payload)),
+            }
+        };
+        let cleanup = if hook_panic.is_some() {
+            unwritten_cleanup
+        } else {
+            cleanup
         };
         // Cleanup bypasses user hooks and is attempted even after a failed
         // final write. Keep the writer locked so a new session cannot have its
         // cursor or alternate screen undone by this session's cleanup.
-        for control in cleanup {
-            let cleanup_result =
-                self.write_segments_raw(&mut *file, &[Segment::control(vec![control])], true);
+        for segment in cleanup {
+            let cleanup_result = self.write_segments_raw(&mut *file, &[segment], true);
             if result.is_ok() {
                 result = cleanup_result;
             }
+        }
+        drop(file);
+        if let Some(payload) = hook_panic {
+            std::panic::resume_unwind(payload);
         }
         result.map(|()| true)
     }

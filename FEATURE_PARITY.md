@@ -236,6 +236,13 @@ Python Rich conformance fixture harness (51 cases).
 | Layout | Layout engine | Implemented | `src/renderables/layout.rs` | Ratio-based row/column splits with named lookups. Integer allocation freezes binding minimums and carries fractional remainders without exceeding the viewport. Regression tests exercise four-pane narrow resizes, fixed sizes, and extreme ratios/minimums. Infeasible minimums are clipped to the available region. `Layout::refresh_screen` repaints a named alternate-screen pane or subtree. The `named_layout_refresh` tests check cursor positions, padding, isolation from sibling renderers, and screen-session changes. |
 | Logging | Rich logging handler | Implemented | `src/logging.rs` | `RichLogger` renders time, level, message, and linked source columns through the active console. Wrapped messages retain their column; narrow consoles stack fields when needed. Semantic themes and configurable message highlighters apply per record. Reference regressions include Python Rich 13.9.4 output at three widths, Unicode timestamps, links, hooks, and optional tracing. `RichTracingLayer` includes root-to-leaf span context, updated fields, and explicit parents. With rich tracebacks enabled, typed ERROR event fields retain their real bounded source chains and field names. The message and reports share one print transaction. Regressions cover cross-thread spans, multiple layers, literal fields/quotes, one highlighter invocation, multiple errors, source cycles, filtering, and complete-record hooks. |
 
+With panic unwinding enabled, Live attempts terminal and stdio cleanup before
+resuming a final-render or final-hook panic with its original payload. During an
+existing unwind, dropping the last handle skips user rendering and hooks.
+Regression tests cover prior-frame geometry, preceding log rows, child/restart
+survival, and a bounded subprocess that would abort on a second renderer panic.
+Aborting panics and panicking cleanup writers remain outside this contract.
+
 ---
 
 ## Interactive Input

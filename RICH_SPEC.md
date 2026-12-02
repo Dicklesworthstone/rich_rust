@@ -3088,6 +3088,16 @@ output or cleanup. Each cleanup control is attempted even when an earlier write
 fails, with the writer held throughout to preserve terminal output ordering.
 `Drop` remains best-effort because it cannot return an I/O result.
 
+With panic unwinding enabled, a final renderable or final render hook panic is
+retained while terminal and stdio cleanup is attempted, then resumed with its
+original payload. Dropping the last handle during an existing unwind skips
+final user rendering and hooks. When no final frame was written, cleanup uses
+the previously displayed shape: transient output erases only its own rows,
+while persistent output receives a hook-free newline before ordinary output
+resumes. A callback-created child or replacement retains its active session.
+This guarantee does not cover `panic = "abort"` or a writer that itself panics
+during cleanup; ordinary writer I/O errors still attempt all cleanup operations.
+
 **Implementation note (Rust):** `src/live.rs` implements Live with nested Live stacking,
 alternate screen support, overflow handling, and an auto-refresh thread. Stdout/stderr
 redirection is supported via process-wide stdio overrides in interactive terminals

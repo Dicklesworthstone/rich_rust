@@ -4,6 +4,7 @@
 
 use std::io;
 use std::io::{Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -203,6 +204,12 @@ pub(crate) struct LiveInner {
     stdio_redirect: Mutex<Option<StdioRedirect>>,
 }
 
+pub(crate) struct LiveFinish {
+    pub segments: Vec<Segment<'static>>,
+    pub cleanup: Vec<Segment<'static>>,
+    pub unwritten_cleanup: Vec<Segment<'static>>,
+}
+
 /// Roll back only this startup attempt, including when its initial render
 /// unwinds. This guard is declared outside the terminal-initialization scope
 /// so transition locks are always released before rollback runs.
@@ -317,7 +324,14 @@ impl Live {
                         if self.inner.alt_screen_active.swap(false, Ordering::SeqCst) {
                             controls.push(ControlCode::new(ControlType::DisableAltScreen));
                         }
-                        (Vec::new(), controls)
+                        LiveFinish {
+                            segments: Vec::new(),
+                            cleanup: controls
+                                .into_iter()
+                                .map(|control| Segment::control(vec![control]))
+                                .collect(),
+                            unwritten_cleanup: Vec::new(),
+                        }
                     });
                 }
                 startup.generation = None;
@@ -342,6 +356,8 @@ impl Live {
     /// Returns errors from the final frame or terminal cleanup. Cleanup is
     /// attempted even if writing the frame fails, and the registration is
     /// removed so that a later start can establish a fresh session.
+    /// With panic unwinding enabled, a final renderer's panic resumes after
+    /// cleanup has been attempted. An aborting panic cannot run cleanup.
     pub fn stop(&self) -> io::Result<()> {
         self.inner.stop_registration(None, true)
     }
@@ -384,7 +400,9 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         if self.inner.user_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _ = self.stop();
+            // User rendering during an existing unwind can panic again and
+            // abort before the terminal state has been restored.
+            let _ = self.inner.stop_registration(None, !thread::panicking());
         }
     }
 }
@@ -513,49 +531,67 @@ impl LiveInner {
         let options = self.options();
         let alt_screen = self.alt_screen_active.load(Ordering::SeqCst);
         let console_options = self.console.options();
-        let raw = if render_final
+        let (raw, render_panic) = if render_final
             && !alt_screen
             && self.console.is_terminal()
             && (self.console.is_interactive() || !options.transient)
         {
             // The session driver may have stopped before its children. Render
             // the last active display, never the driver's retired content.
-            Some(final_live.current_renderable(&self.console, &console_options))
+            // No Live locks are held across this user code. Complete teardown
+            // before propagating an unwind, without calling the renderer again.
+            match panic::catch_unwind(AssertUnwindSafe(|| {
+                final_live.current_renderable(&self.console, &console_options)
+            })) {
+                Ok(raw) => (Some(raw), None),
+                Err(payload) => (None, Some(payload)),
+            }
         } else {
-            None
+            (None, None)
         };
         let (finished, redirect) = {
             // Retiring the driver and restoring its process I/O are one
             // transition. A new root must not install redirects between them.
             // Final user rendering above and thread joins below stay outside.
             let _transition = self.console.live_transition();
-            let finished = self.console.finish_live(self, || {
-                let mut render = lock_recover(&self.live_render);
-                let mut segments = Vec::new();
-                if let Some(raw) = raw {
-                    if self.console.is_interactive() {
-                        let controls = render.position_cursor_controls();
-                        if !controls.is_empty() {
-                            segments.push(Segment::control(controls));
+            let finished = panic::catch_unwind(AssertUnwindSafe(|| {
+                self.console.finish_live(self, || {
+                    let mut render = lock_recover(&self.live_render);
+                    let previous_render = LiveRender {
+                        shape: render.shape,
+                    };
+                    let mut segments = Vec::new();
+                    let final_newline = raw.is_some();
+                    if let Some(raw) = raw {
+                        if self.console.is_interactive() {
+                            let controls = render.position_cursor_controls();
+                            if !controls.is_empty() {
+                                segments.push(Segment::control(controls));
+                            }
                         }
+                        segments.extend(Self::render_live_segments(
+                            &mut render,
+                            &console_options,
+                            VerticalOverflowMethod::Visible,
+                            raw,
+                        ));
+                        segments.push(Segment::line());
                     }
-                    segments.extend(Self::render_live_segments(
-                        &mut render,
-                        &console_options,
-                        VerticalOverflowMethod::Visible,
-                        raw,
-                    ));
-                    segments.push(Segment::line());
-                }
-                let mut controls = vec![ControlCode::new(ControlType::ShowCursor)];
-                if self.alt_screen_active.swap(false, Ordering::SeqCst) {
-                    controls.push(ControlCode::new(ControlType::DisableAltScreen));
-                } else if options.transient && !alt_screen {
-                    controls.extend(render.restore_cursor_controls());
-                }
-                (segments, controls)
-            });
-            let redirect = if matches!(finished, Ok(false)) {
+                    let screen = self.alt_screen_active.swap(false, Ordering::SeqCst);
+                    LiveFinish {
+                        segments,
+                        cleanup: render.cleanup_segments(screen, options.transient, final_newline),
+                        // A hook can panic before any final output is written. That
+                        // path must restore the frame still visible on the terminal.
+                        unwritten_cleanup: previous_render.cleanup_segments(
+                            screen,
+                            options.transient,
+                            false,
+                        ),
+                    }
+                })
+            }));
+            let redirect = if matches!(&finished, Ok(Ok(false))) {
                 None
             } else {
                 self.detach_stdio_redirect()
@@ -567,10 +603,16 @@ impl LiveInner {
             // and transition locks must be released before waiting for it.
             redirect.join_threads();
         }
-        if matches!(finished, Ok(false)) {
+        if matches!(&finished, Ok(Ok(false))) {
             self.start_refresh_thread_if_current();
         }
-        finished.map(|_| ())
+        if let Some(payload) = render_panic {
+            panic::resume_unwind(payload);
+        }
+        match finished {
+            Ok(result) => result.map(|_| ()),
+            Err(payload) => panic::resume_unwind(payload),
+        }
     }
 
     fn maybe_start_stdio_redirect(&self) -> io::Result<()> {
@@ -1013,6 +1055,42 @@ pub(crate) struct LiveRender {
 }
 
 impl LiveRender {
+    fn cleanup_segments(
+        &self,
+        screen: bool,
+        transient: bool,
+        final_newline: bool,
+    ) -> Vec<Segment<'static>> {
+        let mut segments = Vec::new();
+        if !final_newline
+            && !screen
+            && !transient
+            && self.shape.is_some_and(|(_, height)| height > 0)
+        {
+            // Keep subsequent output off the last displayed row without
+            // invoking user hooks while unwinding.
+            segments.push(Segment::line());
+        }
+        let mut controls = vec![ControlCode::new(ControlType::ShowCursor)];
+        if screen {
+            controls.push(ControlCode::new(ControlType::DisableAltScreen));
+        } else if transient {
+            controls.extend(if final_newline {
+                self.restore_cursor_controls()
+            } else {
+                // Without a final newline, erase the current row first. Moving
+                // up immediately would erase the log above the display.
+                self.position_cursor_controls()
+            });
+        }
+        segments.extend(
+            controls
+                .into_iter()
+                .map(|control| Segment::control(vec![control])),
+        );
+        segments
+    }
+
     fn position_cursor_controls(&self) -> Vec<ControlCode> {
         let Some((_, height)) = self.shape else {
             return Vec::new();
@@ -1061,6 +1139,10 @@ impl LiveRender {
         controls
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/common/fake_terminal.rs"]
+mod fake_terminal;
 
 #[cfg(test)]
 mod tests {
@@ -2171,6 +2253,61 @@ mod tests {
         buffer.clear();
         console.print_plain("ordinary");
         assert_eq!(buffer.text(), "ordinary\n<other hook>");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_live_final_hook_unwind_preserves_terminal_rows() {
+        struct PanicHook;
+        impl RenderHook for PanicHook {
+            fn process(&self, _: &Console, _: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                panic::panic_any(89_u64);
+            }
+        }
+
+        for transient in [false, true] {
+            let buffer = SharedBuffer::new();
+            let console = make_test_console(buffer.clone());
+            console.print_plain("preceding log");
+            let live = Live::with_options(
+                console.clone(),
+                LiveOptions {
+                    transient,
+                    auto_refresh: false,
+                    redirect_stdout: false,
+                    redirect_stderr: false,
+                    ..LiveOptions::default()
+                },
+            )
+            .renderable(Text::new("first row\nsecond row"));
+            live.start(true).unwrap();
+            live.update(
+                Text::new("unwritten one\nunwritten two\nunwritten three"),
+                false,
+            );
+            let hook: Arc<dyn RenderHook> = Arc::new(PanicHook);
+            console.push_render_hook(Arc::clone(&hook));
+            let payload = panic::catch_unwind(AssertUnwindSafe(|| live.stop()))
+                .expect_err("the output hook's original panic must propagate");
+            assert_eq!(payload.downcast_ref::<u64>(), Some(&89));
+            console.remove_render_hook(&hook);
+            console.print_plain("subsequent log");
+
+            let output = buffer.text();
+            assert_eq!(output.matches("\x1b[?25h").count(), 1);
+            let mut terminal = super::fake_terminal::FakeTerminal::new(80, 8);
+            terminal.write_str(&output);
+            assert_eq!(terminal.row_text(0).trim_end(), "preceding log");
+            if transient {
+                assert_eq!(terminal.row_text(1).trim_end(), "subsequent log");
+                assert_eq!(terminal.row_text(2).trim_end(), "");
+            } else {
+                assert_eq!(terminal.row_text(1).trim_end(), "first row");
+                assert_eq!(terminal.row_text(2).trim_end(), "second row");
+                assert_eq!(terminal.row_text(3).trim_end(), "subsequent log");
+            }
+            assert!(!terminal.screen_text().contains("unwritten"));
+        }
     }
 
     #[test]

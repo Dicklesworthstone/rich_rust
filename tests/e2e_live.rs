@@ -525,6 +525,184 @@ fn test_live_unused_static_updates_do_not_restart_render_factories() {
     });
 }
 
+#[test]
+#[serial_test::serial]
+fn test_live_final_render_unwind_restores_display() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        for transient in [false, true] {
+            let buffer = SharedBuffer::new();
+            let console = lifecycle_console(&buffer);
+            console.print_plain("preceding log");
+            let fail = Arc::new(AtomicBool::new(false));
+            let callback_fail = Arc::clone(&fail);
+            let live = Live::with_options(
+                console.clone(),
+                LiveOptions {
+                    transient,
+                    ..lifecycle_options()
+                },
+            )
+            .get_renderable(move || {
+                if callback_fail.swap(false, Ordering::SeqCst) {
+                    std::panic::panic_any(73_u64);
+                }
+                Box::new(Text::new("first row\nsecond row"))
+            });
+            live.start(true).unwrap();
+            fail.store(true, Ordering::SeqCst);
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.stop()))
+                .expect_err("the original final-render panic must propagate");
+            assert_eq!(payload.downcast_ref::<u64>(), Some(&73));
+            console.print_plain("subsequent log");
+
+            let output = buffer.contents();
+            assert_eq!(output.matches("\x1b[?25h").count(), 1);
+            let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+            terminal.write_str(&output);
+            assert_eq!(terminal.row_text(0).trim_end(), "preceding log");
+            if transient {
+                assert_eq!(terminal.row_text(1).trim_end(), "subsequent log");
+                assert_eq!(terminal.row_text(2).trim_end(), "");
+                assert!(!terminal.screen_text().contains("first row"));
+            } else {
+                assert_eq!(terminal.row_text(1).trim_end(), "first row");
+                assert_eq!(terminal.row_text(2).trim_end(), "second row");
+                assert_eq!(terminal.row_text(3).trim_end(), "subsequent log");
+            }
+            buffer.clear();
+            live.start(true).unwrap();
+            assert!(buffer.contents().contains("first row"));
+            live.stop().unwrap();
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_final_render_unwind_preserves_joined_sessions() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        for restart_original in [false, true] {
+            let buffer = SharedBuffer::new();
+            let console = lifecycle_console(&buffer);
+            let child = Live::with_options(console.clone(), lifecycle_options())
+                .renderable(Text::new("surviving child"));
+            let callback_child = child.clone();
+            let handle = Arc::new(Mutex::new(None::<Live>));
+            let callback_handle = Arc::clone(&handle);
+            let fail = Arc::new(AtomicBool::new(false));
+            let callback_fail = Arc::clone(&fail);
+            let live = Live::with_options(console.clone(), lifecycle_options()).get_renderable(
+                move || {
+                    if callback_fail.swap(false, Ordering::SeqCst) {
+                        if restart_original {
+                            let live = callback_handle.lock().unwrap().take().unwrap();
+                            live.start(false).unwrap();
+                        } else {
+                            callback_child.start(false).unwrap();
+                        }
+                        std::panic::panic_any(79_u64);
+                    }
+                    Box::new(Text::new("original display"))
+                },
+            );
+            *handle.lock().unwrap() = Some(live.clone());
+            live.start(true).unwrap();
+            buffer.clear();
+            fail.store(true, Ordering::SeqCst);
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.stop()))
+                .expect_err("the final callback should unwind after registering the next display");
+            assert_eq!(payload.downcast_ref::<u64>(), Some(&79));
+            assert_eq!(buffer.contents(), "");
+            let active = if restart_original { &live } else { &child };
+            active.refresh().unwrap();
+            let output = buffer.contents();
+            assert!(output.contains(if restart_original {
+                "original display"
+            } else {
+                "surviving child"
+            }));
+            assert!(!output.contains("\x1b[?25h"));
+            active.stop().unwrap();
+            assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+            drop(handle.lock().unwrap().take());
+            buffer.clear();
+            console.print_plain("after recovery");
+            assert_eq!(buffer.contents(), "after recovery\n");
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_drop_during_unwind_skips_user_rendering() {
+    const CHILD_ENV: &str = "RICH_RUST_TEST_LIVE_UNWIND_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // A second panic during Drop aborts the process, so isolate this
+        // regression and bound it without leaving a hung child behind.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_live_drop_during_unwind_skips_user_rendering",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("TERM", "xterm-256color")
+            .env("RUST_BACKTRACE", "0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "unwind cleanup child failed:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("unwind cleanup child did not finish before the deadline");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    for screen in [false, true] {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let live = Live::with_options(
+                console.clone(),
+                LiveOptions {
+                    screen,
+                    ..lifecycle_options()
+                },
+            )
+            .get_renderable(|| panic!("final renderer must not run during an existing unwind"));
+            live.start(false).unwrap();
+            std::panic::panic_any(83_u64);
+        }))
+        .expect_err("the original panic must survive Live's destructor");
+        assert_eq!(payload.downcast_ref::<u64>(), Some(&83));
+        let output = buffer.contents();
+        assert_eq!(output.matches("\x1b[?25h").count(), 1);
+        assert_eq!(output.contains("\x1b[?1049l"), screen);
+        buffer.clear();
+        console.print_plain("after unwind");
+        assert_eq!(buffer.contents(), "after unwind\n");
+    }
+}
+
 fn progress_callback_completes(test: impl FnOnce() + Send + 'static) {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {

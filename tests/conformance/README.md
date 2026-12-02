@@ -76,6 +76,12 @@ real-PTY or cross-Console process-global redirection behavior.
 Two further coordinated unit cases verify retained-driver refresh after an
 obsolete startup fails and prevent worker publication during final retirement.
 
+Live unwind regressions preserve the original final-render or hook panic while
+checking terminal cleanup, preceding log rows, and callback-created sessions.
+A bounded subprocess verifies that dropping during an existing unwind skips
+final user rendering instead of causing a second panic. These cases require
+panic unwinding; they do not change the aborting release profile.
+
 Measured Align regressions in `src/renderables/align.rs` exercise expanding
 panels and Syntax, nested borrowed Padding/Group/Panel compositions, active
 console options, and one render per draw. They also check empty/blank content

@@ -646,7 +646,10 @@ impl<'a> Columns<'a> {
 /// column count also contributes its required gutters to the minimum.
 impl RichMeasure for Columns<'_> {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
-        let width = self.max_width.unwrap_or(options.max_width).min(options.max_width);
+        let width = self
+            .max_width
+            .unwrap_or(options.max_width)
+            .min(options.max_width);
         if width == 0 || self.items.is_empty() {
             return Measurement::zero();
         }
@@ -737,7 +740,10 @@ mod tests {
             Measurement::new(5, 14)
         );
         assert_eq!(
-            columns.clone().max_width(9).rich_measure(&console, &options),
+            columns
+                .clone()
+                .max_width(9)
+                .rich_measure(&console, &options),
             Measurement::new(5, 9)
         );
         assert_eq!(
@@ -761,10 +767,7 @@ mod tests {
             Measurement::new(11, 21)
         );
         let narrow = console.options().update_width(6);
-        assert_eq!(
-            equal.rich_measure(&console, &narrow),
-            Measurement::exact(6)
-        );
+        assert_eq!(equal.rich_measure(&console, &narrow), Measurement::exact(6));
     }
 
     #[test]
@@ -795,7 +798,10 @@ mod tests {
         let console = Console::builder().width(15).build();
         let aligned = Align::from_measurable(&columns).center();
         let rendered = Renderable::render(&aligned, &console, &console.options());
-        let plain: String = rendered.into_iter().map(|segment| segment.text.into_owned()).collect();
+        let plain: String = rendered
+            .into_iter()
+            .map(|segment| segment.text.into_owned())
+            .collect();
         assert_eq!(plain, "    cat dog    ");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

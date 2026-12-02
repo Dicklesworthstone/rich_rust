@@ -797,6 +797,13 @@ the Console writer and stdio overrides before a new root can start, then joins
 reader/pump threads after releasing lifecycle locks. A pump callback can restart
 Live without teardown waiting on a lock that the callback needs.
 
+When panic unwinding is enabled, a panic in the final renderer or a final render
+hook resumes after Live attempts the required terminal and stdio cleanup.
+Dropping the last handle during an existing unwind skips final user rendering
+and hooks. Cleanup preserves earlier log rows and keeps any child or replacement
+display started by the callback active. This does not apply to `panic = "abort"`
+builds, which terminate without unwinding.
+
 ### Layouts
 
 ```rust
