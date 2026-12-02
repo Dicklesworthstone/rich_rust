@@ -1084,6 +1084,21 @@ Debug once and does not invoke the highlighter. `Inspect` wraps its literal type
 name, uses the active console for field tables, and shares any explicit height
 limit between the header and body. Empty allocations do not format the value.
 
+For large diagnostics, opt into presentation limits:
+
+```rust
+let bounded = Pretty::new(&cfg).max_depth(2).max_length(8).max_string(80);
+console.print_renderable(&bounded);
+```
+
+Depth is counted from zero at the root. Container limits show `... +N` for
+omitted entries, and string limits show a quoted prefix followed by `+N` for
+omitted Unicode scalars. Escapes and character literals remain intact.
+`Inspect` offers the same builders; with `.expand_fields(true)`, it applies the
+limits to each field value while retaining every field row. Unrecognized custom
+Debug output remains unchanged. These options limit the displayed result: the
+value's `Debug` implementation still runs and is captured in full.
+
 ### Tracebacks
 
 `Traceback` is a renderable inspired by Python Rich's `rich.traceback`.

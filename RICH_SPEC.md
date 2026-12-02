@@ -2883,6 +2883,18 @@ in `rich_rust` (some behind feature flags):
 - JSON pretty-printing (feature `json`, `renderables::json`)
 - Traceback rendering (`renderables::traceback`)
 
+Pretty and Inspect support opt-in presentation limits through `max_depth`,
+`max_length`, and `max_string`. Depth starts at zero for the root value. Nonempty
+groups at the depth limit display `...`; container limits retain the first
+entries and show `... +N`; quoted-string limits retain complete escape sequences
+and show the omitted Unicode scalar count after the closing quote. Character
+literals remain intact. Unknown or malformed custom Debug output is preserved.
+Validation and abbreviation use iterative traversal, including hidden children.
+Pretty measurement and rendering use the same abbreviated representation.
+Inspect applies limits independently to extracted field values, retaining all
+rows; its fallback applies them to the whole value. These options do not limit
+the execution or memory usage of the user's Debug implementation.
+
 Syntax source-range styles use one-based physical line numbers and zero-based
 Unicode character columns after dedenting and expanding tabs, before wrapping
 or cropping. `stylize_range` overlays existing styles; `stylize_range_before`

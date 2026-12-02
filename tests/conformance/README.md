@@ -48,6 +48,16 @@ iteration require an explicit `finish_task`. The regressions
 These tests specify the Rust task API and do not establish complete Python Rich
 API/output parity.
 
+Export regressions in `tests/e2e_export.rs` check literal template fields, escaped
+HTML link attributes, terminal-cell SVG geometry, complete clip-path references,
+custom identifiers, and invalid geometry options. They exercise the public Rust
+export APIs; they do not change or regenerate any Python fixture expectations.
+
+Pretty/Inspect limit regressions in `src/renderables/pretty.rs` specify the Rust
+Debug presentation API: depth and entry elision, decoded string scalar counts,
+escape preservation, unchanged custom output, measurement, and per-field Inspect
+behavior. They are separate from Python output conformance.
+
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.
 

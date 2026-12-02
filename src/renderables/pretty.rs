@@ -13,7 +13,9 @@
 //!   this depends on the `Debug` implementation.
 
 use std::any;
+use std::borrow::Cow;
 use std::fmt::Debug;
+use std::ops::Range;
 
 use crate::cells::{cell_len, cell_len_uncached, chop_cells, get_character_cell_size};
 use crate::console::{Console, ConsoleOptions};
@@ -57,6 +59,7 @@ pub struct Pretty<'a, T: Debug + ?Sized> {
     adaptive: bool,
     style: Option<Style>,
     highlight: Option<bool>,
+    limits: DebugLimits,
 }
 
 impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
@@ -69,6 +72,7 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
             adaptive: true,
             style: None,
             highlight: None,
+            limits: DebugLimits::default(),
         }
     }
 
@@ -112,6 +116,40 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
         self
     }
 
+    /// Limit the number of nested Debug groups shown, counting the root as
+    /// depth zero. Nonempty groups at the limit display `...`.
+    ///
+    /// Limits are opt-in and apply to recognized Rust Debug representations.
+    /// Unrecognized custom Debug output is retained unchanged. The value is
+    /// still formatted completely: this limits presentation, not the work or
+    /// memory used by the value's [`Debug`] implementation.
+    #[must_use]
+    pub fn max_depth(mut self, depth: usize) -> Self {
+        self.limits.max_depth = Some(depth);
+        self
+    }
+
+    /// Show at most this many entries per Debug container or named record.
+    /// Omitted entries are represented by `... +N`, including at a zero limit.
+    ///
+    /// Like [`Self::max_depth`], this limits the formatted presentation only.
+    #[must_use]
+    pub fn max_length(mut self, length: usize) -> Self {
+        self.limits.max_length = Some(length);
+        self
+    }
+
+    /// Show at most this many Unicode scalar values per quoted Debug string.
+    /// Escape sequences remain intact; omitted scalars are counted in `+N`
+    /// after the closing quote. Character literals are never abbreviated.
+    ///
+    /// Like [`Self::max_depth`], this limits the formatted presentation only.
+    #[must_use]
+    pub fn max_string(mut self, length: usize) -> Self {
+        self.limits.max_string = Some(length);
+        self
+    }
+
     fn width(&self, options: &ConsoleOptions) -> usize {
         self.options
             .max_width
@@ -128,8 +166,9 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
     }
 
     fn logical_lines(&self, repr: &str, width: usize) -> Vec<String> {
+        let repr = abbreviate_debug(repr, self.limits);
         if self.adaptive {
-            fit_debug_groups(repr, width)
+            fit_debug_groups(&repr, width)
         } else {
             repr.lines().map(str::to_string).collect()
         }
@@ -251,6 +290,7 @@ pub struct Inspect<'a, T: Debug + ?Sized> {
     value: &'a T,
     options: InspectOptions,
     expand_fields: bool,
+    limits: DebugLimits,
 }
 
 impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
@@ -261,6 +301,7 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
             value,
             options: InspectOptions::default(),
             expand_fields: false,
+            limits: DebugLimits::default(),
         }
     }
 
@@ -290,6 +331,33 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
     #[must_use]
     pub fn expand_fields(mut self, expand: bool) -> Self {
         self.expand_fields = expand;
+        self
+    }
+
+    /// Limit nesting within each field value, with that value's root at depth
+    /// zero. With field extraction disabled or unavailable, the limit applies
+    /// to the complete representation instead. See [`Pretty::max_depth`] for
+    /// the supported Debug forms and the scope of presentation limits.
+    #[must_use]
+    pub fn max_depth(mut self, depth: usize) -> Self {
+        self.limits.max_depth = Some(depth);
+        self
+    }
+
+    /// Limit entries in each field value's containers, retaining every field
+    /// row. Enable [`Self::expand_fields`] to apply this to complete nested
+    /// values rather than the default group summaries.
+    #[must_use]
+    pub fn max_length(mut self, length: usize) -> Self {
+        self.limits.max_length = Some(length);
+        self
+    }
+
+    /// Limit quoted strings in field values by Unicode scalar count, using
+    /// the same escape-preserving abbreviation as [`Pretty::max_string`].
+    #[must_use]
+    pub fn max_string(mut self, length: usize) -> Self {
+        self.limits.max_string = Some(length);
         self
     }
 }
@@ -348,6 +416,10 @@ impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
                 .with_column(Column::new("Value"));
             for (name, value) in fields {
                 let name = Text::styled(name, console.get_style("inspect.attr"));
+                let value = match abbreviate_debug(&value, self.limits) {
+                    Cow::Borrowed(_) => value,
+                    Cow::Owned(abbreviated) => abbreviated,
+                };
                 let mut value = Text::new(value);
                 value.preserve_whitespace = true;
                 console.apply_highlighter_to_text(options, &mut value);
@@ -361,7 +433,9 @@ impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
             return truncate_inspect_height(output, height);
         }
 
-        output.extend(Pretty::new(self.value).render_repr(&repr, console, &child_options));
+        let mut pretty = Pretty::new(self.value);
+        pretty.limits = self.limits;
+        output.extend(pretty.render_repr(&repr, console, &child_options));
         truncate_inspect_height(output, height)
     }
 }
@@ -396,6 +470,336 @@ fn truncate_inspect_height(
 pub fn inspect<T: Debug + ?Sized>(console: &Console, value: &T) {
     let renderable = Inspect::new(value);
     console.print_renderable(&renderable);
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DebugLimits {
+    max_depth: Option<usize>,
+    max_length: Option<usize>,
+    max_string: Option<usize>,
+}
+
+struct DebugItem {
+    range: Range<usize>,
+    value: Range<usize>,
+    map_value: Option<Range<usize>>,
+}
+
+struct DebugVisit {
+    range: Range<usize>,
+    depth: usize,
+    visible: bool,
+}
+
+struct DebugAbbreviation {
+    range: Range<usize>,
+    replacement: String,
+}
+
+/// Validate before abbreviating: balanced delimiters alone are not evidence
+/// that arbitrary custom Debug prose is a container. Keep byte ranges into the
+/// original representation, so retained data never gets decoded and re-escaped.
+/// A flat work list also avoids recursively walking or dropping deep values.
+fn abbreviate_debug(repr: &str, limits: DebugLimits) -> Cow<'_, str> {
+    if limits.max_depth.is_none() && limits.max_length.is_none() && limits.max_string.is_none() {
+        return Cow::Borrowed(repr);
+    }
+    let Some(tokens) = debug_punctuation(repr) else {
+        return Cow::Borrowed(repr);
+    };
+    let mut pending = vec![DebugVisit {
+        range: trim_debug_range(repr, 0..repr.len()),
+        depth: 0,
+        visible: true,
+    }];
+    let mut edits = Vec::new();
+    while let Some(visit) = pending.pop() {
+        let value = &repr[visit.range.clone()];
+        if value.starts_with(['\'', '"']) {
+            let limit = limits.max_string.unwrap_or(usize::MAX);
+            let Some((length, prefix_end)) = debug_literal_length(value, limit) else {
+                return Cow::Borrowed(repr);
+            };
+            if visit.visible && value.starts_with('"') && length > limit {
+                edits.push(DebugAbbreviation {
+                    range: visit.range,
+                    replacement: format!("{}\"+{}", &value[..prefix_end], length - limit),
+                });
+            }
+            continue;
+        }
+
+        let token_index = tokens.partition_point(|token| token.byte < visit.range.start);
+        if tokens
+            .get(token_index)
+            .is_none_or(|token| token.byte >= visit.range.end)
+        {
+            if !debug_atom(value) {
+                return Cow::Borrowed(repr);
+            }
+            continue;
+        }
+        let Some(items) = debug_group_items(repr, visit.range, &tokens, token_index) else {
+            return Cow::Borrowed(repr);
+        };
+        let hide_contents = limits.max_depth.is_some_and(|depth| visit.depth >= depth);
+        let kept = limits.max_length.unwrap_or(usize::MAX).min(items.len());
+        if visit.visible {
+            if hide_contents {
+                if let (Some(first), Some(last)) = (items.first(), items.last()) {
+                    edits.push(DebugAbbreviation {
+                        range: first.range.start..last.range.end,
+                        replacement: "...".to_owned(),
+                    });
+                }
+            } else if kept < items.len() {
+                edits.push(DebugAbbreviation {
+                    range: items[kept].range.start..items[items.len() - 1].range.end,
+                    replacement: format!("... +{}", items.len() - kept),
+                });
+            }
+        }
+        for (index, item) in items.into_iter().enumerate() {
+            let visible = visit.visible && !hide_contents && index < kept;
+            let depth = visit.depth.saturating_add(1);
+            pending.push(DebugVisit {
+                range: item.value,
+                depth,
+                visible,
+            });
+            if let Some(range) = item.map_value {
+                pending.push(DebugVisit {
+                    range,
+                    depth,
+                    visible,
+                });
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(repr);
+    }
+    edits.sort_unstable_by_key(|edit| edit.range.start);
+    let mut output = String::new();
+    let mut start = 0;
+    for edit in edits {
+        output.push_str(&repr[start..edit.range.start]);
+        output.push_str(&edit.replacement);
+        start = edit.range.end;
+    }
+    output.push_str(&repr[start..]);
+    Cow::Owned(output)
+}
+
+fn trim_debug_range(repr: &str, range: Range<usize>) -> Range<usize> {
+    let source = &repr[range.clone()];
+    let start = range.start + source.len() - source.trim_start().len();
+    start..start + source.trim().len()
+}
+
+fn debug_atom(value: &str) -> bool {
+    (!value.is_empty() && value.split("::").all(debug_identifier))
+        || value.parse::<f64>().is_ok()
+        || value.strip_prefix("0x").is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn debug_group_items(
+    repr: &str,
+    range: Range<usize>,
+    tokens: &[DebugPunctuation],
+    open_index: usize,
+) -> Option<Vec<DebugItem>> {
+    let open = &tokens[open_index];
+    if !matches!(open.ch, '[' | '{' | '(') || tokens[open.close].byte + 1 != range.end {
+        return None;
+    }
+    let prefix = repr[range.start..open.byte].trim();
+    let named = !prefix.is_empty();
+    if named && (open.ch == '[' || !prefix.split("::").all(debug_identifier)) {
+        return None;
+    }
+
+    let mut ranges = Vec::new();
+    let mut start = open.byte + 1;
+    let mut index = open_index + 1;
+    while index < open.close {
+        let token = &tokens[index];
+        if matches!(token.ch, '[' | '{' | '(') {
+            index = token.close + 1;
+        } else if token.ch == ',' {
+            let item = trim_debug_range(repr, start..token.byte);
+            if item.is_empty() {
+                return None;
+            }
+            ranges.push(item);
+            start = token.byte + 1;
+            index += 1;
+        } else {
+            return None;
+        }
+    }
+    let tail = trim_debug_range(repr, start..tokens[open.close].byte);
+    if !tail.is_empty() {
+        ranges.push(tail);
+    }
+
+    let mut mapping = None;
+    let mut items = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let separator = debug_item_colon(repr, range.clone(), tokens)?;
+        if open.ch == '{' && named {
+            let separator = separator?;
+            if !debug_identifier(repr[range.start..separator].trim()) {
+                return None;
+            }
+            items.push(DebugItem {
+                value: trim_debug_range(repr, separator + 1..range.end),
+                range,
+                map_value: None,
+            });
+        } else if open.ch == '{' {
+            if mapping.is_some_and(|mapping| mapping != separator.is_some()) {
+                return None;
+            }
+            mapping = Some(separator.is_some());
+            let (value, map_value) = separator.map_or_else(
+                || (range.clone(), None),
+                |separator| {
+                    (
+                        trim_debug_range(repr, range.start..separator),
+                        Some(trim_debug_range(repr, separator + 1..range.end)),
+                    )
+                },
+            );
+            items.push(DebugItem {
+                range,
+                value,
+                map_value,
+            });
+        } else {
+            if separator.is_some() {
+                return None;
+            }
+            items.push(DebugItem {
+                value: range.clone(),
+                range,
+                map_value: None,
+            });
+        }
+    }
+    Some(items)
+}
+
+/// Find one top-level field/map separator, ignoring paths, nested containers,
+/// and quoted punctuation. The outer None means the item is ambiguous.
+fn debug_item_colon(
+    repr: &str,
+    range: Range<usize>,
+    tokens: &[DebugPunctuation],
+) -> Option<Option<usize>> {
+    let mut cursor = range.start;
+    let mut token_index = tokens.partition_point(|token| token.byte < cursor);
+    let mut quote = None;
+    let mut escaped = false;
+    let mut colon = None;
+    while cursor < range.end {
+        let ch = repr[cursor..].chars().next()?;
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if tokens
+            .get(token_index)
+            .is_some_and(|token| token.byte == cursor)
+        {
+            let token = &tokens[token_index];
+            if !matches!(token.ch, '[' | '{' | '(') {
+                return None;
+            }
+            cursor = tokens[token.close].byte + 1;
+            token_index = token.close + 1;
+            continue;
+        } else if ch == ':'
+            && repr.as_bytes().get(cursor.wrapping_sub(1)) != Some(&b':')
+            && repr.as_bytes().get(cursor + 1) != Some(&b':')
+        {
+            if colon.replace(cursor).is_some() {
+                return None;
+            }
+        }
+        cursor += ch.len_utf8();
+    }
+    Some(colon)
+}
+
+/// Return the decoded scalar count and the byte boundary of the retained
+/// prefix, including the opening quote. Validate complete Rust escapes, even
+/// in text that will be hidden, instead of guessing at their source lengths.
+fn debug_literal_length(value: &str, limit: usize) -> Option<(usize, usize)> {
+    let mut chars = value.char_indices();
+    let (_, quote) = chars.next()?;
+    let mut length = 0;
+    let mut prefix_end = 1;
+    while let Some((index, ch)) = chars.next() {
+        if ch == quote {
+            return (index + 1 == value.len() && (quote != '\'' || length == 1))
+                .then_some((length, prefix_end));
+        }
+        let mut end = index + ch.len_utf8();
+        if ch == '\\' {
+            let (index, escaped) = chars.next()?;
+            end = index + escaped.len_utf8();
+            match escaped {
+                '0' | 'n' | 'r' | 't' | '\\' | '\'' | '"' => {}
+                'x' => {
+                    let (_, high) = chars.next()?;
+                    let (index, low) = chars.next()?;
+                    if high.to_digit(16)? * 16 + low.to_digit(16)? > 0x7f {
+                        return None;
+                    }
+                    end = index + low.len_utf8();
+                }
+                'u' => {
+                    if chars.next()?.1 != '{' {
+                        return None;
+                    }
+                    let mut scalar = 0_u32;
+                    let mut digits = 0;
+                    loop {
+                        let (index, digit) = chars.next()?;
+                        if digit == '}' {
+                            if digits == 0 || char::from_u32(scalar).is_none() {
+                                return None;
+                            }
+                            end = index + 1;
+                            break;
+                        }
+                        digits += 1;
+                        if digits > 6 {
+                            return None;
+                        }
+                        scalar = scalar * 16 + digit.to_digit(16)?;
+                    }
+                }
+                _ => return None,
+            }
+        } else if ch.is_control() {
+            return None;
+        }
+        length += 1;
+        if length <= limit {
+            prefix_end = end;
+        }
+    }
+    None
 }
 
 // Standard Debug builders emit balanced groups, comma separators, and quoted
@@ -1052,6 +1456,265 @@ mod tests {
             }
         }
         assert_eq!(wrap_line_preserving_indent("界a", 1), [" ", "a"]);
+    }
+
+    #[test]
+    fn pretty_limits_abbreviate_nested_containers_and_map_keys() {
+        use std::collections::BTreeMap;
+
+        let console = test_console(100);
+        let value = vec![vec![1, 2, 3], vec![4, 5]];
+        assert_eq!(
+            console.export_renderable_text(&Pretty::new(&value).max_length(1)),
+            "[[1, ... +2], ... +1]"
+        );
+        assert_eq!(
+            console.export_renderable_text(&Pretty::new(&value).max_depth(1)),
+            "[[...], [...]]"
+        );
+        assert_eq!(
+            console.export_renderable_text(&Pretty::new(&value).max_depth(0)),
+            "[...]"
+        );
+        assert_eq!(
+            console.export_renderable_text(&Pretty::new(&value)),
+            "[[1, 2, 3], [4, 5]]"
+        );
+
+        let map = BTreeMap::from([((1, 2), vec![10, 11, 12]), ((3, 4), vec![20])]);
+        assert_eq!(
+            console.export_renderable_text(&Pretty::new(&map).max_length(1)),
+            "{(1, ... +1): [10, ... +2], ... +1}"
+        );
+    }
+
+    #[test]
+    fn debug_limits_keep_singleton_tuples_records_and_empty_values_distinct() {
+        let limits = DebugLimits {
+            max_length: Some(0),
+            max_string: Some(0),
+            ..DebugLimits::default()
+        };
+        for (source, expected) in [
+            ("(1,)", "(... +1,)"),
+            ("(1, 2)", "(... +2)"),
+            ("Some(1)", "Some(... +1)"),
+            ("Point { x: 1, y: 2 }", "Point { ... +2 }"),
+            ("[1, 2, 3]", "[... +3]"),
+            ("[]", "[]"),
+            ("{}", "{}"),
+            ("()", "()"),
+            ("Empty {}", "Empty {}"),
+            ("\"\"", "\"\""),
+            ("\"界a\"", "\"\"+2"),
+        ] {
+            assert_eq!(abbreviate_debug(source, limits), expected, "{source}");
+        }
+        let depth = DebugLimits {
+            max_depth: Some(0),
+            ..DebugLimits::default()
+        };
+        assert_eq!(abbreviate_debug("(1,)", depth), "(...,)");
+        assert_eq!(abbreviate_debug("[]", depth), "[]");
+        assert_eq!(abbreviate_debug("{1, 2}", depth), "{...}");
+    }
+
+    #[test]
+    fn debug_string_limits_count_unicode_scalars_and_complete_escapes() {
+        for (source, limit, expected) in [
+            (r#""界\n\"\\\u{1b}é""#, 3, r#""界\n\""+3"#),
+            (r#""\\u{1f600}""#, 2, r#""\\u"+7"#),
+            (r#""\x7fab""#, 1, r#""\x7f"+2"#),
+            (r#""\u{1f600}ab""#, 1, r#""\u{1f600}"+2"#),
+            ("\"e\u{301}界\"", 2, "\"e\u{301}\"+1"),
+            (
+                r#"["a,b}c", '\'', '"', '\\', '\u{1b}']"#,
+                2,
+                r#"["a,"+3, '\'', '"', '\\', '\u{1b}']"#,
+            ),
+        ] {
+            let limits = DebugLimits {
+                max_string: Some(limit),
+                ..DebugLimits::default()
+            };
+            assert_eq!(abbreviate_debug(source, limits), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn debug_limits_validate_hidden_values_and_preserve_custom_prose() {
+        let limits = DebugLimits {
+            max_depth: Some(0),
+            max_length: Some(1),
+            max_string: Some(1),
+        };
+        for source in [
+            "custom report [1, 2]",
+            "Point { x: 1 } trailing text",
+            "[1] + [2]",
+            "[1, custom output]",
+            "[1,,2]",
+            "[1, 1..3]",
+            "{a: b: c}",
+            "{a: }",
+            "Point { x: 1, .. }",
+            r#"["valid", "\q"]"#,
+            r#"["valid", "\u{d800}"]"#,
+            r#"["valid", "\u{110000}"]"#,
+            r#"["valid", "\xFF"]"#,
+            "unmatched )",
+            "NaN",
+            "1..3",
+        ] {
+            assert_eq!(abbreviate_debug(source, limits), source, "{source}");
+        }
+        assert_eq!(
+            abbreviate_debug(r#"{"a,b:c}": [1, 2], "other": 3}"#, limits),
+            "{...}"
+        );
+    }
+
+    #[test]
+    fn pretty_limits_share_measurement_and_keep_alternate_debug_formatting() {
+        use crate::highlighter::Highlighter;
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counted(Cell<usize>);
+        impl Debug for Counted {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                formatter.debug_list().entries([1, 2, 3]).finish()
+            }
+        }
+        struct CheckHighlighter(Arc<AtomicUsize>);
+        impl Highlighter for CheckHighlighter {
+            fn highlight(&self, _console: &Console, text: &mut Text) {
+                assert_eq!(text.plain(), "[\n    1,\n    ... +2,\n]");
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let console = Console::builder()
+            .width(80)
+            .highlighter(CheckHighlighter(calls.clone()))
+            .build();
+        let value = Counted(Cell::new(0));
+        let pretty = Pretty::new(&value).compact(false).max_length(1);
+        assert_eq!(console.measure(&pretty, None), Measurement::exact(11));
+        assert_eq!(value.0.get(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            console.export_renderable_text(&pretty),
+            "[\n    1,\n    ... +2,\n]"
+        );
+        assert_eq!(value.0.get(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            pretty
+                .render(&console, &console.options().update_height(0))
+                .is_empty()
+        );
+        assert_eq!(value.0.get(), 2);
+    }
+
+    #[test]
+    fn pretty_limited_strings_retain_literal_spaces_styles_and_viewport_bounds() {
+        use crate::theme::Theme;
+
+        let theme = Theme::from_style_definitions(
+            [("repr.str", "green link https://example.org/short")],
+            true,
+        )
+        .unwrap();
+        let console = Console::builder().width(80).theme(theme).build();
+        let value = "界  secret";
+        let pretty = Pretty::new(&value).max_string(3).compact(true);
+        assert_eq!(console.measure(&pretty, None), Measurement::exact(8));
+        for width in 2..=10 {
+            let segments = pretty.render(&console, &console.options().update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.replace('\n', ""), "\"界  \"+6");
+            let linked: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .and_then(|style| style.link.as_deref())
+                        == Some("https://example.org/short")
+                })
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(linked, "\"界  \"");
+            assert!(
+                split_lines(segments.into_iter())
+                    .iter()
+                    .all(|line| { line.iter().map(Segment::cell_length).sum::<usize>() <= width })
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_limits_each_value_while_retaining_all_field_rows() {
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        struct Record {
+            title: &'static str,
+            items: Vec<Vec<u32>>,
+            marker: char,
+        }
+        let value = Record {
+            title: "界abcdef",
+            items: vec![vec![1, 2, 3], vec![4]],
+            marker: '\'',
+        };
+        let console = test_console(80);
+        let inspect = Inspect::new(&value)
+            .show_type(false)
+            .expand_fields(true)
+            .max_depth(1)
+            .max_length(1)
+            .max_string(3);
+        let output = console.export_renderable_text(&inspect);
+        for expected in [
+            "title",
+            "items",
+            "marker",
+            "\"界ab\"+4",
+            "[[...], ... +1]",
+            "'\\''",
+        ] {
+            assert!(output.contains(expected), "missing {expected}: {output}");
+        }
+        let fallback = Inspect::new(&value)
+            .show_type(false)
+            .show_fields(false)
+            .max_depth(0);
+        assert_eq!(console.export_renderable_text(&fallback), "Record { ... }");
+    }
+
+    #[test]
+    fn debug_limits_validate_deep_values_without_recursive_walks() {
+        let repr = format!("{}\"value\"{}", "[".repeat(4096), "]".repeat(4096));
+        let worker = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                abbreviate_debug(
+                    &repr,
+                    DebugLimits {
+                        max_depth: Some(2),
+                        ..DebugLimits::default()
+                    },
+                )
+                .into_owned()
+            })
+            .unwrap();
+        assert_eq!(worker.join().unwrap(), "[[[...]]]");
     }
 
     #[test]

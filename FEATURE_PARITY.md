@@ -191,6 +191,16 @@ escapes for wide glyphs in a one-cell allocation. Explicit JSON height bounds
 clip physical rows. Markdown shares a parsed document across clones and retains
 the outer hyperlink on linked image badges.
 
+Pretty and Inspect provide opt-in `max_depth`, `max_length`, and `max_string`
+presentation limits. Omission markers retain counts; string limits count decoded
+Unicode scalars without splitting escape sequences or character literals. The
+iterative parser validates the complete recognized Debug representation before
+abbreviation and preserves unknown custom output. Pretty measurement shares the
+rendering path without highlighting; Inspect retains all field rows and limits
+each value independently. Inline regressions cover nesting, maps, tuple commas,
+expanded layout, styles/links, malformed values, and a small-stack deep input.
+These limits do not bound execution or allocation inside a user's Debug formatter.
+
 The pager waits for the child to exit, accepts a successful early quit, and
 replays the original text through the console after a failed exit. Its fallback
 preserves line endings and reports writer errors.
