@@ -147,15 +147,22 @@ impl io::Write for LiveWriter {
         self.buffer.extend_from_slice(buf);
 
         let mut lines: Vec<Text> = Vec::new();
-        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.buffer.drain(..pos).collect();
-            // Drain the newline itself.
-            let _ = self.buffer.drain(..1);
-            let line = String::from_utf8_lossy(&line_bytes);
+        let mut consumed = 0;
+        for (index, byte) in self.buffer.iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&self.buffer[consumed..index]);
             lines.push(
                 self.decoder
                     .decode_line(Self::normalize_trailing_cr(line.as_ref())),
             );
+            consumed = index + 1;
+        }
+        if consumed > 0 {
+            // Move the incomplete tail once, regardless of how many complete
+            // lines this write contained.
+            drop(self.buffer.drain(..consumed));
         }
 
         if !lines.is_empty() {
@@ -898,6 +905,12 @@ impl Drop for StdioRedirectLease {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StdioStream {
+    Stdout,
+    Stderr,
+}
+
 struct StdioRedirect {
     stop: Arc<AtomicBool>,
     stdout_override: Option<Arc<Mutex<StdoutOverride>>>,
@@ -920,51 +933,11 @@ impl StdioRedirect {
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
 
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = std::sync::mpsc::channel::<(StdioStream, Vec<u8>)>();
 
         let pump_console = Arc::clone(console);
         let pump_stop = Arc::clone(&stop);
-        let pump = thread::spawn(move || {
-            // Stream UTF-8 safely: keep any incomplete tail between chunks.
-            let mut carry: Vec<u8> = Vec::new();
-
-            while !pump_stop.load(Ordering::Relaxed) {
-                let Ok(mut chunk) = rx.recv() else {
-                    break;
-                };
-                if chunk.is_empty() {
-                    continue;
-                }
-
-                if !carry.is_empty() {
-                    carry.append(&mut chunk);
-                    chunk = std::mem::take(&mut carry);
-                }
-
-                match String::from_utf8(chunk) {
-                    Ok(s) => {
-                        if !s.is_empty() {
-                            pump_console.print_plain(&s);
-                        }
-                    }
-                    Err(e) => {
-                        let valid = e.utf8_error().valid_up_to();
-                        let bytes = e.into_bytes();
-                        let (ok_bytes, rest) = bytes.split_at(valid);
-                        if !ok_bytes.is_empty() {
-                            let s = String::from_utf8_lossy(ok_bytes);
-                            pump_console.print_plain(&s);
-                        }
-                        carry.extend_from_slice(rest);
-                    }
-                }
-            }
-
-            if !carry.is_empty() {
-                let s = String::from_utf8_lossy(&carry);
-                pump_console.print_plain(&s);
-            }
-        });
+        let pump = thread::spawn(move || Self::pump_output(pump_console, &rx, &pump_stop));
 
         let mut stdout_override = None;
         let mut stderr_override = None;
@@ -980,6 +953,7 @@ impl StdioRedirect {
                 reader,
                 tx.clone(),
                 Arc::clone(&stop),
+                StdioStream::Stdout,
             ));
         }
 
@@ -992,6 +966,7 @@ impl StdioRedirect {
                 reader,
                 tx.clone(),
                 Arc::clone(&stop),
+                StdioStream::Stderr,
             ));
         }
 
@@ -1007,10 +982,37 @@ impl StdioRedirect {
         })
     }
 
+    fn pump_output(
+        console: Arc<Console>,
+        rx: &std::sync::mpsc::Receiver<(StdioStream, Vec<u8>)>,
+        stop: &AtomicBool,
+    ) {
+        // Pipe reads can split characters, ANSI sequences or lines, and may
+        // contain several lines at once. Keep each stream's byte buffering and
+        // ANSI state independent, using the same proxy behavior as LiveWriter.
+        let mut stdout = LiveWriter::new(Arc::clone(&console));
+        let mut stderr = LiveWriter::new(console);
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((stream, chunk)) = rx.recv() else {
+                break;
+            };
+            let writer = match stream {
+                StdioStream::Stdout => &mut stdout,
+                StdioStream::Stderr => &mut stderr,
+            };
+            let _ = writer.write_all(&chunk);
+        }
+        // Flush bytes already received, including a final unterminated line.
+        // Shutdown retains its existing stop policy for unread pipe data.
+        let _ = stdout.flush();
+        let _ = stderr.flush();
+    }
+
     fn start_reader_thread(
         mut reader: PipeReader,
-        tx: std::sync::mpsc::Sender<Vec<u8>>,
+        tx: std::sync::mpsc::Sender<(StdioStream, Vec<u8>)>,
         stop: Arc<AtomicBool>,
+        stream: StdioStream,
     ) -> JoinHandle<()> {
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -1018,7 +1020,7 @@ impl StdioRedirect {
                 match reader.read(&mut buf) {
                     Ok(0) => break, // EOF
                     Ok(n) => {
-                        let _ = tx.send(buf[..n].to_vec());
+                        let _ = tx.send((stream, buf[..n].to_vec()));
                     }
                     Err(_) => break,
                 }
@@ -1768,6 +1770,21 @@ mod tests {
     }
 
     #[test]
+    fn test_live_writer_batches_many_lines_and_retains_partial_tail() {
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        let mut writer = LiveWriter::new(console);
+        let lines = "x\n".repeat(4096);
+
+        writer.write_all(format!("{lines}par").as_bytes()).unwrap();
+        assert_eq!(buffer.text(), lines);
+        writer.write_all(b"tial\nleft").unwrap();
+        assert_eq!(buffer.text(), format!("{lines}partial\n"));
+        writer.flush().unwrap();
+        assert_eq!(buffer.text(), format!("{lines}partial\nleft\n"));
+    }
+
+    #[test]
     fn test_live_writer_crlf_newline_preserves_text() {
         let buffer = SharedBuffer::new();
         let console = make_test_console(buffer.clone());
@@ -1796,6 +1813,102 @@ mod tests {
 
         let text = buffer.text();
         assert!(text.contains("flush content"));
+    }
+
+    fn pump_chunks(chunks: &[(StdioStream, &[u8])]) -> (String, Vec<Segment<'static>>) {
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        console.begin_capture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (stream, bytes) in chunks {
+            tx.send((*stream, bytes.to_vec())).unwrap();
+        }
+        drop(tx);
+        StdioRedirect::pump_output(console.clone(), &rx, &AtomicBool::new(false));
+        (buffer.text(), console.end_capture())
+    }
+
+    #[test]
+    fn test_stdio_pump_preserves_fragmented_lines_and_crlf() {
+        let (output, _) = pump_chunks(&[
+            (StdioStream::Stdout, b"fir"),
+            (StdioStream::Stdout, b"st\nsecond\r"),
+            (StdioStream::Stdout, b"\nthird\n"),
+            (StdioStream::Stderr, b"fourth\n"),
+        ]);
+        assert_eq!(output, "first\nsecond\nthird\nfourth\n");
+    }
+
+    #[test]
+    fn test_stdio_pump_keeps_interleaved_utf8_streams_separate() {
+        let (output, _) = pump_chunks(&[
+            (StdioStream::Stdout, b"\xe2"),
+            (StdioStream::Stderr, b"error\n"),
+            (StdioStream::Stdout, b"\x82"),
+            (StdioStream::Stderr, b"another\n"),
+            (StdioStream::Stdout, b"\xac\n"),
+        ]);
+        assert_eq!(output, "error\nanother\n\u{20ac}\n");
+    }
+
+    #[test]
+    fn test_stdio_pump_keeps_ansi_state_per_stream() {
+        let (_, segments) = pump_chunks(&[
+            (StdioStream::Stdout, b"\x1b[3"),
+            (StdioStream::Stderr, b"plain error\n"),
+            (StdioStream::Stdout, b"1mred out\nstill red\n"),
+            (StdioStream::Stderr, b"\x1b[34mblue err\n"),
+            (StdioStream::Stdout, b"\x1b[0mnormal out\n"),
+            (StdioStream::Stderr, b"still blue\x1b[0m\n"),
+        ]);
+        let color_for = |text: &str| {
+            segments
+                .iter()
+                .find(|segment| segment.text.contains(text))
+                .expect("captured output is present")
+                .style
+                .as_ref()
+                .and_then(|style| style.color.clone())
+        };
+        assert_eq!(color_for("plain error"), None);
+        assert_eq!(
+            color_for("red out"),
+            Some(crate::color::Color::from_ansi(1))
+        );
+        assert_eq!(
+            color_for("still red"),
+            Some(crate::color::Color::from_ansi(1))
+        );
+        assert_eq!(
+            color_for("blue err"),
+            Some(crate::color::Color::from_ansi(4))
+        );
+        assert_eq!(color_for("normal out"), None);
+        assert_eq!(
+            color_for("still blue"),
+            Some(crate::color::Color::from_ansi(4))
+        );
+    }
+
+    #[test]
+    fn test_stdio_pump_emits_invalid_utf8_without_blocking_later_lines() {
+        let (output, _) = pump_chunks(&[
+            (StdioStream::Stdout, b"a\xff\n"),
+            (StdioStream::Stderr, b"\xfeoops\n"),
+            (StdioStream::Stdout, b"valid\n"),
+        ]);
+        assert_eq!(output, "a\u{fffd}\n\u{fffd}oops\nvalid\n");
+    }
+
+    #[test]
+    fn test_stdio_pump_flushes_each_unterminated_tail_once() {
+        let (output, _) = pump_chunks(&[
+            (StdioStream::Stdout, b"out \xf0\x9f"),
+            (StdioStream::Stderr, b"err "),
+            (StdioStream::Stdout, b"\x98\x80"),
+            (StdioStream::Stderr, b"tail"),
+        ]);
+        assert_eq!(output, "out \u{1f600}\nerr tail\n");
     }
 
     // =========================================================================

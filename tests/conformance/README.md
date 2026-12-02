@@ -85,6 +85,15 @@ and callback stop/restart. Each checkpoint writes a complete marker in one call
 to isolate ownership from arbitrary read-chunk framing. These cases do not claim
 that immediate stop drains all bytes still queued in the underlying pipes.
 
+Three further PTY scenarios reproduce arbitrary read-chunk framing, cross-stream
+Unicode corruption, and invalid UTF-8 blocking later output. They coordinate
+short writes and redraw checkpoints to check complete lines, CRLF normalization,
+Console color policy, and independent split scalars without relying on sleeps.
+Inline Live tests exercise the same pump with tagged chunks and check independent
+ANSI styles, malformed input recovery, and flushing only received partial tails.
+These are Rust capture regressions, not new Python fixtures or proof that stop
+drains unread pipes and queued messages.
+
 Live unwind regressions preserve the original final-render or hook panic while
 checking terminal cleanup, preceding log rows, and callback-created sessions.
 A bounded subprocess verifies that dropping during an existing unwind skips

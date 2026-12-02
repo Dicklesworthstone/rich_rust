@@ -289,6 +289,78 @@ fn run_restart_child() {
     checkpoint("NEXT_OWNER_STOPPED", None);
 }
 
+fn receive_stream_control(expected: &str) {
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .expect("receive stream test control");
+    assert_eq!(input.trim_end(), expected);
+}
+
+fn write_capture(stdout: bool, bytes: &[u8]) {
+    // Bypass Stdout's line buffer so a complete handshake and its incomplete
+    // next line reach the pipe in one short atomic write. Drop the duplicated
+    // descriptor before returning, so it cannot keep a stopped pipe open.
+    let mut stream = if stdout {
+        os_pipe::dup_stdout()
+    } else {
+        os_pipe::dup_stderr()
+    }
+    .expect("duplicate the currently captured descriptor");
+    stream
+        .write_all(bytes)
+        .expect("write captured stream bytes");
+}
+
+fn run_stream_child(scenario: &str) {
+    let live = Live::with_options(
+        test_console(),
+        LiveOptions {
+            screen: false,
+            ..live_options(true, true)
+        },
+    )
+    .renderable(Text::new("PTY_STREAM_FRAME"));
+    live.start(true).expect("start stream-fidelity display");
+    assert_capture((true, true));
+    receive_stream_control("begin");
+
+    match scenario {
+        "stream_lines" => {
+            write_capture(true, b"PTY_LINES_PREFIX\nfragment-one");
+            receive_stream_control("line_prefix");
+            write_capture(true, b" fragment-two\r\n");
+            receive_stream_control("line_complete");
+            write_capture(false, b"\x1b[31mANSI_RED\x1b[0m\r\n");
+            receive_stream_control("ansi_complete");
+        }
+        "stream_unicode" => {
+            write_capture(true, b"PTY_STDOUT_PREFIX\n\xe7");
+            receive_stream_control("stdout_prefix");
+            write_capture(false, b"PTY_STDERR_PREFIX\n\xf0\x9f");
+            receive_stream_control("stderr_prefix");
+            write_capture(true, b"\x95\x8c STDOUT_COMPLETE\n");
+            receive_stream_control("stdout_complete");
+            write_capture(false, b"\x98\x80 STDERR_COMPLETE\n");
+            receive_stream_control("stderr_complete");
+        }
+        "stream_invalid" => {
+            write_capture(
+                true,
+                b"PTY_INVALID_PREFIX\ninvalid:\xff\nPTY_AFTER_INVALID\n",
+            );
+            receive_stream_control("invalid_complete");
+            write_capture(false, b"PTY_AFTER_INVALID_STDERR\n");
+            receive_stream_control("invalid_stderr");
+        }
+        _ => panic!("unknown stream-fidelity scenario: {scenario}"),
+    }
+
+    live.stop().expect("stop stream-fidelity display");
+    assert_capture((false, false));
+    checkpoint("STREAM_STOPPED", None);
+}
+
 const PTY_DRIVER: &str = r#"
 import errno
 import os
@@ -306,6 +378,8 @@ def global_timeout(_signal, _frame):
 signal.signal(signal.SIGALRM, global_timeout)
 signal.alarm(90)
 BINARY = sys.argv[1]
+TEST_NAME = sys.argv[2]
+SCENARIOS = sys.argv[3].split()
 SCENARIO_ENV = 'RICH_RUST_INTERNAL_LIVE_STDIO_PTY_SCENARIO'
 CONTROLS = (b'\x1b[?25l', b'\x1b[?25h', b'\x1b[?1049h', b'\x1b[?1049l')
 
@@ -318,7 +392,7 @@ def run_case(scenario):
         env['TERM'] = 'xterm-256color'
         env['NO_COLOR'] = '1'
         env['RUST_BACKTRACE'] = '0'
-        os.execve(BINARY, [BINARY, '--exact', 'live_stdio_terminal_ownership',
+        os.execve(BINARY, [BINARY, '--exact', TEST_NAME,
                           '--nocapture', '--test-threads=1'], env)
 
     transcript = bytearray()
@@ -343,15 +417,16 @@ def run_case(scenario):
         else:
             eof = True
 
-    def read_until(marker):
+    def read_until(marker, start=0):
         deadline = time.monotonic() + 8
-        while marker not in transcript:
+        while marker not in transcript[start:]:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or eof:
                 raise AssertionError(
                     f'{scenario}: missing {marker!r}; terminal transcript={bytes(transcript)!r}'
                 )
             collect(min(remaining, 0.1))
+        return transcript.index(marker, start) + len(marker)
 
     def checkpoint(stage, expected_controls):
         read_until(f'PTY_{stage}_OUT'.encode())
@@ -379,7 +454,54 @@ def run_case(scenario):
             collect(0.05)
 
     try:
-        if scenario == 'initial_restart':
+        if scenario.startswith('stream_'):
+            frame = b'PTY_STREAM_FRAME'
+            read_until(frame)
+            os.write(master, b'begin\n')
+            if scenario == 'stream_lines':
+                prefix_end = read_until(b'PTY_LINES_PREFIX\r\n')
+                frame_end = read_until(frame, prefix_end)
+                assert b'fragment-one' not in transcript[prefix_end:frame_end], (
+                    'a partial line was printed before its newline'
+                )
+                os.write(master, b'line_prefix\n')
+                line_end = read_until(b'fragment-one fragment-two\r\n')
+                read_until(frame, line_end)
+                os.write(master, b'line_complete\n')
+                ansi_start = len(transcript)
+                ansi_end = read_until(b'ANSI_RED\r\n', ansi_start)
+                read_until(frame, ansi_end)
+                assert b'\x1b[31m' not in transcript[ansi_start:], (
+                    'captured ANSI bypassed Console color policy'
+                )
+                assert b'\r\r\n' not in transcript, 'CRLF was not normalized before output'
+                os.write(master, b'ansi_complete\n')
+            elif scenario == 'stream_unicode':
+                prefix_end = read_until(b'PTY_STDOUT_PREFIX\r\n')
+                read_until(frame, prefix_end)
+                os.write(master, b'stdout_prefix\n')
+                prefix_end = read_until(b'PTY_STDERR_PREFIX\r\n')
+                read_until(frame, prefix_end)
+                os.write(master, b'stderr_prefix\n')
+                line_end = read_until('界 STDOUT_COMPLETE\r\n'.encode())
+                read_until(frame, line_end)
+                os.write(master, b'stdout_complete\n')
+                line_end = read_until('😀 STDERR_COMPLETE\r\n'.encode())
+                read_until(frame, line_end)
+                assert '�'.encode() not in transcript, 'independent UTF-8 tails were corrupted'
+                os.write(master, b'stderr_complete\n')
+            else:
+                line_end = read_until(b'PTY_AFTER_INVALID\r\n')
+                read_until(frame, line_end)
+                assert 'invalid:�\r\n'.encode() in transcript, (
+                    'invalid UTF-8 was not replaced within its own line'
+                )
+                os.write(master, b'invalid_complete\n')
+                line_end = read_until(b'PTY_AFTER_INVALID_STDERR\r\n')
+                read_until(frame, line_end)
+                os.write(master, b'invalid_stderr\n')
+            checkpoint('STREAM_STOPPED', (1, 1, 0, 0))
+        elif scenario == 'initial_restart':
             checkpoint('RESTARTED_READY', (2, 1, 2, 1))
             checkpoint('RESTARTED_STOPPED', (2, 2, 2, 2))
             checkpoint('NEXT_OWNER_READY', (3, 2, 3, 2))
@@ -417,27 +539,16 @@ def run_case(scenario):
         os.close(master)
 
 
-for scenario in ('both', 'stdout_stdout', 'stderr_stderr', 'stdout_stderr',
-                 'stderr_stdout', 'fresh_console', 'nested', 'setup_failure',
-                 'initial_panic', 'initial_restart'):
+for scenario in SCENARIOS:
     run_case(scenario)
 "#;
 
-#[test]
-fn live_stdio_terminal_ownership() {
-    if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
-        match scenario.as_str() {
-            "setup_failure" | "initial_panic" => run_rollback_child(&scenario),
-            "initial_restart" => run_restart_child(),
-            _ => run_ownership_child(&scenario),
-        }
-        return;
-    }
-
+fn run_pty_harness(test_name: &str, scenarios: &str) {
     let binary = std::env::current_exe().expect("locate Live terminal integration-test executable");
     let output = match Command::new("python3")
         .args(["-c", PTY_DRIVER])
         .arg(binary)
+        .args([test_name, scenarios])
         .output()
     {
         Ok(output) => output,
@@ -453,4 +564,43 @@ fn live_stdio_terminal_ownership() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn live_stdio_terminal_ownership() {
+    if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
+        match scenario.as_str() {
+            "setup_failure" | "initial_panic" => run_rollback_child(&scenario),
+            "initial_restart" => run_restart_child(),
+            _ => run_ownership_child(&scenario),
+        }
+        return;
+    }
+    run_pty_harness(
+        "live_stdio_terminal_ownership",
+        "both stdout_stdout stderr_stderr stdout_stderr stderr_stdout fresh_console nested setup_failure initial_panic initial_restart",
+    );
+}
+
+fn run_stream_test(test_name: &str, scenario: &str) {
+    if std::env::var_os(CHILD_SCENARIO).is_some() {
+        run_stream_child(scenario);
+    } else {
+        run_pty_harness(test_name, scenario);
+    }
+}
+
+#[test]
+fn live_stdio_stream_lines() {
+    run_stream_test("live_stdio_stream_lines", "stream_lines");
+}
+
+#[test]
+fn live_stdio_stream_unicode() {
+    run_stream_test("live_stdio_stream_unicode", "stream_unicode");
+}
+
+#[test]
+fn live_stdio_stream_invalid() {
+    run_stream_test("live_stdio_stream_invalid", "stream_invalid");
 }
