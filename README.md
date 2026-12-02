@@ -725,9 +725,9 @@ available width. Boxed children must implement `Send + Sync`, as with Columns.
 ### Responsive Padding and Alignment
 
 ```rust
-let content = Panel::from_text("Ready\nWaiting for work").expand(false);
+let content = Panel::from_text("Ready\nWaiting for work");
 let padded = Padding::from_renderable(content, (1, 2)).expand(false);
-let centered = Align::from_renderable(padded)
+let centered = Align::from_measurable(padded)
     .center()
     .vertical(VerticalAlignMethod::Middle)
     .height(10);
@@ -737,6 +737,13 @@ console.print_renderable(&centered);
 These wrappers accept owned or borrowed renderables and render the child again
 at the available dimensions on every draw. Explicit heights constrain output;
 ordinary text can scroll beyond the terminal's current height.
+
+`Align::from_measurable` measures the child before rendering it once at its
+natural width, then positions that block inside the available canvas. This
+allows expanding panels, Syntax, and measured compositions to center or align
+right without filling the canvas first. `Align::with_measurable` applies the
+same behavior to a configured alignment frame. The `from_renderable` and
+`with_renderable` constructors continue to render children at the allocated width.
 
 ### Live Updates
 

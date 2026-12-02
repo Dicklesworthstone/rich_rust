@@ -59,11 +59,14 @@ pub struct Align<'a> {
     pad_style: Style,
 }
 
+type ChildMeasure<R> = fn(&R, &Console, &ConsoleOptions) -> Measurement;
+
 /// A renderable aligned within the current console's available rectangle.
 #[derive(Debug, Clone)]
 pub struct RenderableAlign<'a, R> {
     frame: Align<'a>,
     child: R,
+    measure: Option<ChildMeasure<R>>,
     vertical: VerticalAlignMethod,
     height: Option<usize>,
     pad: bool,
@@ -71,6 +74,8 @@ pub struct RenderableAlign<'a, R> {
 
 impl<'a> Align<'a> {
     /// Align an owned or borrowed child using the available width on every draw.
+    /// Use [`Self::from_measurable`] to align a child that expands to fill its
+    /// allocation, such as a panel, at its natural width.
     ///
     /// ```
     /// use rich_rust::renderables::{Align, Panel, VerticalAlignMethod};
@@ -85,6 +90,23 @@ impl<'a> Align<'a> {
         Self::new(Vec::new(), usize::MAX).with_renderable(child)
     }
 
+    /// Measure an owned or borrowed child before aligning its natural-width block.
+    ///
+    /// Measurement uses the active console and never renders the child. The
+    /// child is rendered once at its measured width, bounded by the available
+    /// canvas. This lets expanding panels and other responsive children retain
+    /// their natural size when centered or right-aligned.
+    ///
+    /// ```
+    /// use rich_rust::renderables::{Align, Panel};
+    /// let centered = Align::from_measurable(Panel::from_text("Ready")).center();
+    /// # rich_rust::Console::new().print_renderable(&centered);
+    /// ```
+    #[must_use]
+    pub fn from_measurable<R: Renderable + RichMeasure>(child: R) -> RenderableAlign<'a, R> {
+        Self::new(Vec::new(), usize::MAX).with_measurable(child)
+    }
+
     /// Replace pre-rendered segments with a child that is rendered on every draw.
     #[must_use]
     pub fn with_renderable<R: Renderable>(mut self, child: R) -> RenderableAlign<'a, R> {
@@ -92,10 +114,22 @@ impl<'a> Align<'a> {
         RenderableAlign {
             frame: self,
             child,
+            measure: None,
             vertical: VerticalAlignMethod::Top,
             height: None,
             pad: true,
         }
+    }
+
+    /// Replace pre-rendered segments with a child measured before each draw.
+    ///
+    /// The frame's width, alignment, and fill style are retained. The measured
+    /// child renders within that canvas without a speculative rendering pass.
+    #[must_use]
+    pub fn with_measurable<R: Renderable + RichMeasure>(self, child: R) -> RenderableAlign<'a, R> {
+        let mut aligned = self.with_renderable(child);
+        aligned.measure = Some(R::rich_measure);
+        aligned
     }
 
     /// Create a new Align wrapper for single-line content.
@@ -307,6 +341,25 @@ impl<R: Renderable> Renderable for RenderableAlign<'_, R> {
         // still receive the height budget, so they cannot overflow their parent.
         child_options.height = None;
         child_options.max_height = options.max_height.min(max_height);
+        let child_width = if let Some(measure) = self.measure {
+            // A parent's minimum describes the alignment canvas, not the
+            // child's intrinsic width. Measure before asking expanding
+            // children to render, using the same console and layout options.
+            child_options.min_width = 0;
+            measure(&self.child, console, &child_options)
+                .normalize()
+                .with_maximum(width)
+                .maximum
+        } else {
+            width
+        };
+        // Zero-cell content may still occupy blank rows. Give it a nonempty
+        // viewport for its one render, then retain its measured zero width
+        // when shaping the block below.
+        let render_width = child_width.max(1);
+        child_options.max_width = render_width;
+        child_options.min_width = options.min_width.min(render_width);
+        child_options.size.width = render_width;
         let mut lines = split_lines(self.child.render(console, &child_options).into_iter());
         if lines.last().is_some_and(Vec::is_empty) {
             lines.pop();
@@ -317,7 +370,7 @@ impl<R: Renderable> Renderable for RenderableAlign<'_, R> {
             .map(|line| line_length(line))
             .max()
             .unwrap_or(0)
-            .min(width);
+            .min(child_width);
         let excess_width = width - block_width;
         let left = match self.frame.method {
             AlignMethod::Left => 0,
@@ -376,7 +429,9 @@ impl<R: Renderable> Renderable for RenderableAlign<'_, R> {
 
 impl<R: RichMeasure> RichMeasure for RenderableAlign<'_, R> {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
-        let options = options.update_width(self.frame.width.min(options.max_width));
+        let mut options = options.update_width(self.frame.width.min(options.max_width));
+        options.min_width = 0;
+        options.size.width = options.max_width;
         Measurement::get(console, &options, Some(&self.child))
     }
 }
@@ -518,6 +573,265 @@ mod tests {
     use super::*;
 
     #[test]
+    fn measured_alignment_fits_expanding_panels_before_centering_or_right_alignment() {
+        use crate::renderables::Panel;
+
+        let panel = Panel::from_text("ok").padding(0);
+        let centered = Align::from_measurable(&panel)
+            .center()
+            .vertical(VerticalAlignMethod::Middle)
+            .height(5);
+        let console = Console::builder().safe_box(true).build();
+        for width in [4, 5, 12, 20] {
+            let options = console.options().update_width(width);
+            let segments = Renderable::render(&centered, &console, &options);
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            let left = " ".repeat((width - 4) / 2);
+            let right = " ".repeat((width - 4).div_ceil(2));
+            assert_eq!(
+                plain.split('\n').collect::<Vec<_>>(),
+                [
+                    " ".repeat(width),
+                    format!("{left}+--+{right}"),
+                    format!("{left}|ok|{right}"),
+                    format!("{left}+--+{right}"),
+                    " ".repeat(width),
+                ]
+            );
+
+            let aligned_right = Align::from_measurable(&panel).right().pad(false);
+            let segments = Renderable::render(&aligned_right, &console, &options);
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            let left = " ".repeat(width - 4);
+            assert_eq!(plain, format!("{left}+--+\n{left}|ok|\n{left}+--+"));
+        }
+    }
+
+    #[test]
+    fn measured_alignment_reflows_once_per_draw_with_the_active_console() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Probe {
+            measured: Mutex<Vec<ConsoleOptions>>,
+            rendered: Mutex<Vec<ConsoleOptions>>,
+        }
+
+        impl RichMeasure for Probe {
+            fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+                assert!(console.safe_box());
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.min_width, 0);
+                assert_eq!(options.size.width, options.max_width);
+                self.measured.lock().unwrap().push(options.clone());
+                Measurement::new(2, console.tab_size())
+            }
+        }
+
+        impl Renderable for Probe {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert!(console.safe_box());
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.height, None);
+                assert!(options.min_width <= options.max_width);
+                assert_eq!(options.size.width, options.max_width);
+                self.rendered.lock().unwrap().push(options.clone());
+                vec![Segment::new("=".repeat(options.max_width), None)]
+            }
+        }
+
+        let probe = Probe::default();
+        let aligned = Align::from_measurable(&probe)
+            .right()
+            .vertical(VerticalAlignMethod::Bottom)
+            .height(5);
+        let console = Console::builder()
+            .width(12)
+            .safe_box(true)
+            .markup(false)
+            .tab_size(4)
+            .build();
+        assert_eq!(console.measure(&aligned, None), Measurement::new(2, 4));
+        assert!(probe.rendered.lock().unwrap().is_empty());
+
+        for width in [10, 3, 10] {
+            let mut options = console.options().update_dimensions(width, 3);
+            options.min_width = width;
+            let segments = Renderable::render(&aligned, &console, &options);
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            let visible_width = width.min(4);
+            assert_eq!(
+                plain,
+                format!(
+                    "{}\n{}\n{}{}",
+                    " ".repeat(width),
+                    " ".repeat(width),
+                    " ".repeat(width - visible_width),
+                    "=".repeat(visible_width),
+                )
+            );
+        }
+
+        assert_eq!(probe.measured.lock().unwrap().len(), 4);
+        let rendered = probe.rendered.lock().unwrap();
+        assert_eq!(rendered.len(), 3);
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|options| (options.max_width, options.max_height))
+                .collect::<Vec<_>>(),
+            [(4, 3), (3, 3), (4, 3)]
+        );
+    }
+
+    #[test]
+    fn measured_alignment_preserves_nested_measurements_theme_and_borrowed_content() {
+        use crate::renderables::{Group, Padding, Panel};
+        use crate::theme::Theme;
+
+        let accent = Style::new().bold().link("https://example.com/aligned");
+        let console = Console::builder()
+            .width(20)
+            .safe_box(true)
+            .highlight(false)
+            .theme(Theme::new(
+                Some([(String::from("accent"), accent.clone())].into()),
+                true,
+            ))
+            .build();
+        let text = String::from("[accent]界[/]");
+        let padded = Padding::from_renderable(&text, (0, 1));
+        let group = Group::new().push_measurable(&padded);
+        let panel = Panel::default().padding(0).with_measurable(&group);
+        let aligned = Align::new(Vec::new(), 12)
+            .right()
+            .pad_style(Style::new().italic())
+            .with_measurable(&panel);
+        assert_eq!(console.measure(&aligned, None), Measurement::exact(6));
+
+        let segments = Renderable::render(&aligned, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "      +----+\n      | 界 |\n      +----+");
+        let styled = segments
+            .iter()
+            .find(|segment| segment.text.contains('界'))
+            .unwrap()
+            .style
+            .as_ref()
+            .unwrap();
+        assert_eq!(styled.link, accent.link);
+        assert!(styled.attributes.contains(crate::style::Attributes::BOLD));
+        assert!(styled.attributes.contains(crate::style::Attributes::ITALIC));
+
+        let fitted = Panel::default()
+            .padding(0)
+            .expand(false)
+            .with_measurable(&aligned);
+        assert_eq!(console.measure(&fitted, None), Measurement::exact(8));
+        for line in
+            split_lines(Renderable::render(&fitted, &console, &console.options()).into_iter())
+                .into_iter()
+                .filter(|line| !line.is_empty())
+        {
+            assert_eq!(line_length(&line), 8);
+        }
+    }
+
+    #[test]
+    fn measured_alignment_bounds_extreme_measurements_and_empty_children() {
+        struct Oversized;
+        impl RichMeasure for Oversized {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                Measurement {
+                    minimum: usize::MAX,
+                    maximum: 1,
+                }
+            }
+        }
+        impl Renderable for Oversized {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert_eq!(options.max_width, 3);
+                vec![Segment::new("abcdef", None)]
+            }
+        }
+
+        let console = Console::builder().width(3).build();
+        let aligned = Align::from_measurable(Oversized).center();
+        let segments = Renderable::render(&aligned, &console, &console.options());
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            "abc"
+        );
+
+        let empty = Align::from_measurable(crate::text::Text::new(""));
+        assert_eq!(
+            Renderable::render(&empty, &console, &console.options()),
+            Vec::<Segment<'_>>::new()
+        );
+        let empty = empty.height(2);
+        let segments = Renderable::render(&empty, &console, &console.options());
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            "   \n   "
+        );
+
+        let blank_rows = Align::from_measurable(crate::text::Text::new("\n\n"));
+        let segments = Renderable::render(&blank_rows, &console, &console.options());
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            "   \n   "
+        );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn measured_alignment_fits_syntax_before_padding_the_canvas() {
+        use crate::renderables::Syntax;
+
+        let syntax = Syntax::new("let x = 1;", "rust").theme("ansi_dark");
+        let console = Console::builder().width(16).build();
+        let aligned = Align::from_measurable(&syntax).right();
+        let segments = Renderable::render(&aligned, &console, &console.options());
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "      let x = 1;");
+        assert!(segments.iter().any(|segment| {
+            segment.text == "let"
+                && segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.color.is_some())
+        }));
+    }
+
+    #[test]
     fn test_renderable_align_centers_a_panel_in_both_dimensions() {
         use crate::renderables::Panel;
 
@@ -651,6 +965,11 @@ mod tests {
                 panic!("zero-sized alignment must not render its child");
             }
         }
+        impl RichMeasure for NeverRender {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                panic!("zero-sized alignment must not measure its child");
+            }
+        }
         let console = Console::new();
         let aligned = Align::from_renderable(NeverRender);
         assert_eq!(
@@ -659,6 +978,15 @@ mod tests {
         );
         assert_eq!(
             Renderable::render(&aligned, &console, &console.options().update_height(0)),
+            Vec::<Segment<'_>>::new()
+        );
+        let measured = Align::from_measurable(NeverRender);
+        assert_eq!(
+            Renderable::render(&measured, &console, &console.options().update_width(0)),
+            Vec::<Segment<'_>>::new()
+        );
+        assert_eq!(
+            Renderable::render(&measured, &console, &console.options().update_height(0)),
             Vec::<Segment<'_>>::new()
         );
     }

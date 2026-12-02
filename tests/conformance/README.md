@@ -68,6 +68,12 @@ destructors, deferred updates to active siblings, and inactive or factory-hidden
 static content. They distinguish immediate refresh invalidation from deferred
 snapshot replacement and use bounded waits to detect lock or retry regressions.
 
+Measured Align regressions in `src/renderables/align.rs` exercise expanding
+panels and Syntax, nested borrowed Padding/Group/Panel compositions, active
+console options, and one render per draw. They also check empty/blank content
+and zero/extreme dimensions. These Rust API cases extend the existing alignment
+fixtures without changing any Python expectations.
+
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.
 

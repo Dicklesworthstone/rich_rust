@@ -2287,6 +2287,14 @@ enum VerticalAlignMethod {
 
 ### 11.2 Align Renderable
 
+**Implementation note (Rust):** `Align::from_measurable` and
+`Align::with_measurable` retain a child's `RichMeasure` implementation. Each draw
+measures with the active console, bounds the natural maximum by the canvas,
+renders the child once, and then adds horizontal/vertical padding. Unmeasured
+constructors continue to render at the allocated width. Explicit blank rows
+retain their height even when their measured cell width is zero; zero-sized
+parent viewports invoke neither measurement nor rendering.
+
 ```rust
 struct Align {
     renderable: Box<dyn Renderable>,
