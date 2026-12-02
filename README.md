@@ -770,6 +770,14 @@ obsolete registration is discarded before output. Final rendering and terminal
 cleanup are serialized with console output, so concurrent log messages stay
 above the display while its final frame is being prepared.
 
+Static renderables also render from a snapshot outside the content lock, so a
+render callback can replace its own content. Replaced renderables and factory
+captures are dropped outside their locks. `update(content, true)` refreshes
+immediately and prevents older prepared content from overwriting that refresh.
+With `update(content, false)`, an in-flight frame may finish its existing
+snapshot; the next render uses the replacement. A configured render factory
+continues to take precedence over static content.
+
 If `start` fails during terminal setup or the initial refresh, it removes that
 registration and attempts cursor/screen restoration before returning the error.
 A later start can retry. A child or replacement display started by a callback

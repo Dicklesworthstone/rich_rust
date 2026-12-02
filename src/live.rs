@@ -191,7 +191,7 @@ struct RefreshWorker {
 pub(crate) struct LiveInner {
     console: Arc<Console>,
     options: Mutex<LiveOptions>,
-    renderable: RwLock<Option<Box<dyn Renderable + Send + Sync>>>,
+    renderable: RwLock<Option<Arc<dyn Renderable + Send + Sync>>>,
     get_renderable: Mutex<Option<RenderableFactory>>,
     user_handles: AtomicUsize,
     session_generation: AtomicUsize,
@@ -264,7 +264,7 @@ impl Live {
     where
         R: Renderable + Send + Sync + 'static,
     {
-        *write_recover(&self.inner.renderable) = Some(Box::new(renderable));
+        self.inner.replace_renderable(Arc::new(renderable), false);
         self
     }
 
@@ -274,7 +274,9 @@ impl Live {
     where
         F: Fn() -> Box<dyn Renderable + Send + Sync> + Send + Sync + 'static,
     {
-        *lock_recover(&self.inner.get_renderable) = Some(Arc::new(callback));
+        let previous = lock_recover(&self.inner.get_renderable).replace(Arc::new(callback));
+        // Captured values may update this Live when the old factory is dropped.
+        drop(previous);
         self
     }
 
@@ -350,11 +352,17 @@ impl Live {
     }
 
     /// Update the renderable content.
+    ///
+    /// Without an immediate refresh, an in-flight frame may finish using its
+    /// existing snapshot. The next render uses the replacement. With `refresh`
+    /// enabled, older prepared frames are invalidated before the new content is
+    /// rendered. A configured `get_renderable` callback still takes precedence
+    /// over static content.
     pub fn update<R>(&self, renderable: R, refresh: bool)
     where
         R: Renderable + Send + Sync + 'static,
     {
-        *write_recover(&self.inner.renderable) = Some(Box::new(renderable));
+        self.inner.replace_renderable(Arc::new(renderable), refresh);
         if refresh {
             let _ = self.refresh();
         }
@@ -389,6 +397,31 @@ impl Drop for Live {
 impl LiveInner {
     fn options(&self) -> LiveOptions {
         lock_recover(&self.options).clone()
+    }
+
+    fn replace_renderable(
+        self: &Arc<Self>,
+        replacement: Arc<dyn Renderable + Send + Sync>,
+        refresh: bool,
+    ) {
+        let previous = {
+            let mut slot = write_recover(&self.renderable);
+            let previous = slot.replace(replacement);
+            // An immediate refresh must not be overwritten by an older frame.
+            // Deferred updates leave snapshots intact: a renderable can update
+            // a later sibling without forcing the whole frame to retry forever.
+            // A configured factory takes precedence over this static slot.
+            if refresh
+                && self.started.load(Ordering::Acquire)
+                && lock_recover(&self.get_renderable).is_none()
+                && let Some(driver) = self.console.live_driver()
+            {
+                driver.invalidate_render();
+            }
+            previous
+        };
+        // User-defined destructors may themselves update or stop this Live.
+        drop(previous);
     }
 
     fn stop_registration(
@@ -566,15 +599,13 @@ impl LiveInner {
                 .collect();
         }
 
-        {
-            let slot = read_recover(&self.renderable);
-            if let Some(renderable) = slot.as_ref() {
-                return renderable
-                    .render(console, options)
-                    .into_iter()
-                    .map(Segment::into_owned)
-                    .collect();
-            }
+        let renderable = read_recover(&self.renderable).clone();
+        if let Some(renderable) = renderable {
+            return renderable
+                .render(console, options)
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect();
         }
 
         Vec::new()

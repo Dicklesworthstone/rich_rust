@@ -3043,6 +3043,16 @@ record. Stopping from a render callback therefore does not reenter the writer
 mutex. Each refresh worker has its own stop token, and cleanup never joins the
 calling refresh or redirected-output thread.
 
+Static content is held in an `Arc` snapshot and rendered after releasing the
+content lock. Replaced content and factory captures are dropped outside their
+locks, allowing user rendering and destruction to update the display. An active
+static `update(content, true)` invalidates older prepared frames before its
+immediate refresh. Deferred updates and builder replacements preserve in-flight
+snapshots, so rendering one display can update a later sibling without forcing
+the whole frame to retry. Inactive static content and content overridden by a
+render factory do not invalidate the session. Independent displays do not share
+an atomic content snapshot.
+
 The final registration keeps the session hook and cursor state until its final
 content has been prepared. Console then checks the registration list and writes
 the final frame and terminal cleanup under the writer lock. Concurrent ordinary

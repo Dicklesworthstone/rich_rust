@@ -2175,11 +2175,8 @@ fn export_segments_to_svg_rich(
         .filter(|seg| !seg.is_control())
         .collect();
 
-    let unique_id = options
-        .unique_id
-        .as_deref()
-        .map(svg_identifier)
-        .unwrap_or_else(|| {
+    let unique_id = options.unique_id.as_deref().map_or_else(
+        || {
             let mut repr = String::new();
             for seg in &segments {
                 if seg.is_control() {
@@ -2196,7 +2193,9 @@ fn export_segments_to_svg_rich(
             repr.push_str(&options.title);
             let checksum = adler32(repr.as_bytes());
             format!("terminal-{checksum}")
-        });
+        },
+        svg_identifier,
+    );
 
     let mut y_last = 0usize;
     let mut lines = crate::segment::split_lines(segments.into_iter());

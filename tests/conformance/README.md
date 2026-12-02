@@ -63,6 +63,11 @@ errors, failed final writes, cursor/screen cleanup, retries, callback-created
 children, and callback restarts. These test the Rust writer/lifecycle contracts
 without changing the Python fixture corpus.
 
+Live callback regressions also cover self-replacing static renderables, reentrant
+destructors, deferred updates to active siblings, and inactive or factory-hidden
+static content. They distinguish immediate refresh invalidation from deferred
+snapshot replacement and use bounded waits to detect lock or retry regressions.
+
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.
 

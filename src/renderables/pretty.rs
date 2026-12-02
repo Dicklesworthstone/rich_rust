@@ -125,7 +125,7 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
     /// memory used by the value's [`Debug`] implementation.
     #[must_use]
     pub fn max_depth(mut self, depth: usize) -> Self {
-        self.limits.max_depth = Some(depth);
+        self.limits.depth = Some(depth);
         self
     }
 
@@ -135,7 +135,7 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
     /// Like [`Self::max_depth`], this limits the formatted presentation only.
     #[must_use]
     pub fn max_length(mut self, length: usize) -> Self {
-        self.limits.max_length = Some(length);
+        self.limits.entries = Some(length);
         self
     }
 
@@ -146,7 +146,7 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
     /// Like [`Self::max_depth`], this limits the formatted presentation only.
     #[must_use]
     pub fn max_string(mut self, length: usize) -> Self {
-        self.limits.max_string = Some(length);
+        self.limits.string_scalars = Some(length);
         self
     }
 
@@ -340,7 +340,7 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
     /// the supported Debug forms and the scope of presentation limits.
     #[must_use]
     pub fn max_depth(mut self, depth: usize) -> Self {
-        self.limits.max_depth = Some(depth);
+        self.limits.depth = Some(depth);
         self
     }
 
@@ -349,7 +349,7 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
     /// values rather than the default group summaries.
     #[must_use]
     pub fn max_length(mut self, length: usize) -> Self {
-        self.limits.max_length = Some(length);
+        self.limits.entries = Some(length);
         self
     }
 
@@ -357,7 +357,7 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
     /// the same escape-preserving abbreviation as [`Pretty::max_string`].
     #[must_use]
     pub fn max_string(mut self, length: usize) -> Self {
-        self.limits.max_string = Some(length);
+        self.limits.string_scalars = Some(length);
         self
     }
 }
@@ -474,9 +474,9 @@ pub fn inspect<T: Debug + ?Sized>(console: &Console, value: &T) {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct DebugLimits {
-    max_depth: Option<usize>,
-    max_length: Option<usize>,
-    max_string: Option<usize>,
+    depth: Option<usize>,
+    entries: Option<usize>,
+    string_scalars: Option<usize>,
 }
 
 struct DebugItem {
@@ -501,7 +501,7 @@ struct DebugAbbreviation {
 /// original representation, so retained data never gets decoded and re-escaped.
 /// A flat work list also avoids recursively walking or dropping deep values.
 fn abbreviate_debug(repr: &str, limits: DebugLimits) -> Cow<'_, str> {
-    if limits.max_depth.is_none() && limits.max_length.is_none() && limits.max_string.is_none() {
+    if limits.depth.is_none() && limits.entries.is_none() && limits.string_scalars.is_none() {
         return Cow::Borrowed(repr);
     }
     let Some(tokens) = debug_punctuation(repr) else {
@@ -516,7 +516,7 @@ fn abbreviate_debug(repr: &str, limits: DebugLimits) -> Cow<'_, str> {
     while let Some(visit) = pending.pop() {
         let value = &repr[visit.range.clone()];
         if value.starts_with(['\'', '"']) {
-            let limit = limits.max_string.unwrap_or(usize::MAX);
+            let limit = limits.string_scalars.unwrap_or(usize::MAX);
             let Some((length, prefix_end)) = debug_literal_length(value, limit) else {
                 return Cow::Borrowed(repr);
             };
@@ -542,8 +542,8 @@ fn abbreviate_debug(repr: &str, limits: DebugLimits) -> Cow<'_, str> {
         let Some(items) = debug_group_items(repr, visit.range, &tokens, token_index) else {
             return Cow::Borrowed(repr);
         };
-        let hide_contents = limits.max_depth.is_some_and(|depth| visit.depth >= depth);
-        let kept = limits.max_length.unwrap_or(usize::MAX).min(items.len());
+        let hide_contents = limits.depth.is_some_and(|depth| visit.depth >= depth);
+        let kept = limits.entries.unwrap_or(usize::MAX).min(items.len());
         if visit.visible {
             if hide_contents {
                 if let (Some(first), Some(last)) = (items.first(), items.last()) {
@@ -648,7 +648,7 @@ fn debug_group_items(
     let mut mapping = None;
     let mut items = Vec::with_capacity(ranges.len());
     for range in ranges {
-        let separator = debug_item_colon(repr, range.clone(), tokens)?;
+        let separator = debug_item_colon(repr, range.clone(), tokens).ok()?;
         if open.ch == '{' && named {
             let separator = separator?;
             if !debug_identifier(repr[range.start..separator].trim()) {
@@ -693,19 +693,19 @@ fn debug_group_items(
 }
 
 /// Find one top-level field/map separator, ignoring paths, nested containers,
-/// and quoted punctuation. The outer None means the item is ambiguous.
+/// and quoted punctuation. An error means the item is ambiguous.
 fn debug_item_colon(
     repr: &str,
     range: Range<usize>,
     tokens: &[DebugPunctuation],
-) -> Option<Option<usize>> {
+) -> Result<Option<usize>, ()> {
     let mut cursor = range.start;
     let mut token_index = tokens.partition_point(|token| token.byte < cursor);
     let mut quote = None;
     let mut escaped = false;
     let mut colon = None;
     while cursor < range.end {
-        let ch = repr[cursor..].chars().next()?;
+        let ch = repr[cursor..].chars().next().ok_or(())?;
         if let Some(delimiter) = quote {
             if escaped {
                 escaped = false;
@@ -722,7 +722,7 @@ fn debug_item_colon(
         {
             let token = &tokens[token_index];
             if !matches!(token.ch, '[' | '{' | '(') {
-                return None;
+                return Err(());
             }
             cursor = tokens[token.close].byte + 1;
             token_index = token.close + 1;
@@ -730,14 +730,13 @@ fn debug_item_colon(
         } else if ch == ':'
             && repr.as_bytes().get(cursor.wrapping_sub(1)) != Some(&b':')
             && repr.as_bytes().get(cursor + 1) != Some(&b':')
+            && colon.replace(cursor).is_some()
         {
-            if colon.replace(cursor).is_some() {
-                return None;
-            }
+            return Err(());
         }
         cursor += ch.len_utf8();
     }
-    Some(colon)
+    Ok(colon)
 }
 
 /// Return the decoded scalar count and the byte boundary of the retained
@@ -1491,8 +1490,8 @@ mod tests {
     #[test]
     fn debug_limits_keep_singleton_tuples_records_and_empty_values_distinct() {
         let limits = DebugLimits {
-            max_length: Some(0),
-            max_string: Some(0),
+            entries: Some(0),
+            string_scalars: Some(0),
             ..DebugLimits::default()
         };
         for (source, expected) in [
@@ -1511,7 +1510,7 @@ mod tests {
             assert_eq!(abbreviate_debug(source, limits), expected, "{source}");
         }
         let depth = DebugLimits {
-            max_depth: Some(0),
+            depth: Some(0),
             ..DebugLimits::default()
         };
         assert_eq!(abbreviate_debug("(1,)", depth), "(...,)");
@@ -1534,7 +1533,7 @@ mod tests {
             ),
         ] {
             let limits = DebugLimits {
-                max_string: Some(limit),
+                string_scalars: Some(limit),
                 ..DebugLimits::default()
             };
             assert_eq!(abbreviate_debug(source, limits), expected, "{source}");
@@ -1544,9 +1543,9 @@ mod tests {
     #[test]
     fn debug_limits_validate_hidden_values_and_preserve_custom_prose() {
         let limits = DebugLimits {
-            max_depth: Some(0),
-            max_length: Some(1),
-            max_string: Some(1),
+            depth: Some(0),
+            entries: Some(1),
+            string_scalars: Some(1),
         };
         for source in [
             "custom report [1, 2]",
@@ -1611,10 +1610,9 @@ mod tests {
         );
         assert_eq!(value.0.get(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(
-            pretty
-                .render(&console, &console.options().update_height(0))
-                .is_empty()
+        assert_eq!(
+            pretty.render(&console, &console.options().update_height(0)),
+            Vec::<Segment<'_>>::new()
         );
         assert_eq!(value.0.get(), 2);
     }
@@ -1707,7 +1705,7 @@ mod tests {
                 abbreviate_debug(
                     &repr,
                     DebugLimits {
-                        max_depth: Some(2),
+                        depth: Some(2),
                         ..DebugLimits::default()
                     },
                 )

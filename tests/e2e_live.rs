@@ -313,6 +313,218 @@ fn test_live_failed_old_start_preserves_callback_restart() {
     });
 }
 
+#[test]
+#[serial_test::serial]
+fn test_live_static_renderable_can_replace_itself_during_render() {
+    use rich_rust::renderables::Renderable;
+
+    struct ReplacingRenderable {
+        handle: Arc<Mutex<Option<Live>>>,
+    }
+
+    impl Renderable for ReplacingRenderable {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            let live = self.handle.lock().unwrap().take().unwrap();
+            live.update(Text::new("replacement frame"), true);
+            vec![Segment::plain("obsolete frame")]
+        }
+    }
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let handle = Arc::new(Mutex::new(None));
+        let live = Live::with_options(console.clone(), lifecycle_options()).renderable(
+            ReplacingRenderable {
+                handle: Arc::clone(&handle),
+            },
+        );
+        *handle.lock().unwrap() = Some(live.clone());
+        live.start(false).unwrap();
+        buffer.clear();
+        live.refresh().unwrap();
+        let output = buffer.contents();
+        assert!(output.contains("replacement frame"), "{output:?}");
+        assert!(!output.contains("obsolete frame"), "{output:?}");
+        live.stop().unwrap();
+        buffer.clear();
+        console.print_plain("after replacement");
+        assert_eq!(buffer.contents(), "after replacement\n");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_static_renderable_destructor_can_update_display() {
+    use rich_rust::renderables::Renderable;
+
+    struct ReplacingOnDrop {
+        handle: Arc<Mutex<Option<Live>>>,
+    }
+
+    impl Renderable for ReplacingOnDrop {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            vec![Segment::plain("initial frame")]
+        }
+    }
+
+    impl Drop for ReplacingOnDrop {
+        fn drop(&mut self) {
+            let handle = self.handle.lock().unwrap().take();
+            if let Some(live) = handle {
+                live.update(Text::new("destructor replacement"), false);
+            }
+        }
+    }
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let handle = Arc::new(Mutex::new(None));
+        let live = Live::with_options(console, lifecycle_options()).renderable(ReplacingOnDrop {
+            handle: Arc::clone(&handle),
+        });
+        *handle.lock().unwrap() = Some(live.clone());
+        live.start(true).unwrap();
+        buffer.clear();
+        live.update(Text::new("outer replacement"), false);
+        live.refresh().unwrap();
+        let output = buffer.contents();
+        assert!(output.contains("destructor replacement"), "{output:?}");
+        assert!(!output.contains("outer replacement"), "{output:?}");
+        live.stop().unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_static_renderable_can_update_active_sibling_without_refresh() {
+    use rich_rust::renderables::Renderable;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct UpdatingSibling {
+        sibling: Live,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Renderable for UpdatingSibling {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            let frame = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.sibling
+                .update(Text::new(format!("second pane {frame}")), false);
+            vec![Segment::plain("first pane")]
+        }
+    }
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let sibling = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("initial second pane"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = Live::with_options(console, lifecycle_options()).renderable(UpdatingSibling {
+            sibling: sibling.clone(),
+            calls: Arc::clone(&calls),
+        });
+        first.start(false).unwrap();
+        sibling.start(false).unwrap();
+        for frame in 1..=2 {
+            buffer.clear();
+            first.refresh().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), frame);
+            let output = buffer.contents();
+            assert!(output.contains("first pane"), "{output:?}");
+            assert!(
+                output.contains(&format!("second pane {frame}")),
+                "{output:?}"
+            );
+        }
+        first.stop().unwrap();
+        sibling.stop().unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_factory_destructor_can_update_display() {
+    struct FactoryCapture {
+        handle: Arc<Mutex<Option<Live>>>,
+    }
+
+    impl Drop for FactoryCapture {
+        fn drop(&mut self) {
+            let handle = self.handle.lock().unwrap().take();
+            if let Some(live) = handle {
+                live.update(Text::new("unused static content"), true);
+            }
+        }
+    }
+
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        let handle = Arc::new(Mutex::new(None));
+        let captured = FactoryCapture {
+            handle: Arc::clone(&handle),
+        };
+        let live = Live::with_options(console, lifecycle_options()).get_renderable(move || {
+            let _keep_capture = &captured;
+            Box::new(Text::new("old factory"))
+        });
+        *handle.lock().unwrap() = Some(live.clone());
+        live.start(false).unwrap();
+        buffer.clear();
+        let replacement = live
+            .clone()
+            .get_renderable(|| Box::new(Text::new("replacement factory")));
+        let output = buffer.contents();
+        assert!(output.contains("replacement factory"), "{output:?}");
+        assert!(!output.contains("unused static content"), "{output:?}");
+        assert!(!output.contains("old factory"), "{output:?}");
+        drop(replacement);
+        live.stop().unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_live_unused_static_updates_do_not_restart_render_factories() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    progress_callback_completes(|| {
+        for update_self in [false, true] {
+            let buffer = SharedBuffer::new();
+            let console = lifecycle_console(&buffer);
+            let target = Arc::new(Mutex::new(None::<Live>));
+            let callback_target = Arc::clone(&target);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback_calls = Arc::clone(&calls);
+            let active = Live::with_options(console.clone(), lifecycle_options()).get_renderable(
+                move || {
+                    let live = callback_target.lock().unwrap().as_ref().unwrap().clone();
+                    live.update(Text::new("unused static content"), false);
+                    callback_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::new(Text::new("factory frame"))
+                },
+            );
+            *target.lock().unwrap() = Some(if update_self {
+                active.clone()
+            } else {
+                Live::with_options(console, lifecycle_options())
+            });
+            active.start(false).unwrap();
+            buffer.clear();
+            active.refresh().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let output = buffer.contents();
+            assert!(output.contains("factory frame"), "{output:?}");
+            assert!(!output.contains("unused static content"), "{output:?}");
+            active.stop().unwrap();
+            drop(target.lock().unwrap().take());
+        }
+    });
+}
+
 fn progress_callback_completes(test: impl FnOnce() + Send + 'static) {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {
