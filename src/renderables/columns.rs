@@ -638,6 +638,61 @@ impl<'a> Columns<'a> {
     }
 }
 
+/// Natural width of the selected column grid, excluding optional expansion.
+///
+/// This uses the same item measurements and column ordering as rendering, so
+/// parent renderables can size the grid without calling any child's render
+/// method. The maximum is the packed width at the current viewport; a fixed
+/// column count also contributes its required gutters to the minimum.
+impl RichMeasure for Columns<'_> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        let width = self.max_width.unwrap_or(options.max_width).min(options.max_width);
+        if width == 0 || self.items.is_empty() {
+            return Measurement::zero();
+        }
+
+        let measurements = self.measure_items(console, &options.update_width(width));
+        let count = self
+            .column_count
+            .unwrap_or_else(|| self.auto_column_count(width, &measurements))
+            .min(self.items.len());
+        let natural_widths = self.desired_column_widths(&measurements, count);
+        let gutters = self.gutter.saturating_mul(count.saturating_sub(1));
+        let maximum = natural_widths
+            .into_iter()
+            .fold(gutters, usize::saturating_add)
+            .min(width);
+
+        let minimum = if self.column_count.is_some() {
+            // A fixed grid cannot reduce its count to one column. Take the
+            // widest unbreakable child in each visual column (including
+            // column-first and mirrored ordering).
+            let mut widths = vec![0usize; count];
+            for row in 0..self.items.len().div_ceil(count) {
+                for (column, column_width) in widths.iter_mut().enumerate() {
+                    if let Some(index) = self.item_index(row, column, count) {
+                        *column_width = (*column_width).max(measurements[index].minimum);
+                    }
+                }
+            }
+            if self.equal_width {
+                widths.fill(widths.iter().copied().max().unwrap_or(0));
+            }
+            widths.into_iter().fold(gutters, usize::saturating_add)
+        } else {
+            // Automatic packing can fall back to a single column when the
+            // viewport narrows. Do not require the current grid's gutters.
+            measurements
+                .iter()
+                .map(|measurement| measurement.minimum)
+                .max()
+                .unwrap_or(0)
+        };
+
+        Measurement::new(minimum.min(maximum), maximum)
+    }
+}
+
 impl Renderable for Columns<'_> {
     fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
         let mut segments = Vec::new();
@@ -669,6 +724,79 @@ mod tests {
             .into_iter()
             .map(|line| line.into_iter().map(|segment| segment.text).collect())
             .collect()
+    }
+
+    #[test]
+    fn natural_measurement_packs_columns_without_expansion() {
+        let console = Console::builder().width(40).build();
+        let options = console.options();
+        let columns = Columns::from_strings(&["alpha", "bb", "ccc"]).gutter(2);
+        assert_eq!(
+            columns.rich_measure(&console, &options),
+            Measurement::new(5, 14)
+        );
+        assert_eq!(
+            columns.clone().max_width(9).rich_measure(&console, &options),
+            Measurement::new(5, 9)
+        );
+        assert_eq!(
+            columns.rich_measure(&console, &options.update_width(7)),
+            Measurement::exact(5)
+        );
+    }
+
+    #[test]
+    fn fixed_grid_minimum_accounts_for_gutters_order_and_equal_width() {
+        let console = Console::builder().width(40).build();
+        let columns = Columns::from_strings(&["long name", "a", "bb", "cc"])
+            .column_count(2)
+            .gutter(3)
+            .expand(false);
+        let measured = columns.rich_measure(&console, &console.options());
+        assert_eq!(measured, Measurement::new(8, 15));
+        let equal = columns.equal_width(true);
+        assert_eq!(
+            equal.rich_measure(&console, &console.options()),
+            Measurement::new(13, 21)
+        );
+        let narrow = console.options().update_width(6);
+        assert_eq!(
+            equal.rich_measure(&console, &narrow),
+            Measurement::exact(6)
+        );
+    }
+
+    #[test]
+    fn columns_can_be_centered_as_a_measured_child_without_speculative_render() {
+        struct Probe(Arc<AtomicUsize>);
+        impl Renderable for Probe {
+            fn render<'b>(
+                &'b self,
+                _console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'b>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(options.max_width, 3);
+                vec![Segment::plain("cat")]
+            }
+        }
+        impl RichMeasure for Probe {
+            fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+                Measurement::exact(3)
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let columns = Columns::default()
+            .push_measurable(Probe(Arc::clone(&calls)))
+            .push_segments(vec![Segment::plain("dog")])
+            .gutter(1);
+        let console = Console::builder().width(15).build();
+        let aligned = Align::from_measurable(&columns).center();
+        let rendered = Renderable::render(&aligned, &console, &console.options());
+        let plain: String = rendered.into_iter().map(|segment| segment.text.into_owned()).collect();
+        assert_eq!(plain, "    cat dog    ");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
