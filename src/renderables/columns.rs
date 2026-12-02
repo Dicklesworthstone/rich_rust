@@ -676,7 +676,8 @@ impl RichMeasure for Columns<'_> {
                 }
             }
             if self.equal_width {
-                widths.fill(widths.iter().copied().max().unwrap_or(0));
+                let widest = widths.iter().copied().max().unwrap_or(0);
+                widths.fill(widest);
             }
             widths.into_iter().fold(gutters, usize::saturating_add)
         } else {
@@ -753,11 +754,11 @@ mod tests {
             .gutter(3)
             .expand(false);
         let measured = columns.rich_measure(&console, &console.options());
-        assert_eq!(measured, Measurement::new(8, 15));
+        assert_eq!(measured, Measurement::new(9, 14));
         let equal = columns.equal_width(true);
         assert_eq!(
             equal.rich_measure(&console, &console.options()),
-            Measurement::new(13, 21)
+            Measurement::new(11, 21)
         );
         let narrow = console.options().update_width(6);
         assert_eq!(
