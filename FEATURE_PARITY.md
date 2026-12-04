@@ -265,6 +265,15 @@ restoration, including failed installation cleanup. Saved copies are
 close-on-exec. A Linux real-PTY regression compares descriptor counts across
 18 stdout-only, stderr-only, and combined capture cycles.
 
+Live proxies propagate output errors through `write_all` and `flush`, while
+direct `write` preserves accepted-byte accounting and defers delivery errors
+until before the next input. Failure-injection tests cover short writes,
+rejected-buffer retries, interrupted flushes without replay, retained tails,
+and scoped capture with an unusable physical sink. The capture pump drains both
+streams after errors; ordinary stop reports its first delivery error after
+restoring state and joining workers. Synthetic pump regressions verify first
+error preservation, both tails, lock release, cleanup, and subsequent restart.
+
 Captured stdout/stderr use independent line buffers and ANSI decoder state.
 Partial reads preserve line boundaries and split Unicode; malformed UTF-8 is
 replaced within its own line so later output continues. Three additional real-PTY

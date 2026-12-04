@@ -1431,7 +1431,7 @@ impl Console {
         segments
     }
 
-    fn render_text_segments(
+    pub(crate) fn render_text_segments(
         &self,
         text: &Text,
         options: &ConsoleOptions,
@@ -1535,6 +1535,15 @@ impl Console {
             Some(segments) => self.write_display_segments(segments),
             None => Ok(()),
         }
+    }
+
+    /// Flush the selected output without preparing a new frame or invoking hooks.
+    /// A scoped capture owns its output independently of the physical writer.
+    pub(crate) fn flush_output(&self) -> io::Result<()> {
+        if self.capture_or_output(Vec::new()).is_none() {
+            return Ok(());
+        }
+        Self::flush_writer(&mut *lock_recover(&self.file))
     }
 
     fn capture_or_output(&self, segments: Vec<Segment<'static>>) -> Option<Vec<Segment<'static>>> {
@@ -1645,7 +1654,18 @@ impl Console {
             write!(writer, "{prefix}{}{suffix}", segment.text)?;
         }
 
-        writer.flush()
+        Self::flush_writer(writer)
+    }
+
+    fn flush_writer<W: Write>(writer: &mut W) -> io::Result<()> {
+        loop {
+            match writer.flush() {
+                // Bytes have already been written. Retry only the flush so a
+                // higher-level Write adapter cannot replay its rendered input.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
     }
 
     fn write_control_segment<W: Write>(

@@ -75,6 +75,15 @@ errors, failed final writes, cursor/screen cleanup, retries, callback-created
 children, and callback restarts. These test the Rust writer/lifecycle contracts
 without changing the Python fixture corpus.
 
+Proxy failure cases also cover accepted-byte accounting on direct writes,
+retrying an unaccepted buffer, immediate `write_all` failures, partial writes,
+retained tails, empty writes, and interrupted flushes without duplicate output.
+Scoped-capture cases check wrapped Unicode, styles, and links while bypassing
+a failing physical sink. Inline pump tests retain the first error while
+draining both streams, attempt both tails, and avoid redundant empty flushes.
+A bounded stop test verifies terminal/writer restoration and restart after
+a captured-output failure. These are Rust I/O contracts, not Python fixtures.
+
 Live callback regressions also cover self-replacing static renderables, reentrant
 destructors, deferred updates to active siblings, and inactive or factory-hidden
 static content. They distinguish immediate refresh invalidation from deferred

@@ -3163,6 +3163,26 @@ sender disconnects, then each writer flushes its received partial tail. An empty
 queue between reader chunks is not treated as completion. Ordering follows
 received complete lines, not a shared byte order across the two streams.
 
+Proxy delivery uses the fallible Console text pipeline, preserving wrapping,
+styles, links, hooks, and scoped captures. A direct `Write::write` accepts all
+source bytes or returns an error before accepting any new input. If rendering
+the accepted complete lines fails, their source bytes stay consumed and the
+error is deferred to the next write or flush. `write_all` collects that delivery
+error before returning; its input may already have been accepted. Empty
+`write_all` leaves pending errors untouched. An unattempted partial tail remains
+buffered. Explicit `flush` reports pending errors before emitting the tail, or
+flushes the physical writer when no tail exists. Scoped captures do not flush
+the physical sink. Interrupted sink flushes retry only the flush, never the
+rendered bytes.
+
+The pump retains its first delivery error but continues consuming all messages
+and attempts both nonempty tails. Completed lines already flush their output;
+empty streams are not flushed again after stdio restoration. Ordinary teardown
+returns the pump's first error after restoration and worker joins, unless an
+earlier error takes precedence. A pump worker panic becomes an I/O error. A
+stop invoked by the pump itself cannot join that thread or report its later
+delivery errors.
+
 On Unix, capture readers use nonblocking pipes and poll a separate cancellation
 pipe. Stop restores stdio before signaling cancellation. Each reader takes one
 snapshot of the unread kernel byte count when it observes shutdown and drains

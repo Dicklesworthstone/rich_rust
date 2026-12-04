@@ -2534,6 +2534,254 @@ fn test_live_stderr_proxy() {
     tracing::info!("Stderr proxy test completed");
 }
 
+#[test]
+fn test_live_proxies_propagate_complete_line_write_errors() {
+    use std::sync::atomic::Ordering;
+
+    let output = FaultyLiveWriter::new();
+    let live = Live::with_options(output.console(), lifecycle_options());
+    for mut proxy in [live.stdout_proxy(), live.stderr_proxy()] {
+        proxy.write_all(b"buffered ").unwrap();
+        output.fail_write.store(true, Ordering::SeqCst);
+        let error = proxy.write_all(b"line\n").unwrap_err();
+        assert_eq!(error.to_string(), "injected live write failure");
+        assert!(output.buffer.contents().is_empty());
+
+        // A failed batch must not be replayed by a later flush or write.
+        proxy.flush().unwrap();
+        proxy.write_all(b"recovered\n").unwrap();
+        assert_eq!(output.buffer.contents(), "recovered\n");
+        output.buffer.clear();
+
+        output.fail_write.store(true, Ordering::SeqCst);
+        assert_eq!(
+            writeln!(proxy, "formatted {}", 7).unwrap_err().to_string(),
+            "injected live write failure"
+        );
+        proxy.flush().unwrap();
+        assert!(output.buffer.contents().is_empty());
+    }
+}
+
+#[test]
+fn test_live_proxy_direct_write_failure_preserves_source_byte_accounting() {
+    struct PartialFailureWriter {
+        buffer: SharedBuffer,
+        bytes_before_failure: Option<usize>,
+    }
+
+    impl Write for PartialFailureWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            match self.bytes_before_failure {
+                Some(0) => {
+                    self.bytes_before_failure = None;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "injected failure after partial output",
+                    ))
+                }
+                Some(remaining) => {
+                    let written = bytes.len().min(remaining);
+                    self.bytes_before_failure = Some(remaining - written);
+                    self.buffer.write(&bytes[..written])
+                }
+                None => self.buffer.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.buffer.flush()
+        }
+    }
+
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(false)
+        .width(40)
+        .file(Box::new(PartialFailureWriter {
+            buffer: buffer.clone(),
+            bytes_before_failure: Some(4),
+        }))
+        .build()
+        .shared();
+    let live = Live::with_options(console, lifecycle_options());
+    let mut proxy = live.stdout_proxy();
+    proxy.write_all(b"pending ").unwrap();
+
+    let accepted = b"line\nretained tail";
+    assert_eq!(proxy.write(accepted).unwrap(), accepted.len());
+    assert_eq!(buffer.contents(), "pend");
+    let retry = b" + completion\n";
+    let error = proxy.write(retry).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(buffer.contents(), "pend");
+    // The rejected direct write consumed nothing. Retrying exactly that input
+    // must complete the previously accepted tail once, without duplication.
+    assert_eq!(proxy.write(retry).unwrap(), retry.len());
+    proxy.flush().unwrap();
+    proxy.flush().unwrap();
+    proxy.write_all(b"recovered\n").unwrap();
+    assert_eq!(
+        buffer.contents(),
+        "pendretained tail + completion\nrecovered\n"
+    );
+}
+
+#[test]
+fn test_live_proxy_flush_errors_do_not_replay_delivered_output() {
+    use std::sync::atomic::Ordering;
+
+    let output = FaultyLiveWriter::new();
+    let live = Live::with_options(output.console(), lifecycle_options());
+    let mut proxy = live.stderr_proxy();
+    output.fail_flush.store(1, Ordering::SeqCst);
+    let error = proxy.write_all(b"complete line\n").unwrap_err();
+    assert_eq!(error.to_string(), "injected live flush failure");
+    assert_eq!(output.buffer.contents(), "complete line\n");
+    proxy.flush().unwrap();
+    assert_eq!(output.buffer.contents(), "complete line\n");
+
+    proxy.write_all(b"partial tail").unwrap();
+    output
+        .fail_flush
+        .store(output.flushes.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+    let error = proxy.flush().unwrap_err();
+    assert_eq!(error.to_string(), "injected live flush failure");
+    proxy.flush().unwrap();
+    proxy.write_all(b"recovered\n").unwrap();
+    assert_eq!(
+        output.buffer.contents(),
+        "complete line\npartial tail\nrecovered\n"
+    );
+}
+
+#[test]
+fn test_live_proxy_empty_write_all_preserves_pending_errors_and_flush_retries_sink() {
+    use std::sync::atomic::Ordering;
+
+    let output = FaultyLiveWriter::new();
+    let live = Live::with_options(output.console(), lifecycle_options());
+    let mut proxy = live.stdout_proxy();
+    output.fail_write.store(true, Ordering::SeqCst);
+    assert_eq!(proxy.write(b"pending\n").unwrap(), 8);
+    proxy.write_all(b"").unwrap();
+    assert_eq!(
+        proxy.flush().unwrap_err().to_string(),
+        "injected live write failure"
+    );
+    assert_eq!(output.flushes.load(Ordering::SeqCst), 0);
+    output.fail_flush.store(1, Ordering::SeqCst);
+    assert_eq!(
+        proxy.flush().unwrap_err().to_string(),
+        "injected live flush failure"
+    );
+    assert_eq!(output.flushes.load(Ordering::SeqCst), 1);
+    proxy.flush().unwrap();
+    assert_eq!(output.flushes.load(Ordering::SeqCst), 2);
+    assert!(output.buffer.contents().is_empty());
+}
+
+#[test]
+fn test_live_proxy_interrupted_flush_does_not_replay_the_line() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct InterruptedFlushWriter {
+        buffer: SharedBuffer,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl Write for InterruptedFlushWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.buffer.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.flushes.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else {
+                self.buffer.flush()
+            }
+        }
+    }
+
+    let buffer = SharedBuffer::new();
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let console = Console::builder()
+        .force_terminal(false)
+        .file(Box::new(InterruptedFlushWriter {
+            buffer: buffer.clone(),
+            flushes: Arc::clone(&flushes),
+        }))
+        .build()
+        .shared();
+    let live = Live::with_options(console, lifecycle_options());
+    let mut proxy = live.stdout_proxy();
+    proxy.write_all(b"exactly once\n").unwrap();
+    assert_eq!(buffer.contents(), "exactly once\n");
+    assert_eq!(flushes.load(Ordering::SeqCst), 3);
+    proxy.flush().unwrap();
+    assert_eq!(buffer.contents(), "exactly once\n");
+    assert_eq!(flushes.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn test_live_proxy_capture_preserves_wrapped_styles_without_touching_the_sink() {
+    use std::sync::atomic::Ordering;
+
+    let output = FaultyLiveWriter::new();
+    output.fail_write.store(true, Ordering::SeqCst);
+    output.fail_flush.store(1, Ordering::SeqCst);
+    let console = Console::builder()
+        .force_terminal(true)
+        .width(6)
+        .markup(false)
+        .highlight(false)
+        .file(Box::new(output.clone()))
+        .build()
+        .shared();
+    let live = Live::with_options(console.clone(), lifecycle_options());
+    let mut proxy = live.stdout_proxy();
+
+    let segments = console.capture_segments(|_| {
+        proxy
+            .write_all(b"\x1b]8;;https://example.com\x1b\\\x1b[31m")
+            .unwrap();
+        proxy.write_all("界ab界cd\n".as_bytes()).unwrap();
+        proxy.flush().unwrap();
+        proxy.write_all(b"\x1b]8;;\x1b\\tail").unwrap();
+        proxy.flush().unwrap();
+    });
+    let plain: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(plain, "界ab界\ncd\ntail\n");
+    for segment in segments
+        .iter()
+        .filter(|segment| !segment.text.trim().is_empty())
+    {
+        let style = segment
+            .style
+            .as_ref()
+            .expect("ANSI style must survive capture");
+        assert_eq!(style.color, Some(Color::from_ansi(1)));
+        assert_eq!(
+            style.link.as_deref(),
+            (segment.text != "tail").then_some("https://example.com")
+        );
+    }
+    assert!(output.buffer.contents().is_empty());
+    assert!(output.fail_write.load(Ordering::SeqCst));
+    assert_eq!(output.flushes.load(Ordering::SeqCst), 0);
+    assert_eq!(output.fail_flush.load(Ordering::SeqCst), 1);
+
+    // Leaving capture restores ordinary destination flush/error behavior.
+    assert_eq!(
+        proxy.flush().unwrap_err().to_string(),
+        "injected live flush failure"
+    );
+}
+
 // =============================================================================
 // Terminal Control Code Emission Tests
 // =============================================================================

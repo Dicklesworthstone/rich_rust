@@ -121,11 +121,24 @@ impl Clone for Live {
 }
 
 /// Write-only proxy that routes output through the Console during Live.
+///
+/// Complete lines are decoded and printed together; a final partial line is
+/// printed by [`Write::flush`]. A successful [`Write::write`] accepts all supplied
+/// source bytes into the proxy. If printing those bytes fails, the error is
+/// deferred until the next write (before accepting any new bytes) or flush.
+/// [`Write::write_all`] reports the output error before returning, so formatted
+/// writes also report failures promptly; its input may already be accepted.
+/// Always flush the proxy to emit its final tail and observe pending errors.
+///
+/// An error may follow partial terminal output, so attempted complete lines
+/// are consumed without automatic replay. An incomplete tail that has not yet
+/// been printed remains buffered for a later write or flush.
 #[derive(Clone)]
 pub struct LiveWriter {
     console: Arc<Console>,
     buffer: Vec<u8>,
     decoder: AnsiDecoder,
+    pending_error: Option<Arc<io::Error>>,
 }
 
 impl LiveWriter {
@@ -135,16 +148,36 @@ impl LiveWriter {
             console,
             buffer: Vec::new(),
             decoder: AnsiDecoder::new(),
+            pending_error: None,
         }
     }
 
     fn normalize_trailing_cr(line: &str) -> &str {
         line.strip_suffix('\r').unwrap_or(line)
     }
+
+    fn print_text(&self, text: &Text) -> io::Result<()> {
+        let segments = self
+            .console
+            .render_text_segments(text, &self.console.options(), &text.end);
+        self.console.write_rendered_segments(segments)
+    }
+
+    fn take_error(&mut self) -> Option<io::Error> {
+        self.pending_error.take().map(|error| {
+            Arc::try_unwrap(error).unwrap_or_else(|error| io::Error::new(error.kind(), error))
+        })
+    }
 }
 
 impl io::Write for LiveWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Returning Err must not consume any bytes from this call. A prior
+        // batch may have failed after accepting its source input, so report
+        // that failure before appending anything that the caller may retry.
+        if let Some(error) = self.take_error() {
+            return Err(error);
+        }
         // Match Python Rich's FileProxy behavior: buffer until newline, then decode ANSI
         // and print styled output.
         self.buffer.extend_from_slice(buf);
@@ -172,23 +205,47 @@ impl io::Write for LiveWriter {
             let sep = Text::new("\n");
             let mut joined = sep.join(lines.iter());
             joined.end = "\n".to_string();
-            self.console.print_text(&joined);
+            if let Err(error) = self.print_text(&joined) {
+                // All input bytes have already been accepted. Report their
+                // count now and retain the output error for the next operation.
+                self.pending_error = Some(Arc::new(error));
+            }
         }
 
         Ok(buf.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.buffer.is_empty() {
-            let remainder = String::from_utf8_lossy(&self.buffer).to_string();
-            self.buffer.clear();
-            let mut decoded = self
-                .decoder
-                .decode_line(Self::normalize_trailing_cr(&remainder));
-            decoded.end = "\n".to_string();
-            self.console.print_text(&decoded);
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // Unlike write(), write_all() may fail after accepting input. Collect
+        // a deferred error here so write!/writeln! callers learn of delivery
+        // failures immediately, without retrying any already consumed bytes.
+        while let Err(error) = self.write(buf) {
+            // These interruptions occur before this input is accepted. Never
+            // retry an error collected below after its bytes were consumed.
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        self.take_error().map_or(Ok(()), Err)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(error) = self.take_error() {
+            return Err(error);
+        }
+        if self.buffer.is_empty() {
+            return self.console.flush_output();
+        }
+        let remainder = String::from_utf8_lossy(&self.buffer).to_string();
+        self.buffer.clear();
+        let mut decoded = self
+            .decoder
+            .decode_line(Self::normalize_trailing_cr(&remainder));
+        decoded.end = "\n".to_string();
+        self.print_text(&decoded)
     }
 }
 
@@ -387,7 +444,7 @@ impl Live {
     /// Stop the Live display.
     ///
     /// Returns errors from the final frame, terminal cleanup, captured stream
-    /// flushing, or Unix stdio restoration. Cleanup is
+    /// flushing, captured output delivery, or Unix stdio restoration. Cleanup is
     /// attempted even if writing the frame fails, and the registration is
     /// removed so that a later start can establish a fresh session.
     /// With panic unwinding enabled, a final renderer's panic resumes after
@@ -399,6 +456,9 @@ impl Live {
     /// [`io::ErrorKind::BrokenPipe`]. The pump processes queued chunks and
     /// flushes partial lines before an ordinary stop returns. A stop from the
     /// pump's own callback returns before that pump finishes this work.
+    /// The pump continues draining after output I/O errors, and an ordinary
+    /// stop reports its first error after joining it. A stop from the pump's
+    /// own callback cannot report that pump's later errors.
     /// Rendering callbacks and output writers may still take arbitrary time.
     /// Captured Rust output buffers are flushed before lifecycle or override
     /// locks are acquired. Writes concurrent with stop may cross restoration;
@@ -654,8 +714,8 @@ impl LiveInner {
         let restored = if let Some((mut redirect, restored)) = redirect {
             // A pump callback may start another Live session. Both the slot
             // and transition locks must be released before waiting for it.
-            redirect.join_threads();
-            restored
+            let joined = redirect.join_threads();
+            restored.and(joined)
         } else {
             Ok(())
         };
@@ -1012,7 +1072,7 @@ struct StdioRedirect {
     stderr_override: Option<Arc<Mutex<StderrOverride>>>,
     stdout_reader: Option<ReaderThread>,
     stderr_reader: Option<ReaderThread>,
-    pump: Option<JoinHandle<()>>,
+    pump: Option<JoinHandle<io::Result<()>>>,
     console_original_writer: Option<Box<dyn Write + Send>>,
     // Release only after overrides, writers and joined workers are finished.
     // Startup also retains a clone until terminal rollback has completed.
@@ -1082,7 +1142,7 @@ impl StdioRedirect {
                 // The caller installs the bypass writer and Live hook before
                 // releasing this transition. Never hold it across callbacks.
                 drop(pump_console.live_transition());
-                Self::pump_output(pump_console, &rx);
+                Self::pump_output(pump_console, &rx)
             })?);
             Ok(())
         })();
@@ -1094,18 +1154,22 @@ impl StdioRedirect {
             // Console has not acquired an override writer yet. Preserve the
             // startup error while still attempting both stream restorations.
             let _ = redirect.restore_stdio();
-            redirect.join_threads();
+            let _ = redirect.join_threads();
             return Err(error);
         }
         Ok(redirect)
     }
 
-    fn pump_output(console: Arc<Console>, rx: &std::sync::mpsc::Receiver<(StdioStream, Vec<u8>)>) {
+    fn pump_output(
+        console: Arc<Console>,
+        rx: &std::sync::mpsc::Receiver<(StdioStream, Vec<u8>)>,
+    ) -> io::Result<()> {
         // Pipe reads can split characters, ANSI sequences or lines, and may
         // contain several lines at once. Keep each stream's byte buffering and
         // ANSI state independent, using the same proxy behavior as LiveWriter.
         let mut stdout = LiveWriter::new(Arc::clone(&console));
         let mut stderr = LiveWriter::new(console);
+        let mut result = Ok(());
         // Readers close their senders only after their final pipe drain. An
         // empty queue during teardown is not EOF: a reader may still be
         // delivering bytes already accepted by the captured descriptor.
@@ -1114,11 +1178,26 @@ impl StdioRedirect {
                 StdioStream::Stdout => &mut stdout,
                 StdioStream::Stderr => &mut stderr,
             };
-            let _ = writer.write_all(&chunk);
+            // Retain the first failure but continue consuming the channel.
+            // Readers must be able to finish, and the other stream may still
+            // have buffered output to deliver after a transient writer error.
+            result = result.and(writer.write_all(&chunk));
         }
         // Flush bytes already received, including a final unterminated line.
-        let _ = stdout.flush();
-        let _ = stderr.flush();
+        // Complete batches already flushed their destination. Avoid redundant
+        // empty flushes after restoration: a stopping caller may still hold a
+        // standard-stream lock while waiting for this pump to finish.
+        let stdout = if stdout.buffer.is_empty() {
+            Ok(())
+        } else {
+            stdout.flush()
+        };
+        let stderr = if stderr.buffer.is_empty() {
+            Ok(())
+        } else {
+            stderr.flush()
+        };
+        result.and(stdout).and(stderr)
     }
 
     fn start_reader_thread(
@@ -1263,7 +1342,7 @@ impl StdioRedirect {
         restored
     }
 
-    fn join_threads(&mut self) {
+    fn join_threads(&mut self) -> io::Result<()> {
         // A render callback reached from redirected output may stop the final
         // Live display on the pump itself. Let that thread finish after this
         // cleanup returns rather than attempting to join itself.
@@ -1284,8 +1363,11 @@ impl StdioRedirect {
         if let Some(h) = self.pump.take()
             && h.thread().id() != current_thread
         {
-            let _ = h.join();
+            return h
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("Live captured output worker panicked")));
         }
+        Ok(())
     }
 }
 
@@ -2061,6 +2143,32 @@ mod tests {
         assert!(text.contains("flush content"));
     }
 
+    #[test]
+    fn test_live_writer_empty_flush_does_not_render_hooks_again() {
+        struct CountingHook(Arc<AtomicUsize>);
+
+        impl RenderHook for CountingHook {
+            fn process(&self, _: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                segments.to_vec()
+            }
+        }
+
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        console.push_render_hook(Arc::new(CountingHook(Arc::clone(&calls))));
+        let mut writer = LiveWriter::new(console);
+        writer.write_all(b"one\ntwo\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        writer.write_all(b"tail").unwrap();
+        writer.flush().unwrap();
+        writer.flush().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(buffer.text(), "one\ntwo\ntail\n");
+    }
+
     fn pump_chunks(chunks: &[(StdioStream, &[u8])]) -> (String, Vec<Segment<'static>>) {
         let buffer = SharedBuffer::new();
         let console = make_test_console(buffer.clone());
@@ -2070,8 +2178,95 @@ mod tests {
             tx.send((*stream, bytes.to_vec())).unwrap();
         }
         drop(tx);
-        StdioRedirect::pump_output(console.clone(), &rx);
+        StdioRedirect::pump_output(console.clone(), &rx).unwrap();
         (buffer.text(), console.end_capture())
+    }
+
+    fn failing_pump_console(buffer: SharedBuffer) -> Arc<Console> {
+        struct FailedMessages(SharedBuffer);
+
+        impl Write for FailedMessages {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.starts_with(b"bad out") {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout delivery"));
+                }
+                if bytes.starts_with(b"bad err") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "stderr delivery",
+                    ));
+                }
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        Console::builder()
+            .force_terminal(false)
+            .width(80)
+            .file(Box::new(FailedMessages(buffer)))
+            .build()
+            .shared()
+    }
+
+    #[test]
+    fn test_stdio_pump_reports_first_error_after_draining_lines_and_tails() {
+        let buffer = SharedBuffer::new();
+        let console = failing_pump_console(buffer.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let chunks: &[(StdioStream, &[u8])] = &[
+            (StdioStream::Stdout, b"bad out\nout "),
+            (StdioStream::Stderr, b"bad err\nerr "),
+            (StdioStream::Stdout, b"later\nlast out"),
+            (StdioStream::Stderr, b"later\nlast err"),
+        ];
+        for &(stream, bytes) in chunks {
+            tx.send((stream, bytes.to_vec())).unwrap();
+        }
+        drop(tx);
+
+        let error = StdioRedirect::pump_output(console, &rx).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "stdout delivery");
+        assert_eq!(buffer.text(), "out later\nerr later\nlast out\nlast err\n");
+    }
+
+    #[test]
+    fn test_stdio_pump_flushes_stderr_tail_after_stdout_tail_error() {
+        let buffer = SharedBuffer::new();
+        let console = failing_pump_console(buffer.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((StdioStream::Stdout, b"bad out".to_vec())).unwrap();
+        tx.send((StdioStream::Stderr, b"retained stderr".to_vec()))
+            .unwrap();
+        drop(tx);
+
+        let error = StdioRedirect::pump_output(console, &rx).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(buffer.text(), "retained stderr\n");
+    }
+
+    #[test]
+    fn test_stdio_pump_does_not_flush_empty_streams() {
+        struct NoOutput;
+
+        impl Write for NoOutput {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("empty streams must not write after restoration");
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("empty streams must not flush after restoration");
+            }
+        }
+
+        let console = Console::builder().file(Box::new(NoOutput)).build().shared();
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        StdioRedirect::pump_output(console, &rx).unwrap();
     }
 
     #[test]
@@ -2110,7 +2305,7 @@ mod tests {
             .unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
-            StdioRedirect::pump_output(console, &rx);
+            StdioRedirect::pump_output(console, &rx).unwrap();
             done_tx.send(()).unwrap();
         });
 
@@ -2617,18 +2812,90 @@ mod tests {
             };
 
             redirect.restore_stdio().unwrap();
-            redirect.join_threads();
+            redirect.join_threads().unwrap();
 
             assert!(redirect.stop.load(Ordering::Relaxed));
             assert!(redirect.stdout_reader.is_none());
             assert!(redirect.stderr_reader.is_none());
             assert!(redirect.pump.is_none());
             done_tx.send(()).unwrap();
+            Ok(())
         });
         handle_tx.send(pump).unwrap();
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("stdio redirect cleanup must not join its own pump");
+    }
+
+    #[test]
+    fn test_stdio_stop_reports_pump_error_after_restoring_writer_and_terminal() {
+        let original_output = SharedBuffer::new();
+        let retiring_output = SharedBuffer::new();
+        let console = make_test_console(original_output.clone());
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                screen: true,
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        );
+        live.start(false).unwrap();
+        original_output.clear();
+        let original_writer = console.swap_file(Box::new(retiring_output.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump_stop = Arc::clone(&stop);
+        let pump_console = Arc::clone(&console);
+        let pump = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !pump_stop.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline, "teardown never began");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Wait until restoration releases the transition. Joining this
+            // worker while holding it would deadlock, even on an error path.
+            drop(pump_console.live_transition());
+            assert!(pump_console.live_driver().is_none());
+            pump_console.write_rendered_segments(vec![Segment::plain("queued after stop\n")])?;
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "captured delivery",
+            ))
+        });
+        *lock_recover(&live.inner.stdio_redirect) = Some(StdioRedirect {
+            stop,
+            stdout_override: None,
+            stderr_override: None,
+            stdout_reader: None,
+            stderr_reader: None,
+            pump: Some(pump),
+            console_original_writer: Some(original_writer),
+            _lease: None,
+        });
+
+        let stopping = live.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stopper = thread::spawn(move || {
+            done_tx.send(stopping.stop()).unwrap();
+        });
+        let error = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cleanup must finish before returning the pump error")
+            .unwrap_err();
+        stopper.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "captured delivery");
+        assert!(retiring_output.text().contains("\x1b[?25h"));
+        assert!(retiring_output.text().contains("\x1b[?1049l"));
+        assert_eq!(original_output.text(), "queued after stop\n");
+        assert!(console.live_driver().is_none());
+        assert!(lock_recover(&live.inner.stdio_redirect).is_none());
+        assert!(!live.inner.started.load(Ordering::SeqCst));
+
+        live.start(false).unwrap();
+        live.stop().unwrap();
     }
 
     #[test]
@@ -2657,6 +2924,7 @@ mod tests {
             // No actual process stdio is changed by this synthetic redirect.
             assert!(lock_recover(&restarting.inner.stdio_redirect).is_none());
             restarting.start(false).unwrap();
+            Ok(())
         });
         *lock_recover(&live.inner.stdio_redirect) = Some(StdioRedirect {
             stop,

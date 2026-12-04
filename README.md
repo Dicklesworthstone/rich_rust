@@ -807,6 +807,14 @@ fn main() -> std::io::Result<()> {
 For external writers, use `live.stdout_proxy()` / `live.stderr_proxy()` to route output
 through the Live display.
 
+Proxy `write_all`, formatted writes, and `flush` now report destination I/O
+errors. Direct `write` reports the source bytes it accepted; an output error
+after acceptance is deferred to the next write or flush, before any new input
+is accepted. Always flush a proxy to emit its final partial line and observe
+pending failures. Attempted output is consumed even if the destination failed
+partway through, so retries do not automatically replay a partially printed
+line. A buffered tail that has not been attempted remains available.
+
 Cloned `Live` handles share the display. Dropping a worker's clone leaves the
 other handles active; the last public handle stops its registration. Nested
 displays may stop in any order. The first display retains responsibility for
@@ -871,6 +879,12 @@ take arbitrary time; the finite drain is not a wall-clock deadline. The
 non-Unix reader path still depends on writer closure. Flushing a process
 stdout/stderr handle does not send a flush event through its pipe; use a proxy
 writer and its `flush()` method when partial output must be displayed immediately.
+
+The capture pump continues draining both streams after a delivery error and
+attempts both buffered tails. An ordinary `stop` reports its first delivery
+error after restoring terminal state and joining the workers, unless an earlier
+cleanup error takes precedence. A stop called from the pump itself cannot
+report errors that occur after that callback returns.
 
 When panic unwinding is enabled, a panic in the final renderer or a final render
 hook resumes after Live attempts the required terminal and stdio cleanup.
