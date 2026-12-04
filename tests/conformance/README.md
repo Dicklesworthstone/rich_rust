@@ -31,6 +31,12 @@ valid two-column fit after a wider grouping fails.
 
 Nested Markdown tests exercise container order, hanging indents, width bounds,
 and styled content using the Rust renderer's existing visual conventions.
+
+`wrap_does_not_charge_skipped_whitespace_to_the_next_line` in `src/text.rs`
+records six independently executed Python Rich 13.9.4 wrapping expectations.
+The related public Text tests exercise expanded tabs, styled Unicode, hyperlinks,
+blank lines and height bounds without changing the existing Python fixtures.
+
 Progress regressions in `src/renderables/progress/column.rs` exercise frozen
 snapshots, unlocked callbacks, styled fields, and shared column allocations;
 `tests/e2e_live.rs` covers custom-column reconfiguration and final pipe output.

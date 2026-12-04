@@ -1269,6 +1269,12 @@ impl Text {
                 let mut last_space = None;
 
                 for (i, c) in chars.iter().enumerate() {
+                    // A break may consume an entire whitespace run ahead of
+                    // this iterator. Those discarded characters occupy no
+                    // cells on the new line and cannot provide its next break.
+                    if i < current_line_start {
+                        continue;
+                    }
                     let char_width = crate::cells::get_character_cell_size(*c);
 
                     if c.is_whitespace() && *c != '\n' {
@@ -2172,6 +2178,29 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].plain(), "a ");
         assert_eq!(lines[1].plain(), "b");
+    }
+
+    #[test]
+    fn wrap_does_not_charge_skipped_whitespace_to_the_next_line() {
+        // Independently rendered with Python Rich 13.9.4 Text.wrap.
+        for (source, width, expected) in [
+            ("a   bc", 2, vec!["a ", "bc"]),
+            ("a     bcd", 3, vec!["a  ", "bcd"]),
+            ("a    bcde", 3, vec!["a  ", "bcd", "e"]),
+            ("a    e\u{301}x", 2, vec!["a ", "e\u{301}x"]),
+            ("a    界x", 3, vec!["a  ", "界x"]),
+            ("a      b c", 3, vec!["a  ", "b c"]),
+        ] {
+            let text = Text::new(source);
+            let lines = text.wrap(width);
+            assert_eq!(
+                lines.iter().map(Text::plain).collect::<Vec<_>>(),
+                expected,
+                "{source:?} at width {width}"
+            );
+            assert!(lines.iter().all(|line| line.cell_len() <= width));
+            assert_eq!(text.plain(), source);
+        }
     }
 
     #[test]

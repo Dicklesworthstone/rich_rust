@@ -468,6 +468,10 @@ paragraph, and final lines retain natural spacing. Styles and hyperlinks survive
 inserted spaces. Tab stops use terminal cell widths for wide characters and
 combining marks. Table columns also accept `JustifyMethod::Full`.
 
+Spaces discarded at a line break do not reduce the width of the next line.
+This also applies to expanded tabs, so following words and styled Unicode text
+can use the full available width inside bounded layouts.
+
 ### Themes (Named Styles)
 
 Python Rich defines many named styles (e.g. `rule.line`, `table.header`). `rich_rust`

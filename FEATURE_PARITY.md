@@ -55,6 +55,12 @@ This document is the source of truth. If code or docs change, update this file, 
 
 ## Renderables (Structured Output)
 
+The shared Text folding path excludes discarded break whitespace from the next
+line's width. Six independent Python Rich 13.9.4 expectations cover following
+words, multiple spaces, CJK and combining marks. Public `tests/e2e_text.rs`
+regressions also cover expanded tabs, explicit blank lines, repeated resizing,
+hyperlinks and style overrides under a two-row height limit.
+
 | Renderable | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | Grid and row tests cover implicit columns, ragged rows, styled cells, collapsed gutters, expansion, multiline alignment, and no-wrap overflow. Nested renderables receive the column width and the active console. Infeasible fixed/minimum widths and padding are bounded before rendering. `RichMeasure` and `TableEntry::measurable` retain natural widths without speculative child rendering, including fitting Panel/Group/Columns composition. Expanded or explicitly sized tables allocate the whole positive-ratio budget, reserving nonratio columns and feasible explicit floors. Minimum-width-only expansion remains content weighted; zero-ratio columns retain Rust's content-sized behavior. All 73 Table unit tests, 107 table E2E tests, 71 width-algorithm tests, and 51 unchanged Python fixtures pass. |

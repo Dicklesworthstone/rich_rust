@@ -60,6 +60,58 @@ fn e2e_console_default_print_wraps_words_and_wide_characters() {
 }
 
 #[test]
+fn e2e_console_whitespace_and_tabs_do_not_narrow_continuation_lines() {
+    let console = Console::builder()
+        .width(2)
+        .tab_size(4)
+        .highlight(false)
+        .build();
+    for source in ["a   bc", "a\tbc", "a              bc"] {
+        // Python Rich 13.9.4 uses the full width after a whitespace break.
+        assert_eq!(console.export_text(source), "a \nbc\n", "{source:?}");
+    }
+    assert_eq!(console.export_text("a\tbc\n\na   de"), "a \nbc\n\na \nde\n");
+}
+
+#[test]
+fn e2e_bounded_text_keeps_styled_unicode_after_skipped_whitespace() {
+    let console = Console::builder().width(8).highlight(false).build();
+    let mut text = Text::new("a    界x");
+    text.set_style(Style::new().italic());
+    text.stylize(5, 7, Style::new().link("https://example.com/continuation"));
+    text.stylize(6, 7, Style::new().bold());
+
+    for width in [3, 4, 3] {
+        let options = console.options().update_dimensions(width, 2);
+        let segments = rich_rust::renderables::Renderable::render(&text, &console, &options);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, format!("a{}\n界x", " ".repeat(width - 1)));
+        let linked: String = segments
+            .iter()
+            .filter(|segment| {
+                segment.style.as_ref().is_some_and(|style| {
+                    style.link.as_deref() == Some("https://example.com/continuation")
+                })
+            })
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(linked, "界x");
+        let x = segments.iter().find(|segment| segment.text == "x").unwrap();
+        let style = x.style.as_ref().unwrap();
+        assert!(
+            style
+                .attributes
+                .contains(Attributes::ITALIC | Attributes::BOLD)
+        );
+    }
+    assert_eq!(text.plain(), "a    界x");
+    assert_eq!((text.spans()[0].start, text.spans()[0].end), (5, 7));
+}
+
+#[test]
 fn e2e_console_print_width_cannot_expand_the_viewport() {
     let console = Console::builder().width(4).highlight(false).build();
     let options = PrintOptions::new().with_width(40);

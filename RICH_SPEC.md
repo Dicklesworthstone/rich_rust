@@ -932,6 +932,12 @@ fn compute_combined_style(
 
 ### 6.6 Text Wrapping
 
+Prose folding may discard excess whitespace at a line break. Discarded characters
+must not consume cells or establish break points on the following line. For
+example, `a   bc` at width 2 wraps to `a ` and `bc`, including when the spaces
+come from tab expansion. Styles and source span positions remain attached to
+the retained characters; literal whitespace-preserving folding is separate.
+
 ```rust
 /// Wrap text to fit within width
 fn wrap(
