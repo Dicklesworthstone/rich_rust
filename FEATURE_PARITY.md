@@ -245,6 +245,13 @@ Python Rich conformance fixture harness (51 cases).
 
 ---
 
+Tree node styles now inherit beneath explicit label and renderable styles, with
+independent per-branch guides retained on ancestor and continuation prefixes.
+`test_tree_inherited_styles_match_python_13_9_4` checks independently rendered
+Python reference text, guide glyphs, colors, and stripped guide weight attributes.
+Inline cases cover sibling isolation, hidden roots, negative attributes, links,
+backgrounds, collapsed markers, and fixed guide alphabets.
+
 ## Live / Layout / Logging
 
 | Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |

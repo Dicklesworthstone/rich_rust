@@ -3029,6 +3029,22 @@ row, while explicit blank rows retain their guides. Collapsed renderable labels
 put `[...]` on a separate row. `TreeNode::label()` returns `Option<&Text>` because
 a renderable label is not flattened into text.
 
+`Tree::style` and `TreeNode::style` provide an inherited label base, beneath
+explicit text spans and renderable segment styles. A node's `guide_style`
+overrides the inherited guide style for connectors to its children; the
+connector entering that node still belongs to its parent. Each ancestor prefix
+retains its own style on wrapped and multiline labels. Hidden-root styles are
+inherited, and sibling overrides do not leak. Existing `highlight_style` is a
+final label overlay. Node backgrounds extend under guides unless a guide
+background explicitly overrides them.
+
+Automatic Unicode guides select heavy glyphs for bold and double glyphs for
+`underline2`, with bold taking precedence. Explicit ASCII, bold, double, or
+rounded guide selections stay fixed. Bold and double-underline attributes are
+removed from guide output after selecting glyphs. Label attributes remain
+unchanged. These style rules do not change the established hidden-root geometry
+or collapsed-marker layout.
+
 `TreeNode::from_measurable` and `Tree::from_measurable` retain a child's
 `RichMeasure` implementation. Tree measurement visits only visible nodes,
 accounts for guide/icon/collapse widths, and forwards the active console and

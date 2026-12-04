@@ -688,6 +688,29 @@ and tables, and render them using the enclosing console and available width.
 `tree.render_with_width(width)` provides bounded rendering with a default console
 when working directly with segments.
 
+`Tree::style` and `TreeNode::style` set an inherited base style for labels;
+explicit label spans and child-renderable styles take precedence. Each node's
+`guide_style` controls the branches leading to its children, including their
+continuation lines. Ancestor guides keep their own styles across nested branches.
+For example, a colored subtree can use a different guide weight:
+
+```rust
+let tree = Tree::with_label("Jobs")
+    .style(Style::parse("cyan")?)
+    .guide_style(Style::parse("dim")?)
+    .child(TreeNode::new("Active")
+        .style(Style::parse("green")?)
+        .guide_style(Style::parse("bold green")?)
+        .child(TreeNode::new("Building")))
+    .child(TreeNode::new("Queued"));
+```
+
+With the default Unicode guides, bold selects heavy branches and `underline2`
+selects double branches. Explicit `TreeGuides` choices retain their selected
+alphabet. Guide weight flags select glyphs without adding bold or double
+underline terminal attributes to the guides. Hidden roots still pass their
+styles to descendants; sibling overrides remain independent.
+
 `TreeNode::from_measurable` and `Tree::from_measurable` also retain a child's
 `RichMeasure` implementation. Tree measurement accounts for visible guides,
 icons, and labels without rendering children. Use `Columns::push_measurable(&tree)`

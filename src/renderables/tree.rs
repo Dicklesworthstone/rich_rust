@@ -10,7 +10,7 @@ use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, split_lines};
-use crate::style::Style;
+use crate::style::{Attributes, Style};
 use crate::text::Text;
 
 /// Guide character styles for tree rendering.
@@ -110,6 +110,10 @@ impl TreeLabel<'_> {
 pub struct TreeNode<'a> {
     /// The label for this node.
     label: TreeLabel<'a>,
+    /// Base label style, inherited by descendants.
+    style: Option<Style>,
+    /// Style for the guides leading to this node's descendants.
+    guide_style: Option<Style>,
     /// Child nodes.
     children: Vec<TreeNode<'a>>,
     /// Whether this node is expanded (children visible).
@@ -130,6 +134,8 @@ impl<'a> TreeNode<'a> {
     pub fn new(label: impl Into<Text>) -> Self {
         Self {
             label: TreeLabel::Text(Box::new(label.into())),
+            style: None,
+            guide_style: None,
             children: Vec::new(),
             expanded: true,
             icon: None,
@@ -158,6 +164,8 @@ impl<'a> TreeNode<'a> {
     pub fn from_renderable(label: impl Renderable + Send + Sync + 'a) -> Self {
         Self {
             label: TreeLabel::Renderable(Arc::new(label)),
+            style: None,
+            guide_style: None,
             children: Vec::new(),
             expanded: true,
             icon: None,
@@ -174,6 +182,8 @@ impl<'a> TreeNode<'a> {
     pub fn from_measurable(label: impl Renderable + RichMeasure + Send + Sync + 'a) -> Self {
         Self {
             label: TreeLabel::Measurable(Arc::new(label)),
+            style: None,
+            guide_style: None,
             children: Vec::new(),
             expanded: true,
             icon: None,
@@ -202,6 +212,31 @@ impl<'a> TreeNode<'a> {
     #[must_use]
     pub fn children(mut self, nodes: impl IntoIterator<Item = TreeNode<'a>>) -> Self {
         self.children.extend(nodes);
+        self
+    }
+
+    /// Set the base style for this label and its descendants.
+    ///
+    /// Node styles combine with inherited styles. Styles already present in a
+    /// text or renderable label take precedence, including explicit negative
+    /// attributes such as `not bold`. Label styles do not color guide lines;
+    /// their background does extend underneath the guides.
+    #[must_use]
+    pub fn style(mut self, style: Style) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    /// Set the inherited guide style for this node's children.
+    ///
+    /// The guide entering this node keeps its parent's style. Descendant
+    /// branches and their continuation lines inherit this style until another
+    /// node overrides it. With [`TreeGuides::Unicode`], `bold` selects heavy
+    /// guides and `underline2` selects double guides; these attributes select
+    /// the glyphs instead of styling the guide text itself.
+    #[must_use]
+    pub fn guide_style(mut self, style: Style) -> Self {
+        self.guide_style = Some(style);
         self
     }
 
@@ -356,6 +391,32 @@ struct TreeRenderState<'a> {
     remaining_height: usize,
 }
 
+struct TreeStyles {
+    label: Style,
+    guide: Style,
+}
+
+impl TreeStyles {
+    fn for_node(&self, node: &TreeNode<'_>) -> Self {
+        Self {
+            label: node
+                .style
+                .as_ref()
+                .map_or_else(|| self.label.clone(), |style| self.label.combine(style)),
+            guide: node
+                .guide_style
+                .as_ref()
+                .map_or_else(|| self.guide.clone(), |style| self.guide.combine(style)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AncestorGuide {
+    has_more_siblings: bool,
+    style: Style,
+}
+
 impl Default for Tree<'_> {
     fn default() -> Self {
         Self {
@@ -411,7 +472,23 @@ impl<'a> Tree<'a> {
         self
     }
 
-    /// Set the style for guide characters.
+    /// Set the base style for the root label and its descendants.
+    ///
+    /// This is equivalent to setting [`TreeNode::style`] on the root node.
+    /// Label styling takes precedence; [`Self::highlight_style`] remains a
+    /// final overlay on labels.
+    #[must_use]
+    pub fn style(mut self, style: Style) -> Self {
+        self.root.style = Some(style);
+        self
+    }
+
+    /// Set the inherited base style for guide characters.
+    ///
+    /// Individual nodes can override their descendant guides with
+    /// [`TreeNode::guide_style`]. With [`TreeGuides::Unicode`], bold and double
+    /// underline choose heavy and double-line glyphs respectively. Other
+    /// explicit [`TreeGuides`] selections retain their chosen characters.
     #[must_use]
     pub fn guide_style(mut self, style: Style) -> Self {
         self.guide_style = style;
@@ -501,15 +578,20 @@ impl<'a> Tree<'a> {
                 .and_then(|options| options.height.map(|height| height.min(options.max_height)))
                 .unwrap_or(usize::MAX),
         };
+        let styles = TreeStyles {
+            label: Style::new(),
+            guide: self.guide_style.clone(),
+        };
 
         if self.show_root {
-            self.render_node(&self.root, &[], true, 0, &mut state);
+            self.render_node(&self.root, &[], true, 0, &styles, &mut state);
         } else if self.root.is_expanded() {
-            // Render children directly
+            // A hidden root still supplies inherited styles to its children.
+            let styles = styles.for_node(&self.root);
             let children = &self.root.children;
             for (i, child) in children.iter().enumerate() {
                 let is_last = i == children.len() - 1;
-                self.render_node(child, &[], is_last, 0, &mut state);
+                self.render_node(child, &[], is_last, 0, &styles, &mut state);
                 if state.remaining_height == 0 {
                     break;
                 }
@@ -519,8 +601,9 @@ impl<'a> Tree<'a> {
         state.segments
     }
 
-    fn node_label(&self, node: &TreeNode<'_>, text: &Text) -> Text {
+    fn node_label(&self, node: &TreeNode<'_>, text: &Text, styles: &TreeStyles) -> Text {
         let mut label = Text::new("");
+        label.set_style(styles.label.clone());
         label.justify = text.justify;
         label.overflow = text.overflow;
         label.no_wrap = text.no_wrap;
@@ -539,7 +622,7 @@ impl<'a> Tree<'a> {
             label.append_styled(segment.text.as_ref(), style);
         }
         if node.has_children() && !node.is_expanded() {
-            label.append_styled(" [...]", self.guide_style.clone());
+            label.append_styled(" [...]", styles.guide.clone());
         }
         label
     }
@@ -548,11 +631,12 @@ impl<'a> Tree<'a> {
         &self,
         node: &TreeNode<'_>,
         prefix_width: usize,
+        styles: &TreeStyles,
         state: &TreeRenderState<'_>,
     ) -> Vec<Vec<Segment<'static>>> {
         match &node.label {
             TreeLabel::Text(text) => {
-                let mut label = self.node_label(node, text);
+                let mut label = self.node_label(node, text, styles);
                 let lines = if let Some(options) = state.options {
                     label.overflow = options.overflow.unwrap_or(label.overflow);
                     label.no_wrap = options.no_wrap.unwrap_or(label.no_wrap);
@@ -625,20 +709,25 @@ impl<'a> Tree<'a> {
                     }
                     lines
                 };
-                if let Some(highlight) = &self.highlight_style {
-                    for segment in lines.iter_mut().flatten() {
-                        if !segment.is_control() {
-                            segment.style = Some(segment.style.as_ref().map_or_else(
-                                || highlight.clone(),
-                                |style| style.combine(highlight),
-                            ));
+                for segment in lines.iter_mut().flatten() {
+                    if !segment.is_control() {
+                        let mut style = segment.style.as_ref().map_or_else(
+                            || styles.label.clone(),
+                            |style| styles.label.combine(style),
+                        );
+                        if let Some(highlight) = &self.highlight_style {
+                            style = style.combine(highlight);
                         }
+                        segment.style = Some(style);
                     }
                 }
                 if node.has_children() && !node.is_expanded() {
                     // Keep structured labels (for example panel borders)
                     // intact by putting the collapsed marker on its own row.
-                    lines.push(vec![Segment::new("[...]", Some(self.guide_style.clone()))]);
+                    lines.push(vec![Segment::new(
+                        "[...]",
+                        Some(styles.label.combine(&styles.guide)),
+                    )]);
                 }
                 lines.truncate(state.remaining_height);
                 for (index, line) in lines.iter_mut().enumerate() {
@@ -652,7 +741,7 @@ impl<'a> Tree<'a> {
                                 } else {
                                     " ".repeat(icon_width)
                                 },
-                                Some(node.icon_style.clone()),
+                                Some(styles.label.combine(&node.icon_style)),
                             ),
                         );
                     }
@@ -660,6 +749,27 @@ impl<'a> Tree<'a> {
                 lines
             }
         }
+    }
+
+    fn guides_for_style(&self, style: &Style) -> TreeGuides {
+        match self.guides {
+            TreeGuides::Unicode if style.attributes.contains(Attributes::BOLD) => TreeGuides::Bold,
+            TreeGuides::Unicode if style.attributes.contains(Attributes::UNDERLINE2) => {
+                TreeGuides::Double
+            }
+            guides => guides,
+        }
+    }
+
+    fn guide_segment(guide: &str, guide_style: &Style, label_style: &Style) -> Segment<'static> {
+        let mut style = guide_style.clone();
+        if style.bgcolor.is_none() {
+            style.bgcolor.clone_from(&label_style.bgcolor);
+        }
+        // These attributes choose the line drawing alphabet. Do not also
+        // render bold/double-underlined text over the selected characters.
+        style = style.not(Attributes::BOLD | Attributes::UNDERLINE2);
+        Segment::new(guide.to_owned(), Some(style))
     }
 
     /// Render a single node and its children recursively.
@@ -670,9 +780,10 @@ impl<'a> Tree<'a> {
     fn render_node(
         &self,
         node: &TreeNode<'_>,
-        prefix_stack: &[bool],
+        prefix_stack: &[AncestorGuide],
         is_last: bool,
         depth: usize,
+        inherited: &TreeStyles,
         state: &mut TreeRenderState<'_>,
     ) {
         // Check depth limit
@@ -680,44 +791,41 @@ impl<'a> Tree<'a> {
             return;
         }
 
+        let styles = inherited.for_node(node);
         let mut ancestor_prefix = Vec::with_capacity(prefix_stack.len());
-        for &has_more_siblings in prefix_stack {
-            let guide = if has_more_siblings {
-                self.guides.vertical()
+        for ancestor in prefix_stack {
+            let guides = self.guides_for_style(&ancestor.style);
+            let guide = if ancestor.has_more_siblings {
+                guides.vertical()
             } else {
-                self.guides.space()
+                guides.space()
             };
-            ancestor_prefix.push(Segment::new(
-                guide.to_owned(),
-                Some(self.guide_style.clone()),
-            ));
+            ancestor_prefix.push(Self::guide_segment(guide, &ancestor.style, &styles.label));
         }
 
         let has_branch = depth > 0 || !self.show_root;
+        let branch_guides = self.guides_for_style(&inherited.guide);
         let prefix_width = ancestor_prefix
             .iter()
             .map(Segment::cell_length)
             .sum::<usize>()
             + if has_branch {
-                crate::cells::cell_len(self.guides.branch())
+                crate::cells::cell_len(branch_guides.branch())
             } else {
                 0
             };
-        let lines = self.render_label_lines(node, prefix_width, state);
+        let lines = self.render_label_lines(node, prefix_width, &styles, state);
 
         for (index, line) in lines.into_iter().enumerate() {
             let mut rendered = ancestor_prefix.clone();
             if has_branch {
                 let guide = match (index == 0, is_last) {
-                    (true, true) => self.guides.last(),
-                    (true, false) => self.guides.branch(),
-                    (false, true) => self.guides.space(),
-                    (false, false) => self.guides.vertical(),
+                    (true, true) => branch_guides.last(),
+                    (true, false) => branch_guides.branch(),
+                    (false, true) => branch_guides.space(),
+                    (false, false) => branch_guides.vertical(),
                 };
-                rendered.push(Segment::new(
-                    guide.to_owned(),
-                    Some(self.guide_style.clone()),
-                ));
+                rendered.push(Self::guide_segment(guide, &inherited.guide, &styles.label));
             }
             rendered.extend(line);
             if let Some(options) = state.options {
@@ -733,12 +841,22 @@ impl<'a> Tree<'a> {
             let children = &node.children;
             let mut new_prefix_stack = prefix_stack.to_vec();
             if !(self.show_root && depth == 0) {
-                new_prefix_stack.push(!is_last);
+                new_prefix_stack.push(AncestorGuide {
+                    has_more_siblings: !is_last,
+                    style: inherited.guide.clone(),
+                });
             }
 
             for (i, child) in children.iter().enumerate() {
                 let child_is_last = i == children.len() - 1;
-                self.render_node(child, &new_prefix_stack, child_is_last, depth + 1, state);
+                self.render_node(
+                    child,
+                    &new_prefix_stack,
+                    child_is_last,
+                    depth + 1,
+                    &styles,
+                    state,
+                );
                 if state.remaining_height == 0 {
                     break;
                 }
@@ -1033,6 +1151,160 @@ mod tests {
     }
 
     #[test]
+    fn test_tree_node_styles_inherit_beneath_labels_without_leaking_between_siblings() {
+        let style = |value| Style::parse(value).unwrap();
+        let tree = Tree::with_label("root")
+            .style(style("bold red link https://branch.example"))
+            .child(
+                TreeNode::new(Text::styled(
+                    "branch",
+                    style("not bold green link https://label.example"),
+                ))
+                .style(style("italic on yellow"))
+                .child(TreeNode::new("leaf")),
+            )
+            .child(TreeNode::new("sibling"));
+        let segments = tree.render();
+        for (label, expected) in [
+            ("root", "bold red link https://branch.example"),
+            (
+                "branch",
+                "not bold italic green on yellow link https://label.example",
+            ),
+            (
+                "leaf",
+                "bold italic red on yellow link https://branch.example",
+            ),
+            ("sibling", "bold red link https://branch.example"),
+        ] {
+            let segment = segments
+                .iter()
+                .find(|segment| segment.text == label)
+                .unwrap();
+            assert_eq!(segment.style.as_ref(), Some(&style(expected)), "{label}");
+        }
+        for segment in &segments {
+            if segment.text.contains(['│', '├', '└']) {
+                assert!(segment.style.as_ref().unwrap().link.is_none());
+            }
+        }
+
+        let highlighted = tree.highlight_style(style("not bold magenta"));
+        let segments = highlighted.render();
+        for label in ["root", "branch", "leaf", "sibling"] {
+            let actual = segments
+                .iter()
+                .find(|segment| segment.text == label)
+                .unwrap()
+                .style
+                .as_ref()
+                .unwrap();
+            assert_eq!(actual.color, style("magenta").color);
+            assert!(!actual.attributes.contains(Attributes::BOLD));
+        }
+    }
+
+    #[test]
+    fn test_tree_hidden_root_retains_inherited_label_and_branch_styles() {
+        let style = |value| Style::parse(value).unwrap();
+        let tree = Tree::new(
+            TreeNode::new("hidden")
+                .style(style("bold red"))
+                .guide_style(style("bold cyan"))
+                .child(
+                    TreeNode::new("branch")
+                        .style(style("not bold on blue"))
+                        .guide_style(style("not bold underline2 magenta"))
+                        .child(TreeNode::new("leaf")),
+                )
+                .child(TreeNode::new("sibling")),
+        )
+        .hide_root();
+        // Retain this crate's existing hidden-root geometry. The hidden root
+        // still supplies styles, without rendering its own label.
+        assert_eq!(
+            tree.render_plain(),
+            "┣━━ branch\n┃   ╚══ leaf\n┗━━ sibling\n"
+        );
+        let segments = tree.render();
+        let leaf = segments
+            .iter()
+            .find(|segment| segment.text == "leaf")
+            .unwrap();
+        assert_eq!(leaf.style.as_ref(), Some(&style("not bold red on blue")));
+        assert_eq!(
+            tree.max_depth(0).render_plain(),
+            "┣━━ branch\n┗━━ sibling\n"
+        );
+    }
+
+    #[test]
+    fn test_tree_guide_alphabets_and_backgrounds_follow_branch_style() {
+        let style = |value| Style::parse(value).unwrap();
+        for guides in [
+            TreeGuides::Ascii,
+            TreeGuides::Unicode,
+            TreeGuides::Bold,
+            TreeGuides::Double,
+            TreeGuides::Rounded,
+        ] {
+            let tree = Tree::with_label("root")
+                .style(style("on blue"))
+                .guides(guides)
+                .guide_style(style("bold underline2 green on black"))
+                .child(TreeNode::new("child"));
+            let segments = tree.render();
+            let expected = if guides == TreeGuides::Unicode {
+                TreeGuides::Bold
+            } else {
+                guides
+            };
+            let guide = segments
+                .iter()
+                .find(|segment| segment.text == expected.last())
+                .unwrap();
+            assert_eq!(
+                guide.style.as_ref(),
+                Some(&style("not bold not underline2 green on black")),
+            );
+            for width in 0..=12 {
+                for line in split_lines(tree.render_with_width(width).into_iter()) {
+                    assert!(crate::segment::line_length(&line) <= width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_tree_collapsed_markers_use_the_nodes_descendant_guide_style() {
+        let style = |value| Style::parse(value).unwrap();
+        let tree = Tree::with_label("root")
+            .style(style("red on blue"))
+            .guide_style(style("green"))
+            .child(
+                TreeNode::new("text")
+                    .guide_style(style("magenta"))
+                    .child(TreeNode::new("hidden"))
+                    .collapsed(),
+            )
+            .child(
+                TreeNode::from_renderable(Text::new("renderable"))
+                    .guide_style(style("yellow"))
+                    .child(TreeNode::new("hidden"))
+                    .collapsed(),
+            );
+        let segments = tree.render();
+        let markers: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.text.contains("[...]"))
+            .collect();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].style.as_ref(), Some(&style("magenta on blue")));
+        assert_eq!(markers[1].style.as_ref(), Some(&style("yellow on blue")));
+        assert!(!tree.render_plain().contains("hidden"));
+    }
+
+    #[test]
     fn test_tree_respects_small_widths_for_all_guides_and_unicode() {
         for guides in [
             TreeGuides::Ascii,
@@ -1196,7 +1468,9 @@ mod tests {
         let label = String::from("[project.ready]ready[/]");
         let node = TreeNode::from_renderable(label.as_str());
         assert!(node.label().is_none());
-        let tree = Tree::with_label("root").child(node);
+        let tree = Tree::with_label("root")
+            .style(Style::parse("italic red on blue").unwrap())
+            .child(node);
         let theme = Theme::new(
             Some(
                 [(
@@ -1225,6 +1499,9 @@ mod tests {
             .unwrap();
         let style = ready.style.as_ref().unwrap();
         assert!(style.attributes.contains(Attributes::BOLD));
+        assert!(style.attributes.contains(Attributes::ITALIC));
+        assert_eq!(style.color, Style::parse("red").unwrap().color);
+        assert_eq!(style.bgcolor, Style::parse("on blue").unwrap().bgcolor);
         assert_eq!(style.link.as_deref(), Some("https://example.com/status"));
         let guide = segments
             .iter()
@@ -1569,7 +1846,10 @@ mod tests {
             ..console.options()
         };
 
-        let cloned = tree.clone();
+        let cloned = tree
+            .clone()
+            .style(Style::parse("italic red on blue").unwrap())
+            .guide_style(Style::parse("bold green").unwrap());
         for candidate in [&tree, &cloned] {
             assert_eq!(
                 console.measure(candidate, Some(options.clone())),
@@ -1582,13 +1862,31 @@ mod tests {
             vec![(9, 9, None), (9, 9, None)]
         );
 
+        let styled_segments = Renderable::render(&cloned, &console, &options);
+        let styled_content = styled_segments
+            .iter()
+            .find(|segment| segment.text == "abcdef")
+            .unwrap();
+        let styled_icon = styled_segments
+            .iter()
+            .find(|segment| segment.text == "📁 ")
+            .unwrap();
+        assert_eq!(
+            styled_content.style.as_ref(),
+            Some(&Style::parse("bold italic red on blue link https://example.com").unwrap()),
+        );
+        assert_eq!(
+            styled_icon.style.as_ref(),
+            Some(&Style::parse("italic red on blue").unwrap()),
+        );
+
         let segments = Renderable::render(&tree, &console, &options);
         let plain: String = segments
             .iter()
             .map(|segment| segment.text.as_ref())
             .collect();
         assert_eq!(plain, "root\n└── 📁 abcdef\n");
-        assert_eq!(label.renders.load(Ordering::Relaxed), 1);
+        assert_eq!(label.renders.load(Ordering::Relaxed), 2);
         let content = segments
             .iter()
             .find(|segment| segment.text == "abcdef")

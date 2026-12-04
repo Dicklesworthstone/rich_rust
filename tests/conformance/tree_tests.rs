@@ -226,6 +226,62 @@ mod tests {
     // =========================================================================
 
     #[test]
+    fn test_tree_inherited_styles_match_python_13_9_4() {
+        // Independently captured from Python Rich 13.9.4's Console.render at
+        // width 24. The branch sets its children's guides, not its own incoming
+        // guide; multiline continuations retain the ancestor's alphabet/style.
+        let style = |value| Style::parse(value).unwrap();
+        let tree = Tree::with_label("root")
+            .style(style("bold red on black"))
+            .guide_style(style("bold green"))
+            .child(
+                TreeNode::new(Text::styled("branch\ncontinued", style("italic")))
+                    .style(style("not bold blue on yellow"))
+                    .guide_style(style("not bold underline2 magenta"))
+                    .child(TreeNode::new(Text::styled("leaf", style("underline")))),
+            )
+            .child(TreeNode::new("sibling").style(style("green")));
+        let segments = tree.render_with_width(24);
+        let actual: Vec<_> = segments
+            .iter()
+            .map(|segment| (segment.text.as_ref(), segment.style.clone()))
+            .collect();
+        let expected = vec![
+            ("root", Some(style("bold red on black"))),
+            ("\n", None),
+            (
+                "┣━━ ",
+                Some(style("not bold not underline2 green on yellow")),
+            ),
+            ("branch", Some(style("not bold italic blue on yellow"))),
+            ("\n", None),
+            (
+                "┃   ",
+                Some(style("not bold not underline2 green on yellow")),
+            ),
+            ("continued", Some(style("not bold italic blue on yellow"))),
+            ("\n", None),
+            (
+                "┃   ",
+                Some(style("not bold not underline2 green on yellow")),
+            ),
+            (
+                "╚══ ",
+                Some(style("not bold not underline2 magenta on yellow")),
+            ),
+            ("leaf", Some(style("not bold underline blue on yellow"))),
+            ("\n", None),
+            (
+                "┗━━ ",
+                Some(style("not bold not underline2 green on black")),
+            ),
+            ("sibling", Some(style("bold green on black"))),
+            ("\n", None),
+        ];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn test_tree_guide_style_applied() {
         let tree = Tree::with_label("root")
             .guide_style(Style::new().color(Color::parse("green").unwrap()))

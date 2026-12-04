@@ -29,6 +29,12 @@ reflow. `column_first_packing_reconsiders_wide_items_grouped_into_one_column` in
 `src/renderables/columns.rs` checks that unequal-width entries regroup into a
 valid two-column fit after a wider grouping fails.
 
+`test_tree_inherited_styles_match_python_13_9_4` in `tree_tests.rs` compares
+independently executed Python output and segment styles for nested label and
+guide inheritance. Inline Tree regressions cover hidden roots, sibling
+isolation, explicit span overrides, negative attributes, links, backgrounds,
+collapsed markers, fixed guide alphabets, and styled borrowed renderables.
+
 Nested Markdown tests exercise container order, hanging indents, width bounds,
 and styled content using the Rust renderer's existing visual conventions.
 
