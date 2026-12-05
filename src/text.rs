@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::ops::{Add, AddAssign};
+use std::ops::{Add, AddAssign, Range};
 
 use crate::ansi::AnsiDecoder;
 use crate::cells::cell_len;
@@ -635,19 +635,46 @@ impl Text {
     /// Split text at newlines.
     #[must_use]
     pub fn split_lines(&self) -> Vec<Self> {
+        let mut start = 0;
+        self.copy_rows(self.plain.split('\n').map(|part| {
+            let range = start..start + part.chars().count();
+            start = range.end + 1;
+            (range, part)
+        }))
+    }
+
+    /// Materialize disjoint visual rows in source order. Track the remaining
+    /// UTF-8 suffix so skipping a break or finding a row end never rescans a
+    /// previously consumed character.
+    fn slice_rows(&self, ranges: Vec<Range<usize>>) -> Vec<Self> {
+        let mut chars = self.plain.chars();
+        let mut previous_end = 0;
+        self.copy_rows(ranges.into_iter().map(|range| {
+            debug_assert!(
+                previous_end <= range.start && !range.is_empty() && range.end <= self.length
+            );
+            if previous_end < range.start {
+                let _ = chars.nth(range.start - previous_end - 1);
+            }
+            let rest = chars.as_str();
+            let _ = chars.nth(range.len() - 1);
+            let part = &rest[..rest.len() - chars.as_str().len()];
+            previous_end = range.end;
+            (range, part)
+        }))
+    }
+
+    fn copy_rows<'a>(&self, parts: impl Iterator<Item = (Range<usize>, &'a str)>) -> Vec<Self> {
         let mut lines = Vec::new();
         let mut ranges = Vec::new();
-        let mut start = 0;
-        for part in self.plain.split('\n') {
+        for (range, part) in parts {
             let mut line = self.blank_copy();
             line.plain = part.to_owned();
-            line.length = part.chars().count();
-            let end = start + line.length;
+            line.length = range.len();
             if !self.spans.is_empty() && !part.is_empty() {
-                ranges.push((start, end, lines.len()));
+                ranges.push((range.start, range.end, lines.len()));
             }
             lines.push(line);
-            start = end + 1;
         }
 
         // Visit spans in insertion order so overlapping styles keep their
@@ -1165,7 +1192,8 @@ impl Text {
             return vec![self.clone()];
         }
         let chars: Vec<_> = self.plain.chars().collect();
-        let mut lines = Vec::new();
+        let mut ranges = Vec::new();
+        let mut replacements = Vec::new();
         let mut start = 0;
         while start < chars.len() {
             let mut end = start;
@@ -1189,16 +1217,16 @@ impl Text {
                 while end < chars.len() && crate::cells::get_character_cell_size(chars[end]) == 0 {
                     end += 1;
                 }
-                let mut part = self.slice(start, end);
-                part.plain.replace_range(..chars[start].len_utf8(), " ");
-                lines.push(part);
-            } else {
-                if end < chars.len() && !chars[end].is_whitespace() {
-                    end = word_break.unwrap_or(end);
-                }
-                lines.push(self.slice(start, end));
+                replacements.push((ranges.len(), chars[start].len_utf8()));
+            } else if end < chars.len() && !chars[end].is_whitespace() {
+                end = word_break.unwrap_or(end);
             }
+            ranges.push(start..end);
             start = end;
+        }
+        let mut lines = self.slice_rows(ranges);
+        for (row, bytes) in replacements {
+            lines[row].plain.replace_range(..bytes, " ");
         }
         lines
     }
@@ -1218,6 +1246,7 @@ impl Text {
         match line.overflow {
             OverflowMethod::Fold => {
                 // Wrap at word boundaries when possible
+                let mut ranges = Vec::new();
                 let mut current_line_start = 0;
                 let mut current_width = 0;
                 let mut last_space = None;
@@ -1251,7 +1280,7 @@ impl Text {
                         };
 
                         if wrap_at > current_line_start {
-                            result.push(line.slice(current_line_start, wrap_at));
+                            ranges.push(current_line_start..wrap_at);
                         }
 
                         // Skip whitespace at wrap point (but keep the first break-space above if we chose it)
@@ -1278,8 +1307,9 @@ impl Text {
 
                 // Add remaining text
                 if current_line_start < chars.len() {
-                    result.push(line.slice(current_line_start, chars.len()));
+                    ranges.push(current_line_start..chars.len());
                 }
+                result = line.slice_rows(ranges);
             }
             OverflowMethod::Crop => {
                 result.push(line.slice(0, self.char_pos_for_width(line, width)));
@@ -2192,6 +2222,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wrapped_rows_keep_source_spans_across_multibyte_gaps_and_replacements() {
+        let mut text = Text::styled("é\u{2002}\u{2002}界\u{301}xy", Style::new().italic());
+        text.stylize(3, 7, Style::new().bold());
+        text.stylize(1, 5, Style::new().link("https://example.org"));
+        text.stylize(0, 4, Style::new().underline());
+        let rows = text.wrap(2);
+        assert_eq!(rows, [text.slice(0, 2), text.slice(3, 5), text.slice(5, 7)]);
+
+        text.preserve_whitespace = true;
+        let mut replaced = text.slice(3, 5);
+        replaced.plain = " \u{301}".to_owned();
+        let rows = text.wrap(1);
+        assert_eq!(
+            rows,
+            [
+                text.slice(0, 1),
+                text.slice(1, 2),
+                text.slice(2, 3),
+                replaced,
+                text.slice(5, 6),
+                text.slice(6, 7),
+            ]
+        );
     }
 
     #[test]
