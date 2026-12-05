@@ -636,83 +636,37 @@ impl Text {
     #[must_use]
     pub fn split_lines(&self) -> Vec<Self> {
         let mut lines = Vec::new();
-        let mut start_byte = 0;
-        let mut start_char = 0;
-
-        for (char_idx, (byte_idx, c)) in self.plain.char_indices().enumerate() {
-            if c == '\n' {
-                // Slice plain text using byte indices (O(1) copy)
-                let plain = self.plain[start_byte..byte_idx].to_string();
-                let length = char_idx - start_char;
-
-                // Adjust spans for this line (O(S))
-                let mut spans = Vec::new();
-                for span in &self.spans {
-                    // Check intersection with line range [start_char, char_idx)
-                    if span.end <= start_char || span.start >= char_idx {
-                        continue;
-                    }
-                    // Adjust to new coordinates relative to start_char
-                    let new_start = span.start.max(start_char) - start_char;
-                    let new_end = span.end.min(char_idx) - start_char;
-
-                    if new_start < new_end {
-                        spans.push(Span::new(new_start, new_end, span.style.clone()));
-                    }
-                }
-
-                lines.push(Self {
-                    plain,
-                    spans,
-                    length,
-                    style: self.style.clone(),
-                    justify: self.justify,
-                    overflow: self.overflow,
-                    no_wrap: self.no_wrap,
-                    preserve_whitespace: self.preserve_whitespace,
-                    end: self.end.clone(),
-                    tab_size: self.tab_size,
-                });
-
-                start_byte = byte_idx + c.len_utf8();
-                start_char = char_idx + 1;
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for part in self.plain.split('\n') {
+            let mut line = self.blank_copy();
+            line.plain = part.to_owned();
+            line.length = part.chars().count();
+            let end = start + line.length;
+            if !self.spans.is_empty() && !part.is_empty() {
+                ranges.push((start, end, lines.len()));
             }
+            lines.push(line);
+            start = end + 1;
         }
 
-        // Add the remaining text (or empty line if ends with \n)
-        if start_byte <= self.plain.len() {
-            // Logic for the last segment
-            let plain = self.plain[start_byte..].to_string();
-            let length = self.length - start_char;
-
-            let mut spans = Vec::new();
-            for span in &self.spans {
-                if span.end <= start_char || span.start >= self.length {
-                    continue;
-                }
-                let new_start = span.start.max(start_char) - start_char;
-                let new_end = span.end.min(self.length) - start_char;
-                if new_start < new_end {
-                    spans.push(Span::new(new_start, new_end, span.style.clone()));
-                }
+        // Visit spans in insertion order so overlapping styles keep their
+        // precedence. Only nonempty lines can intersect a span.
+        for span in &self.spans {
+            if span.is_empty() {
+                continue;
             }
-
-            lines.push(Self {
-                plain,
-                spans,
-                length,
-                style: self.style.clone(),
-                justify: self.justify,
-                overflow: self.overflow,
-                no_wrap: self.no_wrap,
-                preserve_whitespace: self.preserve_whitespace,
-                end: self.end.clone(),
-                tab_size: self.tab_size,
-            });
-        }
-
-        if lines.is_empty() {
-            lines.push(Self::new(""));
+            let first = ranges.partition_point(|&(_, end, _)| end <= span.start);
+            for &(start, end, index) in &ranges[first..] {
+                if start >= span.end {
+                    break;
+                }
+                lines[index].spans.push(Span::new(
+                    span.start.saturating_sub(start),
+                    span.end.min(end) - start,
+                    span.style.clone(),
+                ));
+            }
         }
 
         lines
@@ -2680,6 +2634,39 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].plain(), "hello");
         assert_eq!(lines[1].plain(), "");
+    }
+
+    #[test]
+    fn split_lines_preserves_ordered_overlaps_and_options_across_empty_rows() {
+        let mut text = Text::styled("\nA界\n\n👩\u{200d}💻Z\n", Style::new().italic());
+        text.justify = JustifyMethod::Right;
+        text.overflow = OverflowMethod::Ellipsis;
+        text.no_wrap = true;
+        text.preserve_whitespace = true;
+        text.tab_size = 3;
+        text.end = "!".to_owned();
+        // Apply later offsets first, then overlaps, including a newline-only
+        // span. Sorting by offset would change the visible style precedence.
+        text.stylize(6, 9, Style::new().bold());
+        text.stylize(2, 7, Style::new().link("https://example.org"));
+        text.stylize(3, 5, Style::new().underline());
+        text.stylize_all(Style::new().dim());
+
+        let lines = text.split_lines();
+        let ranges = [(0, 0), (1, 3), (4, 4), (5, 9), (10, 10)];
+        assert_eq!(lines.len(), ranges.len());
+        for (line, (start, end)) in lines.iter().zip(ranges) {
+            let slice = text.slice(start, end);
+            assert_eq!(line.plain(), slice.plain());
+            assert_eq!(line.spans(), slice.spans());
+            assert_eq!(line.length, end - start);
+            assert_eq!(line.style, text.style);
+            assert_eq!(line.justify, text.justify);
+            assert_eq!(line.overflow, text.overflow);
+            assert!(line.no_wrap && line.preserve_whitespace);
+            assert_eq!(line.tab_size, text.tab_size);
+            assert_eq!(line.end, text.end);
+        }
     }
 
     #[test]
