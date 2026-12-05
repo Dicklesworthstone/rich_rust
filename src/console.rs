@@ -714,6 +714,83 @@ impl Console {
         Measurement::get(self, &options, Some(renderable))
     }
 
+    /// Render a child into rows of styled segments for composition.
+    ///
+    /// Rows are cropped to `options.max_width` terminal cells and optionally
+    /// padded with spaces. The base style applies beneath child styles and to
+    /// padding. With `new_lines`, terminated rows retain a newline, while an
+    /// unterminated final row stays unterminated. An explicit height crops or
+    /// fills the result to that height, bounded by `max_height`.
+    #[must_use]
+    pub fn render_lines(
+        &self,
+        renderable: &dyn Renderable,
+        options: &ConsoleOptions,
+        style: Option<&Style>,
+        pad: bool,
+        new_lines: bool,
+    ) -> Vec<Vec<Segment<'static>>> {
+        if options.height == Some(0) || options.height.is_some() && options.max_height == 0 {
+            return Vec::new();
+        }
+        let segments = if options.max_width == 0 {
+            Vec::new()
+        } else {
+            renderable.render(self, options)
+        };
+        Self::render_segment_lines(segments, options, style, pad, new_lines)
+    }
+
+    pub(crate) fn render_segment_lines(
+        segments: Vec<Segment<'_>>,
+        options: &ConsoleOptions,
+        style: Option<&Style>,
+        pad: bool,
+        new_lines: bool,
+    ) -> Vec<Vec<Segment<'static>>> {
+        let width = options.max_width;
+        let height = options.height.map(|h| h.min(options.max_height));
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        let finish = |line, terminated| {
+            let mut row = crate::segment::adjust_line_length(line, width, style.cloned(), pad);
+            if new_lines && terminated {
+                row.push(Segment::line());
+            }
+            row
+        };
+        for segment in crate::segment::apply_style(segments.into_iter(), style, None) {
+            if segment.is_control() || !segment.text.contains('\n') {
+                line.push(segment.into_owned());
+                continue;
+            }
+            for part in segment.text.split_inclusive('\n') {
+                let text = part.strip_suffix('\n');
+                let content = text.unwrap_or(part);
+                if !content.is_empty() {
+                    line.push(Segment::new(content.to_owned(), segment.style.clone()));
+                }
+                if text.is_some() {
+                    lines.push(finish(std::mem::take(&mut line), true));
+                    if Some(lines.len()) == height {
+                        return lines;
+                    }
+                }
+            }
+        }
+        if !line.is_empty() {
+            lines.push(finish(line, false));
+        }
+        if let Some(height) = height.filter(|h| *h > lines.len()) {
+            let mut blank = vec![Segment::new(" ".repeat(width), style.cloned())];
+            if new_lines {
+                blank.push(Segment::line());
+            }
+            lines.resize(height, blank);
+        }
+        lines
+    }
+
     /// Check if the terminal is "dumb".
     #[must_use]
     pub fn is_dumb_terminal(&self) -> bool {
@@ -2826,6 +2903,81 @@ mod tests {
         let console = Console::new();
         assert!(console.width() > 0);
         assert!(console.height() > 0);
+    }
+
+    #[test]
+    fn render_lines_composes_child_styles_and_crops_in_terminal_cells() {
+        struct Child;
+        impl Renderable for Child {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert_eq!(console.tab_size(), 3);
+                assert_eq!(options.max_width, 2);
+                vec![
+                    Segment::control(vec![ControlCode::new(ControlType::Bell)]),
+                    Segment::styled(
+                        "A界\n\nB",
+                        Style::new().italic().link("https://example.org"),
+                    ),
+                ]
+            }
+        }
+        let console = Console::builder().tab_size(3).build();
+        let options = console.options().update_width(2);
+        let base = Style::new().bold();
+        let rows = console.render_lines(&Child, &options, Some(&base), true, true);
+        let plain: Vec<_> = rows
+            .iter()
+            .map(|row| Console::segments_to_plain(row))
+            .collect();
+        assert_eq!(plain, ["A \n", "  \n", "B "]);
+        assert!(rows[0][0].is_control() && rows[0][0].style.is_none());
+        let child_style = rows[0][1].style.as_ref().unwrap();
+        assert!(
+            child_style
+                .attributes
+                .contains(Attributes::ITALIC | Attributes::BOLD)
+        );
+        assert_eq!(child_style.link.as_deref(), Some("https://example.org"));
+        assert_eq!(rows[0].last(), Some(&Segment::line()));
+        assert_eq!(rows[1][0].style.as_ref(), Some(&base));
+        assert_eq!(rows[2].last().unwrap().style.as_ref(), Some(&base));
+    }
+
+    #[test]
+    fn render_lines_respects_explicit_height_and_scrollable_output() {
+        struct Raw(&'static str);
+        impl Renderable for Raw {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                vec![Segment::plain(self.0)]
+            }
+        }
+        let console = Console::builder().width(4).height(2).build();
+        let options = console.options();
+        let rows = |text, opts: &ConsoleOptions| {
+            console
+                .render_lines(&Raw(text), opts, None, false, true)
+                .iter()
+                .map(|row| Console::segments_to_plain(row))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows("A\nB\nC", &options), ["A\n", "B\n", "C"]);
+        assert_eq!(rows("A\nB\nC", &options.update_height(10)), ["A\n", "B\n"]);
+        assert_eq!(rows("A\n", &options), ["A\n"]);
+        assert_eq!(rows("A\n", &options.update_height(2)), ["A\n", "    \n"]);
+        assert!(rows("A", &options.update_height(0)).is_empty());
+        let zero_width = options.update_width(0);
+        assert!(rows("A\nB", &zero_width).is_empty());
+        assert_eq!(rows("A\nB", &zero_width.update_height(2)), ["\n", "\n"]);
+        let empty = crate::renderables::Group::new();
+        assert!(
+            console
+                .render_lines(&empty, &options, None, true, false)
+                .is_empty()
+        );
     }
 
     #[test]

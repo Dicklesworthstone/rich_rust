@@ -8,7 +8,7 @@ use std::{
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
-use crate::segment::{ControlCode, ControlType, Segment, adjust_line_length, split_lines};
+use crate::segment::{ControlCode, ControlType, Segment, adjust_line_length};
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
 /// Rectangular region of the screen.
@@ -290,37 +290,12 @@ impl Layout {
         options: &ConsoleOptions,
         region: Region,
     ) -> Vec<Vec<Segment<'static>>> {
-        let content_segments = if let Some(renderable) = self.renderable.as_ref() {
-            renderable
-                .render(
-                    console,
-                    &options.update_dimensions(region.width, region.height),
-                )
-                .into_iter()
-                .map(Segment::into_owned)
-                .collect()
-        } else {
-            placeholder_segments(self.name.as_deref(), region.width, region.height)
-        };
-
-        let mut lines = split_lines(content_segments.into_iter());
-        let mut padded = Vec::new();
-
-        for mut line in lines.drain(..) {
-            line = adjust_line_length(line, region.width, None, true);
-            padded.push(line);
+        let options = options.update_dimensions(region.width, region.height);
+        if let Some(renderable) = &self.renderable {
+            return console.render_lines(renderable.as_ref(), &options, None, true, false);
         }
-
-        if padded.len() > region.height {
-            padded.truncate(region.height);
-        } else if padded.len() < region.height {
-            let filler = vec![Segment::new(" ".repeat(region.width), None)];
-            for _ in padded.len()..region.height {
-                padded.push(filler.clone());
-            }
-        }
-
-        padded
+        let segments = placeholder_segments(self.name.as_deref(), region.width, region.height);
+        Console::render_segment_lines(segments, &options, None, true, false)
     }
 }
 
@@ -582,6 +557,7 @@ fn shrink_sizes(sizes: &mut [usize], floors: &[usize], excess: u128, reverse: bo
 mod tests {
     use super::*;
     use crate::renderables::Panel;
+    use crate::segment::split_lines;
 
     // =========================================================================
     // Region Tests
