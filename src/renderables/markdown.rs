@@ -191,6 +191,8 @@ struct MarkdownDocument {
     source: String,
     events: Vec<Event<'static>>,
     footnotes: BTreeMap<String, usize>,
+    /// Immediate item counts in list-opening order, shared across reflows.
+    list_lengths: Vec<u64>,
 }
 
 impl MarkdownDocument {
@@ -202,8 +204,22 @@ impl MarkdownDocument {
         let mut events = Vec::new();
         let mut footnotes = BTreeMap::new();
         let mut definitions = Vec::new();
+        let mut list_lengths = Vec::new();
+        let mut open_lists = Vec::new();
         for event in Parser::new_ext(&source, options) {
             match &event {
+                Event::Start(Tag::List(_)) => {
+                    open_lists.push(list_lengths.len());
+                    list_lengths.push(0);
+                }
+                Event::Start(Tag::Item) => {
+                    if let Some(&index) = open_lists.last() {
+                        list_lengths[index] += 1;
+                    }
+                }
+                Event::End(TagEnd::List(_)) => {
+                    open_lists.pop();
+                }
                 Event::FootnoteReference(label) => {
                     let next = footnotes.len() + 1;
                     footnotes.entry(label.to_string()).or_insert(next);
@@ -223,6 +239,7 @@ impl MarkdownDocument {
             source,
             events,
             footnotes,
+            list_lengths,
         }
     }
 }
@@ -493,14 +510,20 @@ impl Markdown {
         );
         let mut segments = Vec::new();
         let mut style_stack = StyleStack::new(self.style.clone());
-        let mut list_stack: Vec<(bool, usize)> = Vec::new(); // (is_ordered, item_number)
+        let mut list_lengths = self.document.list_lengths.iter();
+        let mut list_stack = Vec::new();
+        let list_indent = if max_width == 0 {
+            self.list_indent
+        } else {
+            self.list_indent.min(max_width.saturating_sub(1))
+        };
         let mut containers: Vec<MarkdownContainer> = Vec::new();
         let mut in_code_block = false;
         let mut code_block_text = String::new();
         let mut code_block_language = String::new();
         let mut code_block_use_syntax = false;
         let mut code_block_style_pushed = false;
-        let mut current_link_url = String::new();
+        let mut current_link_url = None;
         let mut images = Vec::new();
         let mut prose_start = None;
         let mut heading_start = None;
@@ -665,9 +688,9 @@ impl Markdown {
                             }
                         }
                         Tag::Link { dest_url, .. } if images.is_empty() => {
-                            current_link_url = dest_url.to_string();
+                            current_link_url = Some(dest_url.as_ref());
                             if self.hyperlinks {
-                                style_stack.push(link_style.clone().link(current_link_url.clone()));
+                                style_stack.push(link_style.clone().link(dest_url.to_string()));
                             } else {
                                 style_stack.push(resolve("markdown.link", None, "bright_blue"));
                             }
@@ -681,7 +704,7 @@ impl Markdown {
                             // contributes alt text without replacing that destination.
                             let push_link = self.hyperlinks
                                 && images.is_empty()
-                                && current_link_url.is_empty()
+                                && current_link_url.is_none()
                                 && !dest_url.is_empty();
                             if push_link {
                                 style_stack.push(Style::new().link(dest_url.to_string()));
@@ -707,32 +730,32 @@ impl Markdown {
                             if !segments.is_empty() {
                                 finish_line(&mut segments);
                             }
-                            let is_ordered = start_num.is_some();
-                            #[allow(clippy::cast_possible_truncation)]
-                            let start = start_num.unwrap_or(1) as usize;
-                            list_stack.push((is_ordered, start));
+                            let count = *list_lengths.next().expect("one count per parsed list");
+                            let numbering = start_num.map(|first| {
+                                let last = first.saturating_add(count.saturating_sub(1));
+                                (first, last.to_string().len())
+                            });
+                            list_stack.push(numbering);
                         }
                         Tag::Item => {
                             style_stack.push(resolve("markdown.item", None, "none"));
-                            if let Some((is_ordered, num)) = list_stack.last_mut() {
-                                let marker = if *is_ordered {
-                                    let marker = format!("{}{num}. ", " ".repeat(self.list_indent));
-                                    *num = num.saturating_add(1);
-                                    marker
+                            if let Some(numbering) = list_stack.last_mut() {
+                                let (marker, style_name) = if let Some((number, digits)) = numbering
+                                {
+                                    let width = list_indent.saturating_add(*digits);
+                                    let marker = format!("{number:>width$}. ");
+                                    *number = number.saturating_add(1);
+                                    (marker, "markdown.item.number")
                                 } else {
-                                    format!("{}{} ", " ".repeat(self.list_indent), self.bullet_char)
+                                    (
+                                        format!("{:list_indent$}{} ", "", self.bullet_char),
+                                        "markdown.item.bullet",
+                                    )
                                 };
                                 containers.push(MarkdownContainer::Item {
                                     marker,
-                                    marker_style: console.and_then(|console| {
-                                        console
-                                            .try_get_style(if *is_ordered {
-                                                "markdown.item.number"
-                                            } else {
-                                                "markdown.item.bullet"
-                                            })
-                                            .ok()
-                                    }),
+                                    marker_style: console
+                                        .and_then(|console| console.try_get_style(style_name).ok()),
                                     marker_pending: true,
                                     first_paragraph: true,
                                 });
@@ -879,16 +902,18 @@ impl Markdown {
                         }
                         TagEnd::Link if images.is_empty() => {
                             style_stack.pop();
-                            if !self.hyperlinks && !current_link_url.is_empty() {
+                            if let Some(url) = current_link_url.take()
+                                && !self.hyperlinks
+                                && !url.is_empty()
+                            {
                                 let outer_style = combined_style(&style_stack);
                                 segments.push(Segment::new(" (", outer_style.clone()));
                                 segments.push(Segment::new(
-                                    current_link_url.clone(),
+                                    url,
                                     Some(style_stack.current().combine(&link_style)),
                                 ));
                                 segments.push(Segment::new(")", outer_style));
                             }
-                            current_link_url.clear();
                         }
                         TagEnd::Image => {
                             if let Some((start, destination, pushed)) = images.pop() {
@@ -1839,6 +1864,19 @@ mod tests {
                 .iter()
                 .all(|s| s.style.as_ref().is_none_or(|style| style.link.is_none()))
         );
+    }
+
+    #[test]
+    fn linked_image_respects_an_empty_enclosing_destination() {
+        let md = Markdown::new("[![badge](image.png)]() ![next](next.png)");
+        let segments = md.render(0);
+        for (label, url) in [("badge", ""), ("next", "next.png")] {
+            let segment = segments
+                .iter()
+                .find(|segment| segment.text == label)
+                .unwrap();
+            assert_eq!(segment.style.as_ref().unwrap().link.as_deref(), Some(url));
+        }
     }
 
     #[test]

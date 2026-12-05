@@ -190,6 +190,41 @@ fn test_md_ordered_list() {
     assert!(text.contains("3."));
 }
 
+#[test]
+fn ordered_list_aligns_wrapped_items_across_a_digit_boundary() {
+    let source = "9. alpha beta\n10. gamma";
+    let text = render_md_text(source, 11);
+    let rows: Vec<_> = text.lines().map(str::trim_end).collect();
+    assert_eq!(rows, ["   9. alpha", "      beta", "  10. gamma"]);
+}
+
+#[test]
+fn nested_ordered_lists_measure_only_their_own_items() {
+    let source = "8. outer\n\n   99. inside\n   100. nested\n\n9. next";
+    let text = render_md_text(source, 40);
+    let rows: Vec<_> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|row| !row.is_empty())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "  8. outer",
+            "        99. inside",
+            "       100. nested",
+            "  9. next"
+        ]
+    );
+}
+
+#[test]
+fn bounded_lists_reserve_content_space_with_extreme_indent() {
+    let md = Markdown::new("- one\n- two").list_indent(usize::MAX);
+    let text: String = md.render(4).iter().map(|s| s.text.as_ref()).collect();
+    assert_eq!(text.lines().map(str::trim).collect::<String>(), "onetwo");
+}
+
 /// Test: Nested unordered lists increase indentation.
 #[test]
 fn test_md_nested_unordered_list() {
