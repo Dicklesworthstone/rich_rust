@@ -540,11 +540,8 @@ mod tests {
     #[test]
     fn test_windows_terminal_detected() {
         let settings = EnvSettings {
-            no_color: None,
-            force_color: None,
-            colorterm: None,
-            term: None,
             wt_session: Some("1".to_string()),
+            ..make_env(None, None, None)
         };
         assert_eq!(
             detect_color_system_with(&settings, true),
@@ -556,13 +553,7 @@ mod tests {
     #[test]
     fn test_windows_default_truecolor() {
         // Windows without WT_SESSION still defaults to TrueColor
-        let settings = EnvSettings {
-            no_color: None,
-            force_color: None,
-            colorterm: None,
-            term: None,
-            wt_session: None,
-        };
+        let settings = make_env(None, None, None);
         assert_eq!(
             detect_color_system_with(&settings, true),
             Some(ColorSystem::TrueColor)

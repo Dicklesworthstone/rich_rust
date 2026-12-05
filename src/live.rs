@@ -450,7 +450,7 @@ impl Live {
     /// With panic unwinding enabled, a final renderer's panic resumes after
     /// cleanup has been attempted. An aborting panic cannot run cleanup.
     ///
-    /// On Unix, capture readers drain a finite snapshot of pending pipe bytes
+    /// On Unix and Windows, capture readers drain a finite snapshot of pending pipe bytes
     /// after restoring stdout/stderr. Inherited or duplicated pipe writers do
     /// not keep those readers alive; later writes to them can return
     /// [`io::ErrorKind::BrokenPipe`]. The pump processes queued chunks and
@@ -1027,6 +1027,8 @@ struct CaptureReader {
 impl CaptureReader {
     fn pipe() -> io::Result<(Self, os_pipe::PipeWriter)> {
         let (pipe, writer) = os_pipe::pipe()?;
+        #[cfg(windows)]
+        win_pipes_sys::peek_named_pipe(&pipe, None)?;
         #[cfg(unix)]
         let cancellation = {
             rustix::io::ioctl_fionbio(&pipe, true)?;
@@ -1063,6 +1065,8 @@ impl ReaderThread {
         if let Some(mut writer) = self.cancellation.take() {
             let _ = writer.write_all(&[1]);
         }
+        #[cfg(windows)]
+        self.handle.thread().unpark();
     }
 }
 
@@ -1220,25 +1224,55 @@ impl StdioRedirect {
                 cancellation: Some(cancel_writer),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let mut reader = reader.pipe;
             let handle = thread::Builder::new().spawn(move || {
-                let mut buf = [0u8; 8192];
-                while !stop.load(Ordering::Acquire) {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx.send((stream, buf[..n].to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
+                Self::read_captured_pipe(reader.pipe, &tx, &stop, stream);
             })?;
             Ok(ReaderThread { handle })
+        }
+    }
+
+    #[cfg(windows)]
+    fn read_captured_pipe(
+        mut reader: PipeReader,
+        tx: &std::sync::mpsc::Sender<(StdioStream, Vec<u8>)>,
+        stop: &AtomicBool,
+        stream: StdioStream,
+    ) {
+        let mut buf = [0u8; 8192];
+        loop {
+            // Take the final snapshot only after observing restoration. The
+            // read handle belongs exclusively to this worker, so these bytes
+            // cannot disappear between the peek and the synchronous reads.
+            let stopping = stop.load(Ordering::Acquire);
+            let Ok(snapshot) = win_pipes_sys::peek_named_pipe(&reader, None) else {
+                return;
+            };
+            let mut remaining = snapshot.total_bytes_available as usize;
+            while remaining != 0 {
+                let limit = remaining.min(buf.len());
+                match reader.read(&mut buf[..limit]) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        if tx.send((stream, buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                        remaining -= n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+            if stopping {
+                return;
+            }
+            if snapshot.total_bytes_available == 0 {
+                // Anonymous pipes have synchronous handles. Poll an idle
+                // pipe without ever parking in ReadFile waiting for EOF.
+                // unpark() also covers cancellation racing this wait.
+                thread::park_timeout(Duration::from_millis(10));
+            }
         }
     }
 
@@ -2330,7 +2364,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn test_stdio_reader_drains_pending_pipe_bytes_without_writer_eof() {
         let (reader, mut writer) = CaptureReader::pipe().unwrap();
@@ -2361,7 +2394,6 @@ mod tests {
         assert_eq!(drained, pending);
     }
 
-    #[cfg(unix)]
     #[test]
     fn test_stdio_reader_cancels_while_writer_stays_quiet_and_open() {
         let (reader, mut writer) = CaptureReader::pipe().unwrap();
@@ -2420,7 +2452,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn test_stdio_reader_drains_pending_bytes_with_an_open_writer_on_stop() {
         let (reader, mut writer) = CaptureReader::pipe().unwrap();
@@ -2455,10 +2486,10 @@ mod tests {
         assert_eq!(actual, expected.as_bytes());
     }
 
-    #[cfg(unix)]
     #[test]
     fn test_stdio_reader_shutdown_does_not_wait_for_continued_writes() {
         let (reader, mut writer) = CaptureReader::pipe().unwrap();
+        #[cfg(unix)]
         rustix::io::ioctl_fionbio(&writer, true).unwrap();
         let retained_writer = writer.try_clone().unwrap();
         let stop_writing = Arc::new(AtomicBool::new(false));

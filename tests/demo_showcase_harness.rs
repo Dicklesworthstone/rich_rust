@@ -568,10 +568,8 @@ mod tests {
 
     #[test]
     fn test_run_result_success_check() {
-        use std::os::unix::process::ExitStatusExt;
-
         let result = RunResult {
-            status: Some(ExitStatus::from_raw(0)),
+            status: Some(ExitStatus::default()),
             stdout: String::new(),
             stderr: String::new(),
             elapsed: Duration::from_millis(100),

@@ -281,9 +281,11 @@ regressions exercise fragmented lines, interleaved Unicode tails, and invalid
 bytes, while inline pump tests cover per-stream styles and received-tail flushing.
 The proxy output pipeline applies Console color policy to captured ANSI. Raw
 stdio flushes do not notify the pump; explicit proxy flushing supports partial
-output. Unix readers use nonblocking data pipes and explicit cancellation. After
-stdio restoration, each reader drains a single snapshot of its pending kernel
-bytes, then closes its channel sender. The pump waits for all reader senders to
+output. Unix readers use nonblocking data pipes and explicit cancellation.
+Windows readers inspect available bytes with `PeekNamedPipe` before reading.
+When a pipe is idle they park for 10 ms between probes. Stop wakes parked
+readers. After stdio restoration, each reader drains a single snapshot of
+pending kernel bytes and closes its channel sender. The pump waits for all reader senders to
 close, consumes their complete queued prefix, and flushes partial tails. This
 avoids waiting for inherited or duplicated writer EOF and excludes later writes
 from extending shutdown indefinitely. The pump retains capture ownership through
@@ -291,8 +293,8 @@ actual exit, including when a render callback stops its own session. Real-PTY
 regressions check retained writers, a live inherited child, worker retirement,
 subsequent capture, and 1,024 pending lines with Unicode tails while a callback
 is paused. Inline tests cover quiet pipes, pending kernel bytes, continuing
-producers, and late reader messages. Non-Unix reader cancellation remains open
-in `bd-lvdr`; blocked user callbacks or output writers are not time-bounded.
+producers, and late reader messages. User callbacks and output writers can
+still block stop.
 
 Capture startup allocates pipes before changing process streams and starts
 readers before a redirected writer can block. It publishes Console's saved

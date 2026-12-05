@@ -864,21 +864,19 @@ saved handles, and those private copies are not inherited by child processes.
 Captured stdout and stderr are buffered by line, with separate Unicode and ANSI
 state for each stream. Partial reads do not add newlines or mix fragments from
 different streams. Invalid UTF-8 becomes replacement characters within its own
-line, and decoded ANSI follows the Console's color policy. On Unix, stopping
-restores the process descriptors and wakes the capture readers, then each reader
-drains a finite snapshot of the bytes pending in its pipe. The pump processes all reader messages and
-flushes partial lines before releasing capture ownership. Quiet inherited or
+line, and decoded ANSI follows the Console's color policy. On Unix and Windows,
+stopping restores the process streams and wakes the capture readers. Each reader
+drains a finite snapshot of the bytes pending in its pipe. The pump processes
+all reader messages and flushes partial lines before releasing capture ownership. Quiet inherited or
 duplicated writers cannot keep those readers alive. Writes through retained
 pipe handles after shutdown may fail with `BrokenPipe`; they are not redirected
-to the restored terminal. Saved terminal descriptors are closed after each
-capture, including failed startup.
+to the restored terminal.
 
 A stop called from the pump's own render callback returns before that pump
 finishes its pending output. Rendering callbacks and output writers can still
-take arbitrary time; the finite drain is not a wall-clock deadline. The
-non-Unix reader path still depends on writer closure. Flushing a process
-stdout/stderr handle does not send a flush event through its pipe; use a proxy
-writer and its `flush()` method when partial output must be displayed immediately.
+take arbitrary time. Use a proxy writer and its `flush()` method to display
+partial output immediately. A process stdout/stderr flush has no corresponding
+event in the pipe.
 
 The capture pump continues draining both streams after a delivery error and
 attempts both buffered tails. An ordinary `stop` reports its first delivery

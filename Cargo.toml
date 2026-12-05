@@ -81,6 +81,10 @@ rustix = { version = "1.1.6", features = ["event", "fs", "stdio"] }
 # Preserve the platform-specific standard-handle implementation on Windows.
 stdio-override = "0.2.0"
 
+[target.'cfg(windows)'.dependencies]
+# Query anonymous-pipe availability without issuing an uncancellable read.
+win-pipes-sys = "0.1.1"
+
 [dev-dependencies]
 criterion = "0.8"
 serde_json = "1.0"
