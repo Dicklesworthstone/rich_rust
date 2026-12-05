@@ -74,6 +74,102 @@ fn lifecycle_console(buffer: &SharedBuffer) -> Arc<Console> {
         .shared()
 }
 
+// Run process-wide stdio replacement in a private Windows console. The
+// parent enforces a deadline even if Live::stop blocks with writers retained.
+#[cfg(windows)]
+#[test]
+fn windows_live_stop_with_retained_process_writers() {
+    use std::fs::OpenOptions;
+    use std::io::{self, IsTerminal};
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use std::process::Command;
+    use std::time::Instant;
+
+    const CHILD: &str = "RICH_RUST_TEST_WINDOWS_LIVE_STDIO_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows_live_stop_with_retained_process_writers",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TERM", "xterm-256color")
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "Windows Live child exited with {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("Windows Live did not stop with duplicated writers open");
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    // A console process may inherit a CI runner's redirected stdout. Bind
+    // stdout to the new console's screen buffer so Live legitimately captures it.
+    let screen = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONOUT$")
+        .unwrap();
+    let _screen = stdio_override::StdoutOverride::from_io(screen).unwrap();
+    assert!(io::stdout().is_terminal());
+    let stdout_before = io::stdout().as_raw_handle();
+    let stderr_before = io::stderr().as_raw_handle();
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    console.begin_capture();
+    let live = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            auto_refresh: false,
+            transient: true,
+            ..LiveOptions::default()
+        },
+    );
+    live.start(false).unwrap();
+    assert_ne!(io::stdout().as_raw_handle(), stdout_before);
+    assert_ne!(io::stderr().as_raw_handle(), stderr_before);
+    let mut retained_out = os_pipe::dup_stdout().unwrap();
+    let mut retained_err = os_pipe::dup_stderr().unwrap();
+
+    io::stdout()
+        .write_all("OUT first\nOUT second\nOUT tail 界".as_bytes())
+        .unwrap();
+    io::stderr()
+        .write_all("ERR first\nERR second\nERR tail 😀".as_bytes())
+        .unwrap();
+    live.stop().unwrap();
+
+    assert_eq!(io::stdout().as_raw_handle(), stdout_before);
+    assert_eq!(io::stderr().as_raw_handle(), stderr_before);
+    assert!(retained_out.write_all(b"late").is_err());
+    assert!(retained_err.write_all(b"late").is_err());
+    let recorded = console.export_recorded_text(true, false);
+    for (prefix, rows) in [
+        ("OUT ", ["OUT first", "OUT second", "OUT tail 界"]),
+        ("ERR ", ["ERR first", "ERR second", "ERR tail 😀"]),
+    ] {
+        let actual: Vec<_> = recorded
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .collect();
+        assert_eq!(actual, rows, "recorded {recorded:?}");
+    }
+    buffer.clear();
+    console.print_plain("restored Console writer");
+    assert_eq!(buffer.contents(), "restored Console writer\n");
+}
+
 fn lifecycle_options() -> LiveOptions {
     LiveOptions {
         auto_refresh: false,
