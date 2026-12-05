@@ -140,6 +140,8 @@ use crate::renderables::Syntax;
 #[derive(Debug, Clone)]
 pub struct Markdown {
     document: Arc<MarkdownDocument>,
+    /// Base style inherited by Markdown text.
+    style: Style,
     /// Style for H1 headings.
     h1_style: Option<Style>,
     /// Style for H2 headings.
@@ -237,6 +239,7 @@ impl Markdown {
     pub fn new(source: impl Into<String>) -> Self {
         Self {
             document: Arc::new(MarkdownDocument::parse(source.into())),
+            style: Style::default(),
             h1_style: None,
             h2_style: None,
             h3_style: None,
@@ -259,6 +262,15 @@ impl Markdown {
             hyperlinks: true,
             justify: JustifyMethod::Left,
         }
+    }
+
+    /// Set the base style for document text, including headings, inline code,
+    /// and table cells. Element styles and link destinations take precedence.
+    /// Borders, line padding, and fenced syntax highlighting have their own styles.
+    #[must_use]
+    pub fn style(mut self, style: Style) -> Self {
+        self.style = style;
+        self
     }
 
     /// Set the style for H1 headings.
@@ -480,7 +492,7 @@ impl Markdown {
             "underline blue",
         );
         let mut segments = Vec::new();
-        let mut style_stack = StyleStack::default();
+        let mut style_stack = StyleStack::new(self.style.clone());
         let mut list_stack: Vec<(bool, usize)> = Vec::new(); // (is_ordered, item_number)
         let mut containers: Vec<MarkdownContainer> = Vec::new();
         let mut in_code_block = false;
@@ -668,7 +680,8 @@ impl Markdown {
                             // A linked badge opens its enclosing page. Nested markup
                             // contributes alt text without replacing that destination.
                             let push_link = self.hyperlinks
-                                && style_stack.current().link.is_none()
+                                && images.is_empty()
+                                && current_link_url.is_empty()
                                 && !dest_url.is_empty();
                             if push_link {
                                 style_stack.push(Style::new().link(dest_url.to_string()));

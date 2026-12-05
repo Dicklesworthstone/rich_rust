@@ -1621,6 +1621,46 @@ fn test_md_blockquote_with_content() {
 // =============================================================================
 
 #[test]
+fn document_style_composes_with_themed_elements_and_local_destinations() {
+    let console = Console::builder().width(30).build();
+    let base = Style::parse("overline yellow on red")
+        .unwrap()
+        .link("https://document");
+    let md = Markdown::new(
+        "plain **strong**\n\n> [label](https://page) ![icon](image.png)\n\n| Header |\n| --- |\n| value |",
+    )
+    .style(base.clone())
+    .strong_style(Style::parse("bold green").unwrap());
+
+    for segments in [
+        md.render(30),
+        Renderable::render(&md, &console, &console.options()),
+    ] {
+        let style = |word: &str| {
+            segments
+                .iter()
+                .find(|s| s.text.contains(word))
+                .unwrap()
+                .style
+                .as_ref()
+                .unwrap()
+        };
+        for word in ["plain", "strong", "label", "icon", "Header", "value"] {
+            assert_eq!(style(word).bgcolor, base.bgcolor, "{word}");
+            assert!(
+                style(word).attributes.contains(Attributes::OVERLINE),
+                "{word}"
+            );
+        }
+        assert_eq!(style("strong").color, Style::parse("green").unwrap().color);
+        assert!(style("strong").attributes.contains(Attributes::BOLD));
+        assert_eq!(style("label").link.as_deref(), Some("https://page"));
+        assert_eq!(style("icon").link.as_deref(), Some("image.png"));
+        assert_eq!(style("value").link, base.link);
+    }
+}
+
+#[test]
 fn console_theme_composes_paragraph_inline_and_link_styles() {
     use rich_rust::theme::Theme;
 
