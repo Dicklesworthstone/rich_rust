@@ -54,6 +54,12 @@ Enter-default hints with styled or literal labels, all three default modes, and
 retry output. They exercise the Rust input/printing API without altering Python
 fixture expectations.
 
+`pager_preserves_console_output_stream_in_pipelines` runs isolated subprocesses
+with independently captured stdout and stderr. A successful test pager transforms
+its input, proving that the external-child path ran; failed pagers must replay
+the original raw and formatted documents on the same console stream. These are
+Rust process-routing regressions, with no Python fixture changes.
+
 `wrap_does_not_charge_skipped_whitespace_to_the_next_line` in `src/text.rs`
 records six independently executed Python Rich 13.9.4 wrapping expectations.
 The related public Text tests exercise expanded tabs, styled Unicode, hyperlinks,

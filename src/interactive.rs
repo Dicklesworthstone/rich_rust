@@ -1094,6 +1094,7 @@ fn finish_password_line(
 /// Pager support with a deterministic fallback when a pager isn't available.
 ///
 /// On a terminal, this pipes content through `$PAGER` (or a platform default).
+/// The pager uses the console's standard output or standard error destination.
 /// For other writers or if the pager fails, the console receives the complete
 /// original text, including its whitespace and line endings.
 #[derive(Debug, Clone)]
@@ -1142,7 +1143,7 @@ impl Pager {
     pub fn show(&self, console: &Console, content: &str) -> io::Result<()> {
         if console.is_terminal() && !console.is_capturing_prints() {
             let (command, args) = self.resolve_command();
-            if spawn_pager(&command, &args, content).is_ok() {
+            if spawn_pager(console, &command, &args, content).is_ok() {
                 return Ok(());
             }
         }
@@ -1166,7 +1167,8 @@ impl Pager {
         }
         if console.is_terminal() && !console.is_capturing_prints() {
             let (command, args) = self.resolve_command();
-            if spawn_pager(&command, &args, &console.encode_to_string(&segments)).is_ok() {
+            let content = console.encode_to_string(&segments);
+            if spawn_pager(console, &command, &args, &content).is_ok() {
                 return Ok(());
             }
         }
@@ -1202,11 +1204,19 @@ impl Pager {
     }
 }
 
-fn spawn_pager(command: &str, args: &[String], content: &str) -> io::Result<()> {
+fn spawn_pager(console: &Console, command: &str, args: &[String], content: &str) -> io::Result<()> {
+    // A diagnostic console must keep the pager's displayed document off
+    // stdout, which may carry machine-readable application output. Duplicate
+    // the handle without changing the parent's process-wide descriptors.
+    let output = if console.writes_to_stderr() {
+        Stdio::from(os_pipe::dup_stderr()?)
+    } else {
+        Stdio::inherit()
+    };
     let mut child = Command::new(command)
         .args(args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
+        .stdout(output)
         .stderr(Stdio::inherit())
         .spawn()?;
 

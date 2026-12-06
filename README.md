@@ -1111,6 +1111,11 @@ let paged = Pager::new().allow_color(false).page(&console, |c| {
 paged.expect("could not display the report");
 ```
 
+Pagers follow the console's output stream. With `.stderr(true)`, both the
+external pager and its fallback keep the report on stderr, leaving stdout
+available for application data. A failed pager replays the original report;
+a successful early quit finishes without replaying it.
+
 ### Text, HTML and SVG export
 
 Export terminal output to shareable files:

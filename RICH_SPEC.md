@@ -1275,6 +1275,12 @@ ends the current run, receives the per-call layout options, and supplies its
 own segments and line endings. Cropping and base style apply to the assembled
 output, which passes through the hooks and writer once.
 
+`Pager::show` and `Pager::page` preserve a standard-stream console's destination
+when launching the external pager. A stderr console duplicates that output handle
+for the child's stdout without replacing the parent's descriptors. Failed pager
+startup or exit falls back through the console writer; successful early dismissal
+does not replay the document. Scoped capture continues to bypass the pager.
+
 ## 8. Box Characters
 
 > Source: `rich/box.py` (474 lines)

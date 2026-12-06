@@ -1434,6 +1434,75 @@ fn test_pager_allow_color() {
     let _ = pager2;
 }
 
+#[cfg(unix)]
+#[test]
+fn pager_preserves_console_output_stream_in_pipelines() {
+    use std::io::Write;
+    use std::process::Command;
+
+    const MODE: &str = "RICH_RUST_TEST_PAGER_OUTPUT_STREAM";
+    if let Ok(mode) = std::env::var(MODE) {
+        let console = Console::builder()
+            .stderr(mode.starts_with("stderr"))
+            .force_terminal(true)
+            .no_color()
+            .highlight(false)
+            .width(40)
+            .build();
+        // Transform the input so success cannot be confused with fallback.
+        let pager = Pager::new().command(if mode.ends_with("failure") {
+            "false"
+        } else {
+            "sed s/PAGER/PAGED/g"
+        });
+        io::stdout().write_all(b"DATA_BEGIN\n").unwrap();
+        pager.show(&console, "PAGER_RAW 界\t\n\n").unwrap();
+        pager
+            .page(&console, |console| {
+                console.print("[bold]PAGER_FORMATTED[/]");
+                console.bell();
+            })
+            .unwrap();
+        io::stdout().write_all(b"DATA_END\n").unwrap();
+        return;
+    }
+
+    for mode in ["stdout", "stderr", "stdout_failure", "stderr_failure"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pager_preserves_console_output_stream_in_pipelines",
+                "--nocapture",
+            ])
+            .env(MODE, mode)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{mode}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let data = stdout
+            .split_once("DATA_BEGIN\n")
+            .unwrap()
+            .1
+            .split_once("DATA_END\n")
+            .unwrap()
+            .0;
+        let prefix = if mode.ends_with("failure") {
+            "PAGER"
+        } else {
+            "PAGED"
+        };
+        let expected = format!("{prefix}_RAW 界\t\n\n{prefix}_FORMATTED\n");
+        if mode.starts_with("stderr") {
+            assert_eq!(data, "", "pager contaminated stdout in {mode}");
+            assert_eq!(stderr, expected, "{mode}");
+        } else {
+            assert_eq!(data, expected, "{mode}");
+            assert_eq!(stderr, "", "{mode}");
+        }
+    }
+}
+
 // =============================================================================
 // Status Display
 // =============================================================================

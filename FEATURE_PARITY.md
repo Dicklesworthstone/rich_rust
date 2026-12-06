@@ -246,7 +246,10 @@ These limits do not bound execution or allocation inside a user's Debug formatte
 
 The pager waits for the child to exit, accepts a successful early quit, and
 replays the original text through the console after a failed exit. Its fallback
-preserves line endings and reports writer errors.
+preserves line endings and reports writer errors. Both raw and captured-document
+paging direct the child to the Console's standard stream: stderr consoles keep
+reports out of piped stdout. A subprocess regression verifies actual transformed
+pager output and failed-child fallback independently on stdout and stderr.
 
 JSON formatting uses an explicit traversal stack instead of replacing deep
 containers with `[...]` or `{...}`. The `serde_json` `preserve_order` feature keeps
