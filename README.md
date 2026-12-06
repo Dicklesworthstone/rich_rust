@@ -915,9 +915,24 @@ if let Some(body) = layout.get_mut("body") {
 console.print_renderable(&layout);
 ```
 
+Named panes can be reconfigured in place, preserving their content and subtrees:
+
+```rust
+layout["header"].set_size(Some(2));
+layout["left"].set_visible(false);
+layout["right"].set_ratio(3);
+layout["right"].set_minimum_size(20);
+layout["header"].set_size(None); // Restore flexible sizing.
+console.print_renderable(&layout);
+```
+
+Hidden panes remain accessible by name. `is_visible()` reports the pane's own
+flag, and showing it again restores its content and children. Ratios and minimum
+sizes clamp zero to one; infeasible minimums are clipped to the available region.
+
 On the alternate screen, `layout.refresh_screen(&console, "right")?` redraws
 the named pane after a content update. Redraw the full layout when the terminal
-size or split geometry changes.
+size, visibility, or split constraints change.
 
 ### Prompts and Password Input
 

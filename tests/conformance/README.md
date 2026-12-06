@@ -22,6 +22,11 @@ reference cases use [Python Rich 13.9.4, commit `43d3b047`](https://github.com/T
   count for side-by-side placement; `equal_width(true).expand(true)` spacing
   retains the established Rust behavior.
 
+Layout runtime-mutation regressions in `src/renderables/layout.rs` exercise named
+panes, hide/show reflow, fixed/flexible sizing, minimums, ratios, nested subtrees,
+styles, links, and skipped hidden callbacks. These specify the public Rust API;
+the existing Python allocation fixtures and expected output remain unchanged.
+
 Tree measurement regressions in `src/renderables/tree.rs` exercise borrowed
 labels, visible guide/icon widths, hidden nodes, and measurement without rendering.
 `test_measured_trees_pack_automatically_in_columns_and_reflow` checks narrow

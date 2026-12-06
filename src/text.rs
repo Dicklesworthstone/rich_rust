@@ -669,7 +669,7 @@ impl Text {
         let mut ranges = Vec::new();
         for (range, part) in parts {
             let mut line = self.blank_copy();
-            line.plain = part.to_owned();
+            part.clone_into(&mut line.plain);
             line.length = range.len();
             if !self.spans.is_empty() && !part.is_empty() {
                 ranges.push((range.start, range.end, lines.len()));

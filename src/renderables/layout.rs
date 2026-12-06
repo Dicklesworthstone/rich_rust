@@ -104,29 +104,74 @@ impl Layout {
     /// Set fixed size (width or height, depending on splitter).
     #[must_use]
     pub fn size(mut self, size: usize) -> Self {
-        self.size = Some(size);
+        self.set_size(Some(size));
         self
+    }
+
+    /// Change a pane's fixed size without replacing its content or children.
+    ///
+    /// The size is a width in a row split and a height in a column split.
+    /// `None` restores flexible allocation using the ratio and minimum size.
+    /// A fixed size still respects the minimum when space permits. Redraw the
+    /// full layout after changing its geometry.
+    pub fn set_size(&mut self, size: Option<usize>) {
+        self.size = size;
     }
 
     /// Set minimum size.
     #[must_use]
     pub fn minimum_size(mut self, minimum_size: usize) -> Self {
-        self.minimum_size = minimum_size.max(1);
+        self.set_minimum_size(minimum_size);
         self
+    }
+
+    /// Change a pane's minimum size, clamping zero to one cell.
+    ///
+    /// Minimums are clipped when the available region is too small to satisfy
+    /// them. Redraw the full layout after changing this constraint.
+    pub fn set_minimum_size(&mut self, minimum_size: usize) {
+        self.minimum_size = minimum_size.max(1);
     }
 
     /// Set flex ratio.
     #[must_use]
     pub fn ratio(mut self, ratio: usize) -> Self {
-        self.ratio = ratio.max(1);
+        self.set_ratio(ratio);
         self
+    }
+
+    /// Change a pane's flexible allocation ratio, clamping zero to one.
+    ///
+    /// A fixed size takes precedence until cleared with `set_size(None)`.
+    /// Redraw the full layout after changing this constraint.
+    pub fn set_ratio(&mut self, ratio: usize) {
+        self.ratio = ratio.max(1);
     }
 
     /// Set visibility.
     #[must_use]
     pub fn visible(mut self, visible: bool) -> Self {
-        self.visible = visible;
+        self.set_visible(visible);
         self
+    }
+
+    /// Show or hide a pane while retaining its content and children.
+    ///
+    /// Hidden panes remain accessible by name, do not render their content,
+    /// and leave their space available to visible siblings. Redraw the full
+    /// layout after a visibility change; `refresh_screen` only repaints a
+    /// named region and cannot move its siblings.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    /// Return this pane's visibility flag.
+    ///
+    /// A visible pane can still be hidden by an ancestor or receive an empty
+    /// region when its parent has insufficient space.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.visible
     }
 
     /// Set the layout renderable.
@@ -826,6 +871,141 @@ mod tests {
 
         let visible = layout.visible_children();
         assert!(visible.is_empty());
+    }
+
+    #[test]
+    fn named_panes_reconfigure_without_replacing_content() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use crate::style::Style;
+
+        struct CountedText {
+            text: Text,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Renderable for CountedText {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Renderable::render(&self.text, console, options)
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let style = Style::new().bold().link("https://example.com/pane");
+        let mut layout = Layout::new();
+        layout.split_row(vec![
+            Layout::from_renderable(Text::styled("L".repeat(12), style.clone()))
+                .name("left")
+                .ratio(1),
+            Layout::from_renderable(CountedText {
+                text: Text::new("R".repeat(12)),
+                calls: Arc::clone(&calls),
+            })
+            .name("right")
+            .ratio(2),
+        ]);
+        let console = Console::builder().width(12).height(1).build();
+        let render = |layout: &Layout| -> String {
+            layout
+                .render(&console, &console.options())
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect()
+        };
+
+        assert_eq!(render(&layout), "LLLLRRRRRRRR");
+        layout["left"].set_size(Some(3));
+        layout["left"].set_ratio(3);
+        assert_eq!(render(&layout), "LLLRRRRRRRRR");
+
+        layout["right"].set_visible(false);
+        let rendered_before_hide = calls.load(Ordering::SeqCst);
+        assert_eq!(render(&layout), "LLL         ");
+        layout["left"].set_size(None);
+        assert_eq!(render(&layout), "LLLLLLLLLLLL");
+        assert_eq!(calls.load(Ordering::SeqCst), rendered_before_hide);
+        assert!(!layout["right"].is_visible());
+
+        layout["right"].set_visible(true);
+        assert_eq!(render(&layout), "LLLLLLLRRRRR");
+        layout["right"].set_minimum_size(8);
+        assert_eq!(render(&layout), "LLLLRRRRRRRR");
+
+        layout["left"].set_ratio(0);
+        layout["right"].set_minimum_size(0);
+        assert_eq!(render(&layout), "LLLLRRRRRRRR");
+        assert!(layout["right"].is_visible());
+        let segments = layout.render(&console, &console.options());
+        let left = segments
+            .iter()
+            .find(|segment| segment.text == "LLLL")
+            .expect("left content survives constraint and visibility changes");
+        assert_eq!(left.style.as_ref(), Some(&style));
+    }
+
+    #[test]
+    fn nested_panes_reflow_after_visibility_and_constraint_changes() {
+        let mut body = Layout::new().name("body");
+        body.split_row(vec![
+            Layout::from_renderable(Text::new("L".repeat(80))).name("left"),
+            Layout::from_renderable(Text::new("R".repeat(80))).name("right"),
+        ]);
+        let mut layout = Layout::new();
+        layout.split_column(vec![
+            Layout::from_renderable(Text::new("H".repeat(80)))
+                .name("header")
+                .size(1),
+            body,
+        ]);
+        let console = Console::builder().width(8).height(3).build();
+        let render = |layout: &Layout, width: usize, height: usize| -> String {
+            layout
+                .render(
+                    &console,
+                    &console.options().update_dimensions(width, height),
+                )
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect()
+        };
+
+        assert_eq!(render(&layout, 8, 3), "HHHHHHHH\nLLLLRRRR\nLLLLRRRR");
+        layout["header"].set_size(Some(2));
+        assert_eq!(render(&layout, 8, 3), "HHHHHHHH\nHHHHHHHH\nLLLLRRRR");
+
+        layout["header"].set_visible(false);
+        layout["right"].set_visible(false);
+        assert_eq!(render(&layout, 8, 3), "LLLLLLLL\nLLLLLLLL\nLLLLLLLL");
+        layout["right"].update(Text::new("N".repeat(80)));
+        layout["right"].set_visible(true);
+        layout["right"].set_minimum_size(6);
+        assert_eq!(render(&layout, 8, 3), "LLNNNNNN\nLLNNNNNN\nLLNNNNNN");
+
+        layout["header"].set_visible(true);
+        layout["body"].set_visible(false);
+        assert_eq!(render(&layout, 8, 3), "HHHHHHHH\nHHHHHHHH\n        ");
+        assert!(layout["right"].is_visible());
+        layout["body"].set_visible(true);
+        layout["header"].set_size(None);
+        layout["header"].set_ratio(2);
+        assert_eq!(render(&layout, 8, 3), "HHHHHHHH\nHHHHHHHH\nLLNNNNNN");
+
+        layout["header"].set_minimum_size(usize::MAX);
+        layout["body"].set_ratio(usize::MAX);
+        assert_eq!(render(&layout, 1, 1), "H");
+        assert_eq!(render(&layout, 8, 0), "");
+
+        layout["header"].set_minimum_size(1);
+        layout["body"].set_ratio(1);
+        assert_eq!(render(&layout, 8, 3), "HHHHHHHH\nHHHHHHHH\nLLNNNNNN");
     }
 
     // =========================================================================

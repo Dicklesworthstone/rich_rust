@@ -2968,15 +2968,14 @@ mod tests {
         assert_eq!(rows("A\nB\nC", &options.update_height(10)), ["A\n", "B\n"]);
         assert_eq!(rows("A\n", &options), ["A\n"]);
         assert_eq!(rows("A\n", &options.update_height(2)), ["A\n", "    \n"]);
-        assert!(rows("A", &options.update_height(0)).is_empty());
+        assert_eq!(rows("A", &options.update_height(0)), Vec::<String>::new());
         let zero_width = options.update_width(0);
-        assert!(rows("A\nB", &zero_width).is_empty());
+        assert_eq!(rows("A\nB", &zero_width), Vec::<String>::new());
         assert_eq!(rows("A\nB", &zero_width.update_height(2)), ["\n", "\n"]);
         let empty = crate::renderables::Group::new();
-        assert!(
-            console
-                .render_lines(&empty, &options, None, true, false)
-                .is_empty()
+        assert_eq!(
+            console.render_lines(&empty, &options, None, true, false),
+            Vec::<Vec<Segment<'_>>>::new()
         );
     }
 

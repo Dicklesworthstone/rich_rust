@@ -254,6 +254,15 @@ backgrounds, collapsed markers, and fixed guide alphabets.
 
 ## Live / Layout / Logging
 
+Layout panes support runtime `set_size`, `set_minimum_size`, `set_ratio`, and
+`set_visible` updates through named mutable lookup. `set_size(None)` restores
+flexible sizing; `is_visible` reports the pane's own flag. Hidden subtrees retain
+their content and remain addressable without invoking hidden renderers.
+`named_panes_reconfigure_without_replacing_content` and
+`nested_panes_reflow_after_visibility_and_constraint_changes` exercise reflow,
+restored content/styles/links, nested visibility, clamping, and extreme sizes.
+Geometry changes require a full layout redraw before using named-pane refresh.
+
 | Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs`, `src/console.rs` | Clones share public-handle ownership; only the last handle stops its registration. Nested displays can stop out of order while the original driver retains terminal settings until the last display finishes. Render factories run outside the writer lock; static renderables use unlocked Arc snapshots, and replaced content/factory captures are dropped outside their locks. Immediate static updates reject obsolete prepared content; deferred updates preserve in-flight snapshots. Failed startup rolls back its registration while preserving callback-started children or replacements. Explicit stop propagates I/O errors while attempting all cleanup controls under the writer lock. A shared Console serializes initialization, restores stdio before replacement startup, and publishes workers only while registrations remain active. User rendering and thread joins occur outside lifecycle locks; failed obsolete starts reconcile the worker for surviving displays. Process-wide capture has one exclusive owner: conflicting roots receive WouldBlock before terminal changes, while nested displays share capture. Ten real-PTY scenarios cover stream combinations, late-created Consoles, retries, nested retirement, failed setup, and callback stop/restart. Redirection remains interactive-terminal-only. |

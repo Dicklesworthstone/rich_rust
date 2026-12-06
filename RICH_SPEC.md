@@ -4167,7 +4167,28 @@ The alternate screen must be active on this console. A screen switch or resize
 during preparation invalidates the update. After a change to split geometry or
 terminal dimensions, repaint the full layout so all panes move together.
 
-### 17.12 Update Content
+### 17.12 Update Content and Pane Constraints
+
+The Rust API supports changing existing named panes without replacing their
+renderables or child layouts:
+
+```rust
+layout["side"].set_size(Some(24));
+layout["side"].set_minimum_size(8);
+layout["body"].set_ratio(3);
+layout["side"].set_visible(false);
+layout["side"].set_visible(true);
+layout["side"].set_size(None);
+```
+
+`set_size(None)` restores flexible allocation. Fixed sizes take precedence over
+ratios and respect minimums when space permits; zero ratios and minimums clamp
+to one. Infeasible minimums are clipped to the available region. Hidden panes
+retain their content and children, remain accessible through named lookup, and
+do not invoke their content renderers. Visible siblings reflow into the available
+space. `is_visible()` returns the pane's own flag, which does not imply that an
+ancestor is visible or that the pane receives a nonempty region. Redraw the full
+layout after changing visibility or constraints so every affected pane moves.
 
 ```rust
 impl Layout {
