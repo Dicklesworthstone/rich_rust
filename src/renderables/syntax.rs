@@ -492,7 +492,9 @@ impl Syntax {
                     .and_then(|ext| set.find_syntax_by_token(&Self::extension_to_language(ext)))
             })
             .or_else(|| {
-                code.lines()
+                code.strip_prefix('\u{feff}')
+                    .unwrap_or(code)
+                    .split(['\n', '\r'])
                     .next()
                     .and_then(|line| set.find_syntax_by_first_line(line))
             })
@@ -901,12 +903,7 @@ impl Syntax {
         text.no_wrap = self.word_wrap.unwrap_or(0) == 0;
         text.tab_size = self.tab_size;
 
-        let code = code.strip_prefix('\u{feff}').unwrap_or(code);
-        let code = if code.contains('\r') {
-            Cow::Owned(code.replace("\r\n", "\n").replace('\r', "\n"))
-        } else {
-            Cow::Borrowed(code)
-        };
+        let code = normalized_source(code);
         for (index, line) in code
             .split_inclusive('\n')
             .chain(code.is_empty().then_some(""))
@@ -966,11 +963,10 @@ impl Syntax {
         use_python_rich_theme: bool,
     ) -> Vec<Segment<'static>> {
         let mut segments: Vec<Segment<'static>> = Vec::new();
-        let code = if self.dedent {
-            Cow::Owned(dedent_code(&self.code))
-        } else {
-            Cow::Borrowed(self.code.as_str())
-        };
+        let mut code = normalized_source(&self.code);
+        if self.dedent {
+            code = Cow::Owned(dedent_code(&code));
+        }
 
         // Background used for padding/fill and for styling indent guides.
         let bg = self.theme_background(theme, use_python_rich_theme);
@@ -1007,7 +1003,7 @@ impl Syntax {
                 })
                 .collect()
         };
-        let line_prefix_width = self.gutter_width();
+        let line_prefix_width = self.gutter_width(&code);
         let line_num_width = line_prefix_width.saturating_sub(3);
         let ansi_theme = self.ansi_theme().is_some();
         let number_style = self.line_number_style.clone().unwrap_or_else(|| {
@@ -1087,16 +1083,15 @@ impl Syntax {
             }
             let line_num = self.start_line.saturating_add(idx);
 
-            let normalized = line.replace("\r\n", "\n");
-            let had_newline = normalized.ends_with('\n');
+            let had_newline = line.ends_with('\n');
             if idx < source_lines.start {
                 // Multiline tokens may begin before the visible excerpt.
-                tokenize(&normalized, None);
+                tokenize(line, None);
                 continue;
             }
 
             let mut line_text = Text::new("");
-            tokenize(&normalized, Some(&mut line_text));
+            tokenize(line, Some(&mut line_text));
             let source_indent = line_text
                 .plain()
                 .bytes()
@@ -1641,16 +1636,16 @@ impl Syntax {
         self.code.clone()
     }
 
-    fn gutter_width(&self) -> usize {
+    fn gutter_width(&self, code: &str) -> usize {
         if !self.line_numbers {
             return 0;
         }
         // Dedenting drops a final whitespace-only line without a newline.
         // A selected excerpt explicitly retains the resulting trailing blank.
         let source = if self.dedent {
-            self.code.trim_end_matches([' ', '\t'])
+            code.trim_end_matches([' ', '\t'])
         } else {
-            &self.code
+            code
         };
         let trailing_blank =
             self.source_lines.is_some() && (source.is_empty() || source.ends_with('\n'));
@@ -1667,12 +1662,12 @@ impl Syntax {
 
 impl RichMeasure for Syntax {
     fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
-        let gutter = self.gutter_width();
+        let code = normalized_source(&self.code);
+        let gutter = self.gutter_width(&code);
         let code_width = self.code_width.unwrap_or_else(|| {
-            let prefix = self.dedent.then(|| common_indent(&self.code));
+            let prefix = self.dedent.then(|| common_indent(&code));
             let range = self.source_lines.clone().unwrap_or(0..usize::MAX);
-            let natural = self
-                .code
+            let natural = code
                 .lines()
                 .take(range.end)
                 .skip(range.start)
@@ -1904,6 +1899,23 @@ fn source_line_range(lines: impl RangeBounds<usize>) -> Range<usize> {
     start..end
 }
 
+// Pygments removes a leading BOM and normalizes CRLF and lone CR before
+// lexing. Measurement and rendering must use the same physical line numbers.
+fn normalized_source(code: &str) -> Cow<'_, str> {
+    let code = code.strip_prefix('\u{feff}').unwrap_or(code);
+    if !code.contains('\r') {
+        return Cow::Borrowed(code);
+    }
+    let mut normalized = String::with_capacity(code.len());
+    let mut parts = code.split('\r');
+    normalized.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        normalized.push('\n');
+        normalized.push_str(part.strip_prefix('\n').unwrap_or(part));
+    }
+    Cow::Owned(normalized)
+}
+
 fn common_indent(code: &str) -> &str {
     let mut common_indent: Option<&str> = None;
     for line in code.lines() {
@@ -1944,11 +1956,6 @@ fn dedent_code(code: &str) -> String {
     let mut out = String::with_capacity(code.len());
     for line in LinesWithEndings::from(code) {
         let body = line.strip_suffix('\n').unwrap_or(line);
-        let body = if line.ends_with('\n') {
-            body.strip_suffix('\r').unwrap_or(body)
-        } else {
-            body
-        };
         out.push_str(strip_indent(body, prefix));
         if line.ends_with('\n') {
             out.push('\n');

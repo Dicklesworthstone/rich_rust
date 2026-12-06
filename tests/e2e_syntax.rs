@@ -1642,6 +1642,69 @@ fn dedented_tabbed_code_keeps_alignment_inside_resized_panels() {
 // CRLF Handling
 // =============================================================================
 
+#[test]
+fn mixed_source_line_endings_preserve_excerpt_geometry_and_lexer_state() {
+    use rich_rust::measure::RichMeasure;
+
+    let input = "\u{feff}  /* start\r    middle\r\n  end */\n  let x = 3;\r";
+    let canonical = "  /* start\n    middle\n  end */\n  let x = 3;\n";
+    let console = Console::builder().width(30).height(6).build();
+    for theme in ["python-rich-default", "ansi_dark", "InspiredGitHub"] {
+        let make = |code| {
+            Syntax::new(code, "rust")
+                .theme(theme)
+                .dedent(true)
+                .line_range(2..=5)
+                .line_numbers(true)
+                .start_line(8)
+                .highlight_lines([9])
+                .stylize_range(Style::new().link("https://example.org"), (2, 2)..(2, 8))
+        };
+        let snippet = make(input);
+        let reference = make(canonical);
+        assert_eq!(snippet.plain_text(), input);
+        assert_eq!(
+            snippet.rich_measure(&console, &console.options()),
+            reference.rich_measure(&console, &console.options())
+        );
+        assert_eq!(
+            snippet.rich_measure(&console, &console.options()).maximum,
+            15
+        );
+        let snippet = snippet.word_wrap(Some(8));
+        let reference = reference.word_wrap(Some(8));
+        for width in [None, Some(10), Some(25)] {
+            let segments = snippet.render(width).unwrap();
+            assert_eq!(
+                segments,
+                reference.render(width).unwrap(),
+                "{theme} {width:?}"
+            );
+            assert!(
+                segments
+                    .iter()
+                    .all(|s| !s.text.contains(['\r', '\u{feff}']))
+            );
+        }
+        assert_eq!(
+            render_syntax_to_text(&snippet),
+            render_syntax_to_text(&reference)
+        );
+    }
+}
+
+#[test]
+fn extensionless_bom_shebang_selects_the_same_grammar_as_lf_input() {
+    let source = "\u{feff}#!/usr/bin/env python3\rdef f():\r    return 12";
+    let detected = Syntax::from_source_path(source, "tool");
+    let explicit = Syntax::new("#!/usr/bin/env python3\ndef f():\n    return 12", "python");
+    assert_eq!(
+        detected.render(None).unwrap(),
+        explicit.render(None).unwrap()
+    );
+    assert_eq!(detected.plain_text(), source);
+}
+
 /// Test: Windows line endings (CRLF) are handled correctly.
 #[test]
 fn test_crlf_handling() {
