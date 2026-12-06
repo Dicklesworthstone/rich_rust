@@ -1128,6 +1128,13 @@ let syntax = Syntax::new(code, "rust")
 console.print_renderable(&syntax);
 ```
 
+The default non-Rust palette follows the lexer's scopes: quoted operators stay
+strings, comments retain their classification across excerpts, and embedded
+expressions and escapes receive their own styles. Plain-text fallbacks retain
+literal punctuation without guessing code tokens. Markdown code uses the same
+path, and highlighting Markdown source preserves bold and italic emphasis.
+Explicit RGB/custom themes retain their native colors and attributes.
+
 Choose `.theme("ansi_dark")` or `.theme("ansi_light")` to use the terminal's
 native standard/bright colors with a transparent background. Comments are dim,
 unclassified text keeps the terminal's foreground, and unpadded rows retain their

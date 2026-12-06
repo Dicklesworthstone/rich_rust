@@ -111,18 +111,22 @@ static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 const PYTHON_RICH_THEME: &str = "python-rich-default";
 const PYTHON_RICH_FALLBACK_THEME: &str = "base16-ocean.dark";
 
-static ANSI_DARK_THEME: LazyLock<AnsiSyntaxTheme> = LazyLock::new(|| AnsiSyntaxTheme::new(true));
-static ANSI_LIGHT_THEME: LazyLock<AnsiSyntaxTheme> = LazyLock::new(|| AnsiSyntaxTheme::new(false));
+static ANSI_DARK_THEME: LazyLock<ScopeSyntaxTheme> = LazyLock::new(|| ScopeSyntaxTheme::ansi(true));
+static ANSI_LIGHT_THEME: LazyLock<ScopeSyntaxTheme> =
+    LazyLock::new(|| ScopeSyntaxTheme::ansi(false));
+static PYTHON_RICH_SCOPE_THEME: LazyLock<ScopeSyntaxTheme> =
+    LazyLock::new(ScopeSyntaxTheme::python_rich);
 
-/// Rich's terminal-native palettes mapped to Syntect lexical scope families.
-/// Keeping the styles separate from RGB themes preserves absent foregrounds,
-/// dim comments, and the terminal's own standard/bright color definitions.
-struct AnsiSyntaxTheme {
+/// Palettes mapped to lexical scopes rather than another theme's RGB colors
+/// or the spelling of individual tokens. String contents, comments and plain
+/// text must retain their lexical identity even when they resemble operators.
+struct ScopeSyntaxTheme {
+    default_style: Style,
     styles: Vec<(ScopeSelectors, Style)>,
 }
 
-impl AnsiSyntaxTheme {
-    fn new(dark: bool) -> Self {
+impl ScopeSyntaxTheme {
+    fn ansi(dark: bool) -> Self {
         let brightness = u8::from(dark) * 8;
         let color = |index: u8| Style::new().color(Color::from_ansi(index + brightness));
         let styles = [
@@ -134,7 +138,10 @@ impl AnsiSyntaxTheme {
             ("comment.line.preprocessor, meta.preprocessor", color(6)),
             ("keyword, storage", color(4)),
             ("keyword.operator", Style::new()),
-            ("keyword.operator.word, keyword.operator.logical.python", color(5)),
+            (
+                "keyword.operator.word, keyword.operator.logical.python",
+                color(5),
+            ),
             ("storage.type, support.type, entity.name.type", color(6)),
             (
                 "storage.type.function, storage.type.class, storage.type.struct, storage.type.enum, storage.type.trait",
@@ -142,8 +149,14 @@ impl AnsiSyntaxTheme {
             ),
             ("support.function, support.constant", color(6)),
             ("entity.name.function", color(2)),
-            ("entity.name.namespace, entity.name.module", color(6).underline()),
-            ("entity.name.class, entity.name.type.class", color(2).underline()),
+            (
+                "entity.name.namespace, entity.name.module",
+                color(6).underline(),
+            ),
+            (
+                "entity.name.class, entity.name.type.class",
+                color(2).underline(),
+            ),
             ("entity.name.exception", color(6)),
             (
                 "entity.name.function.decorator, entity.name.tag.decorator, meta.function.decorator",
@@ -153,10 +166,7 @@ impl AnsiSyntaxTheme {
             ("variable.parameter", Style::new()),
             ("variable.other.member", color(6)),
             ("constant.language", color(4)),
-            (
-                "entity.name.tag",
-                Style::new().color(Color::from_ansi(12)),
-            ),
+            ("entity.name.tag", Style::new().color(Color::from_ansi(12))),
             (
                 // Syntect classifies Python docstrings as documentation
                 // comments; Rich's Python lexer keeps them in String.Doc.
@@ -164,10 +174,7 @@ impl AnsiSyntaxTheme {
                 Style::new().color(Color::from_ansi(3)),
             ),
             ("constant.numeric", color(4)),
-            (
-                "markup.deleted",
-                Style::new().color(Color::from_ansi(9)),
-            ),
+            ("markup.deleted", Style::new().color(Color::from_ansi(9))),
             ("markup.inserted", color(2)),
             ("markup.heading", Style::new().bold()),
             ("markup.heading.2", color(5).bold()),
@@ -176,16 +183,75 @@ impl AnsiSyntaxTheme {
                 "invalid",
                 Style::new().color(Color::from_ansi(1)).underline(),
             ),
-        ]
-        .into_iter()
-        .map(|(selector, style)| {
-            (
-                selector.parse().expect("valid built-in ANSI scope selector"),
-                style,
-            )
-        })
-        .collect();
-        Self { styles }
+        ];
+        Self::new(Style::new(), styles)
+    }
+
+    fn python_rich() -> Self {
+        // Match the default Monokai families used by Python Rich. Syntect and
+        // Pygments still differ in some language-specific classifications;
+        // never infer a class from token text or an unrelated theme's color.
+        let plain = Style::new().color(Color::from_rgb(248, 248, 242));
+        let keyword = Style::new().color(Color::from_rgb(102, 217, 239));
+        let function = Style::new().color(Color::from_rgb(166, 226, 46));
+        let operator = Style::new().color(Color::from_rgb(255, 70, 137));
+        let number = Style::new().color(Color::from_rgb(174, 129, 255));
+        let string = Style::new().color(Color::from_rgb(230, 219, 116));
+        Self::new(
+            plain.clone(),
+            [
+                (
+                    "comment",
+                    Style::new().color(Color::from_rgb(149, 144, 119)),
+                ),
+                ("keyword, storage, constant.language", keyword),
+                (
+                    "keyword.operator, keyword.control.import, keyword.control.from",
+                    operator.clone(),
+                ),
+                (
+                    "entity.name.function, entity.name.type, entity.name.class",
+                    function.clone(),
+                ),
+                ("entity.name.tag", operator.clone()),
+                ("entity.other.attribute-name", function.clone()),
+                ("meta.interpolation", plain.clone()),
+                ("markup.bold", plain.clone().bold()),
+                ("markup.italic", plain.clone().italic()),
+                (
+                    "markup.bold markup.italic, markup.italic markup.bold",
+                    plain.bold().italic(),
+                ),
+                (
+                    "string, constant.character, punctuation.definition.string, comment.block.documentation.python",
+                    string,
+                ),
+                (
+                    "constant.numeric, constant.character.escape, constant.other.placeholder",
+                    number,
+                ),
+                ("markup.deleted", operator),
+                ("markup.inserted", function),
+            ],
+        )
+    }
+
+    fn new<const N: usize>(default_style: Style, styles: [(&str, Style); N]) -> Self {
+        let styles = styles
+            .into_iter()
+            .map(|(selector, style)| {
+                (
+                    selector
+                        .parse()
+                        .expect("valid built-in syntax scope selector"),
+                    style,
+                )
+            })
+            .collect();
+        Self {
+            default_style,
+            styles,
+        }
     }
 
     fn style_for(&self, scopes: &ScopeStack) -> Style {
@@ -197,24 +263,24 @@ impl AnsiSyntaxTheme {
                     .map(|power| (power, style))
             })
             .max_by(|(left, _), (right, _)| left.cmp(right))
-            .map_or_else(Style::new, |(_, style)| style.clone())
+            .map_or_else(|| self.default_style.clone(), |(_, style)| style.clone())
     }
 }
 
 /// A scope parser has to outlive each physical line and seed source excerpts,
 /// just like the RGB highlighter. No color quantization is involved.
-struct AnsiSyntaxHighlighter<'a> {
-    theme: &'static AnsiSyntaxTheme,
+struct ScopeSyntaxHighlighter<'a> {
+    theme: &'static ScopeSyntaxTheme,
     state: ParseState,
     scopes: ScopeStack,
     background: Option<&'a Color>,
     keep_newlines: bool,
 }
 
-impl<'a> AnsiSyntaxHighlighter<'a> {
+impl<'a> ScopeSyntaxHighlighter<'a> {
     fn new(
         syntax: &SyntaxReference,
-        theme: &'static AnsiSyntaxTheme,
+        theme: &'static ScopeSyntaxTheme,
         background: Option<&'a Color>,
         keep_newlines: bool,
     ) -> Self {
@@ -1179,7 +1245,7 @@ impl Syntax {
         }
     }
 
-    fn ansi_theme(&self) -> Option<&'static AnsiSyntaxTheme> {
+    fn ansi_theme(&self) -> Option<&'static ScopeSyntaxTheme> {
         // An explicitly supplied registry may already use one of these names.
         // Preserve its existing custom-theme behavior.
         if self
@@ -1232,12 +1298,21 @@ impl Syntax {
     ) -> impl FnMut(&str, Option<&mut Text>) + 'a {
         let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&syntax.name);
         let mut highlighter = HighlightLines::new(syntax, theme);
-        let mut ansi_highlighter = self.ansi_theme().map(|theme| {
-            AnsiSyntaxHighlighter::new(syntax, theme, self.background_color.as_ref(), keep_newlines)
+        let ansi_theme = self.ansi_theme();
+        let scope_theme = ansi_theme.or_else(|| {
+            (use_python_rich_theme && !use_python_rich_rust).then_some(&*PYTHON_RICH_SCOPE_THEME)
+        });
+        let scope_background = if ansi_theme.is_some() {
+            self.background_color.as_ref()
+        } else {
+            Some(background)
+        };
+        let mut scope_highlighter = scope_theme.map(|theme| {
+            ScopeSyntaxHighlighter::new(syntax, theme, scope_background, keep_newlines)
         });
         let mut rust_state = RustLexState::Normal;
         move |line, output| {
-            if let Some(highlighter) = &mut ansi_highlighter {
+            if let Some(highlighter) = &mut scope_highlighter {
                 highlighter.highlight_line(line, ps, output);
             } else if use_python_rich_rust {
                 let source = if keep_newlines {
@@ -1261,13 +1336,7 @@ impl Syntax {
                         let trimmed = token.strip_suffix('\n').unwrap_or(token);
                         let text = if keep_newlines { token } else { trimmed };
                         if !text.is_empty() {
-                            let style = if use_python_rich_theme {
-                                self.syntect_style_to_python_rich_compat(
-                                    style, trimmed, background, theme,
-                                )
-                            } else {
-                                self.syntect_style_to_rich(style, theme)
-                            };
+                            let style = self.syntect_style_to_rich(style, theme);
                             output.append_styled(text, style);
                         }
                     }
@@ -1313,23 +1382,6 @@ impl Syntax {
         }
 
         rich_style
-    }
-
-    fn syntect_style_to_python_rich_compat(
-        &self,
-        style: syntect::highlighting::Style,
-        text: &str,
-        background: &Color,
-        theme: &Theme,
-    ) -> Style {
-        let mut rich_style = self.syntect_style_to_rich(style, theme);
-
-        if self.background_color.is_none() {
-            rich_style = rich_style.bgcolor(background.clone());
-        }
-
-        let mapped_color = python_rich_mapped_foreground(style.foreground, text);
-        rich_style.color(mapped_color)
     }
 
     fn uses_python_rich_theme(&self) -> bool {
@@ -1808,39 +1860,6 @@ fn is_rust_keyword(token: &str) -> bool {
             | "where"
             | "while"
     )
-}
-
-fn python_rich_mapped_foreground(fg: syntect::highlighting::Color, text: &str) -> Color {
-    if token_is_operator(text) {
-        return Color::from_rgb(255, 70, 137);
-    }
-    if token_is_quote_literal(text) {
-        return Color::from_rgb(230, 219, 116);
-    }
-
-    match (fg.r, fg.g, fg.b) {
-        // base16-ocean.dark -> Python Rich default syntax palette remap
-        (180, 142, 173) => Color::from_rgb(102, 217, 239), // keyword
-        (143, 161, 179) => Color::from_rgb(166, 226, 46),  // function/name
-        (192, 197, 206) => Color::from_rgb(248, 248, 242), // plain/punctuation
-        (163, 190, 140) => Color::from_rgb(230, 219, 116), // string
-        (208, 135, 112) => Color::from_rgb(174, 129, 255), // number
-        (191, 97, 106) => Color::from_rgb(255, 70, 137),   // operator-ish
-        (96, 129, 139) => Color::from_rgb(117, 113, 94),   // comment-ish
-        _ => Color::from_rgb(fg.r, fg.g, fg.b),
-    }
-}
-
-fn token_is_operator(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| "=+-*/%<>!&|^~".contains(c) || c.is_whitespace())
-        && text.chars().any(|c| "=+-*/%<>!&|^~".contains(c))
-}
-
-fn token_is_quote_literal(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| c == '"' || c == '\'')
 }
 
 #[derive(Debug, Clone)]

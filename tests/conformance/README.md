@@ -164,6 +164,14 @@ console options, and one render per draw. They also check empty/blank content
 and zero/extreme dimensions. These Rust API cases extend the existing alignment
 fixtures without changing any Python expectations.
 
+Default-palette Syntax regressions in `tests/e2e_syntax.rs` use independently
+checked Python Rich 13.9.4/Pygments 2.21.0 token styles for quoted operators,
+plain-text fallback, comments, declarations, interpolation, escapes, and nested
+Markdown-source emphasis. Additional cases preserve custom RGB themes, excerpts,
+source links, wrapping, and Markdown code. These scope-based tests supplement
+the unchanged exact Syntax/Markdown fixtures without claiming that every Syntect
+grammar classifies tokens identically to Pygments.
+
 Padded Syntax regressions in `tests/e2e_syntax.rs` reserve padding and gutters
 before wrapping, then reconstruct styled Unicode source across panel resizes.
 Exact output cases cover automatic/fixed columns, line numbering, height limits,

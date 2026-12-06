@@ -156,6 +156,15 @@ lists, and blockquotes share Text's full-justification behavior; headings, code,
 and table-cell alignments remain independent. Focused Markdown regressions cover
 hard breaks, final lines, nested gutters, styling, hyperlinks, and narrow widths.
 
+Syntax's default non-Rust palette selects styles from lexical scopes instead of
+guessing token classes from RGB values or token spelling. Regression cases cover
+quoted operators in Python/JavaScript/Bash/SQL, comments and source excerpts,
+interpolation and escapes, declarations, literal plain-text fallbacks, Markdown
+code, and Markdown-source emphasis. Explicit RGB/custom themes and the existing
+Rust compatibility scanner retain their own paths. Syntect and Pygments can
+still classify less common constructs differently; exhaustive lexer parity is
+not claimed.
+
 Syntax supports `ansi_dark` and `ansi_light` as terminal-native palettes with
 transparent backgrounds, native standard/bright token colors, dim comments and
 line numbers, and natural row widths when no padding is requested. Explicit

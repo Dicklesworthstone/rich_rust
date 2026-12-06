@@ -50,6 +50,238 @@ fn syntax_style_at(text: &Text, needle: &str) -> Style {
 }
 
 #[test]
+fn default_syntax_theme_keeps_operators_inside_strings_in_their_lexical_class() {
+    // Independently checked with Python Rich 13.9.4 / Pygments 2.21.0:
+    // string contents remain yellow even when their text consists entirely
+    // of punctuation used by operators.
+    for (language, source) in [
+        ("python", "value = \"== !=\"\n"),
+        ("javascript", "const value = \"== !=\";\n"),
+        ("bash", "value=\"== !=\"\n"),
+        ("sql", "SELECT '== !=';\n"),
+    ] {
+        let highlighted = Syntax::new("", language).highlight(source);
+        assert_eq!(highlighted.plain(), source, "{language}");
+        assert_eq!(
+            syntax_style_at(&highlighted, "== !=").color,
+            Some(Color::from_rgb(230, 219, 116)),
+            "{language}: string contents were reclassified as an operator"
+        );
+    }
+
+    let highlighted = Syntax::new("", "python").highlight("answer = 42\n");
+    assert_eq!(
+        syntax_style_at(&highlighted, "=").color,
+        Some(Color::from_rgb(255, 70, 137))
+    );
+    assert_eq!(
+        syntax_style_at(&highlighted, "42").color,
+        Some(Color::from_rgb(174, 129, 255))
+    );
+}
+
+#[test]
+fn default_syntax_theme_does_not_invent_tokens_for_plain_text() {
+    // A plain-text lexer classifies both operators and quote characters as
+    // ordinary text. This is also the unknown-language fallback contract.
+    for language in ["text", "no-such-lexer"] {
+        for source in ["=+-*/%", "\"", "'", "ordinary text"] {
+            let highlighted = Syntax::new("", language).highlight(source);
+            assert_eq!(highlighted.plain(), format!("{source}\n"));
+            for segment in highlighted.render("") {
+                assert_eq!(
+                    segment.style.as_ref().and_then(|style| style.color.clone()),
+                    Some(Color::from_rgb(248, 248, 242)),
+                    "{language}: {source:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn default_syntax_theme_styles_declarations_and_embedded_expressions_by_scope() {
+    // Per-token colors from Python Rich 13.9.4 / Pygments 2.21.0. In an
+    // f-string, the surrounding string must not color its embedded expression.
+    let source = "import sys\nfrom os import path\nclass Example:\n    def run(self): return True\nresult = f\"value: {answer + 1} tail\"\nescaped = \"\\n\"\n";
+    let highlighted = Syntax::new("", "python").highlight(source);
+    assert_eq!(highlighted.plain(), source);
+    for (token, rgb) in [
+        ("import", (255, 70, 137)),
+        ("sys", (248, 248, 242)),
+        ("from", (255, 70, 137)),
+        ("class", (102, 217, 239)),
+        ("Example", (166, 226, 46)),
+        ("def", (102, 217, 239)),
+        ("run", (166, 226, 46)),
+        ("return", (102, 217, 239)),
+        ("True", (102, 217, 239)),
+        ("value:", (230, 219, 116)),
+        ("answer", (248, 248, 242)),
+        ("+", (255, 70, 137)),
+        ("1", (174, 129, 255)),
+        (" tail", (230, 219, 116)),
+        ("\\n", (174, 129, 255)),
+    ] {
+        assert_eq!(
+            syntax_style_at(&highlighted, token).color,
+            Some(Color::from_rgb(rgb.0, rgb.1, rgb.2)),
+            "token {token:?}"
+        );
+    }
+}
+
+#[test]
+fn default_syntax_theme_retains_multiline_scope_through_excerpts_and_reflow() {
+    use rich_rust::style::Attributes;
+
+    // Rich 13.9.4 with Pygments 2.21.0 classifies the inner Python row as a
+    // string and the identical JavaScript row as a comment, even in excerpts.
+    let cases = [
+        (
+            "python",
+            "\"\"\"Doc\n== !=\n\"\"\"\nanswer = 42\n",
+            Color::from_rgb(230, 219, 116),
+        ),
+        (
+            "javascript",
+            "/* open\n== !=\n*/\nconst answer = 42;\n",
+            Color::from_rgb(149, 144, 119),
+        ),
+    ];
+    let background = Color::from_rgb(16, 32, 48);
+    let link = "https://example.com/source#L2";
+    for (language, source, foreground) in cases {
+        let syntax = Syntax::new(source, language)
+            .background_color(background.clone())
+            .stylize_range(Style::new().underline().link(link), (2, 0)..(2, 5));
+        let highlighted = syntax.highlight_range(source, 2..=2);
+        let style = syntax_style_at(&highlighted, "== !=");
+        assert_eq!(style.color, Some(foreground.clone()), "{language}");
+        assert_eq!(style.bgcolor, Some(background.clone()));
+        assert_eq!(style.link.as_deref(), Some(link));
+        assert!(style.attributes.contains(Attributes::UNDERLINE));
+        assert!(!style.attributes.contains(Attributes::ITALIC));
+
+        let excerpt = syntax
+            .line_range(2..=2)
+            .word_wrap(Some(usize::MAX))
+            .padding(0, 1);
+        for width in [5, 7, 12] {
+            let segments = excerpt.render(Some(width)).unwrap();
+            let mut linked_source = String::new();
+            for segment in &segments {
+                if let Some(style) = &segment.style
+                    && style.link.as_deref() == Some(link)
+                {
+                    linked_source.push_str(&segment.text);
+                    assert_eq!(style.color, Some(foreground.clone()), "{language}");
+                    assert_eq!(style.bgcolor, Some(background.clone()));
+                    assert!(style.attributes.contains(Attributes::UNDERLINE));
+                }
+            }
+            assert_eq!(linked_source, "== !=", "{language}, width={width}");
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(
+                plain
+                    .lines()
+                    .all(|line| rich_rust::cells::cell_len(line) <= width)
+            );
+        }
+    }
+}
+
+#[test]
+fn default_syntax_theme_leaves_custom_rgb_theme_colors_and_attributes_intact() {
+    use std::sync::Arc;
+    use syntect::highlighting::{FontStyle, StyleModifier, Theme, ThemeItem, ThemeSet};
+
+    let native_color = |r, g, b| syntect::highlighting::Color { r, g, b, a: 255 };
+    let mut theme = Theme::default();
+    theme.settings.foreground = Some(native_color(17, 34, 51));
+    theme.settings.background = Some(native_color(68, 85, 102));
+    theme.scopes.push(ThemeItem {
+        scope: "string".parse().unwrap(),
+        style: StyleModifier {
+            foreground: Some(native_color(119, 136, 153)),
+            font_style: Some(FontStyle::BOLD),
+            ..StyleModifier::default()
+        },
+    });
+    let mut themes = ThemeSet::new();
+    themes.themes.insert("custom".to_owned(), theme);
+    let highlighted = Syntax::new("", "python")
+        .theme_set(Arc::new(themes))
+        .theme("custom")
+        .highlight("answer = \"== !=\"\n");
+    assert_eq!(
+        syntax_style_at(&highlighted, "answer").color,
+        Some(Color::from_rgb(17, 34, 51))
+    );
+    let string = syntax_style_at(&highlighted, "== !=");
+    assert_eq!(string.color, Some(Color::from_rgb(119, 136, 153)));
+    assert_eq!(string.bgcolor, Some(Color::from_rgb(68, 85, 102)));
+    assert!(
+        string
+            .attributes
+            .contains(rich_rust::style::Attributes::BOLD)
+    );
+}
+
+#[test]
+fn default_syntax_theme_keeps_markdown_source_emphasis_attributes() {
+    let source = "# Heading\n**bold** and _emphasis_ and ***both***\n";
+    let highlighted = Syntax::new("", "markdown").highlight(source);
+    assert_eq!(highlighted.plain(), source);
+
+    for (token, bold, italic) in [
+        ("Heading", false, false),
+        ("bold", true, false),
+        ("emphasis", false, true),
+        ("both", true, true),
+    ] {
+        let style = syntax_style_at(&highlighted, token);
+        assert_eq!(style.color, Some(Color::from_rgb(248, 248, 242)), "{token}");
+        assert_eq!(style.attributes.contains(Attributes::BOLD), bold, "{token}");
+        assert_eq!(
+            style.attributes.contains(Attributes::ITALIC),
+            italic,
+            "{token}"
+        );
+    }
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn default_syntax_theme_preserves_string_classification_in_markdown() {
+    use rich_rust::renderables::{Markdown, Renderable};
+
+    let markdown =
+        Markdown::new("Inline `value = \"== !=\"`.\n\n```python\nvalue = \"== !=\"\n```")
+            .inline_code_lexer("python")
+            .code_theme("python-rich-default")
+            .code_style(Style::new().bold());
+    let console = Console::builder().width(60).build();
+    let mut rendered = Text::new("");
+    for segment in Renderable::render(&markdown, &console, &console.options()) {
+        rendered.append_styled(&segment.text, segment.style.unwrap_or_default());
+    }
+    let occurrences: Vec<_> = rendered.plain().match_indices("== !=").collect();
+    assert_eq!(occurrences.len(), 2);
+    for (byte, _) in occurrences {
+        let start = rendered.plain()[..byte].chars().count();
+        let code = rendered.slice(start, start + 5);
+        assert_eq!(
+            syntax_style_at(&code, "== !=").color,
+            Some(Color::from_rgb(230, 219, 116))
+        );
+    }
+}
+
+#[test]
 fn ansi_themes_render_without_an_opaque_background_or_width_fill() {
     // Python Rich 13.9.4: Syntax("x = 1\ny = 2", "python", theme=theme)
     // at width 24 yields these two natural-width rows for both ANSI themes.
