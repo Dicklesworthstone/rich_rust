@@ -1006,6 +1006,38 @@ impl Default for TaskOptions {
     }
 }
 
+/// A change to the expected amount of work in a [`TaskUpdate`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskTotalUpdate {
+    /// Keep the task's current total.
+    #[default]
+    Unchanged,
+    /// Switch to indeterminate progress.
+    Unknown,
+    /// Set an expected total, including zero.
+    Known(u64),
+}
+
+/// Changes to publish together with [`Progress::update_task`].
+///
+/// Omitted properties keep their current values. An absolute `completed`
+/// count takes precedence over `advance`, as in Python Rich's `Progress.update`.
+#[derive(Debug, Clone, Default)]
+pub struct TaskUpdate {
+    /// Optional change to the expected total.
+    pub total: TaskTotalUpdate,
+    /// Absolute completed count, which may also move backwards.
+    pub completed: Option<u64>,
+    /// Work added to the current count when `completed` is omitted.
+    pub advance: u64,
+    /// Replacement plain or styled description.
+    pub description: Option<Text>,
+    /// Replacement visibility.
+    pub visible: Option<bool>,
+    /// Fields to insert or replace, preserving other keys.
+    pub fields: BTreeMap<String, Text>,
+}
+
 /// A consistent copy of a task's state at one instant.
 ///
 /// Snapshots do not hold locks and may be inspected or rendered independently
@@ -1144,10 +1176,16 @@ impl ProgressTask {
     }
 
     fn set_completed(&mut self, completed: u64, now: Instant) {
+        self.set_counts(self.total, completed, now);
+    }
+
+    fn set_counts(&mut self, total: Option<u64>, completed: u64, now: Instant) {
         let previous = self.completed;
+        let total_changed = self.total != total;
+        self.total = total;
         self.completed = completed;
         self.reconcile_clock(now);
-        if completed < previous || !self.started || self.paused {
+        if total_changed || completed < previous || !self.started || self.paused {
             self.reset_samples(now);
         } else if completed > previous {
             let elapsed = self.elapsed_at(now).unwrap_or_default();
@@ -1160,6 +1198,12 @@ impl ProgressTask {
                 self.samples.pop_front();
             }
         }
+    }
+
+    fn advanced_count(&self, amount: u64) -> Result<u64, ProgressError> {
+        self.completed
+            .checked_add(amount)
+            .ok_or(ProgressError::CounterOverflow(self.id))
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -1523,11 +1567,52 @@ impl Progress {
     /// Atomically add work without losing concurrent updates or overflowing.
     pub fn advance(&self, id: TaskId, amount: u64) -> Result<(), ProgressError> {
         self.with_task_mut(id, |task, now| {
-            let completed = task
-                .completed
-                .checked_add(amount)
-                .ok_or(ProgressError::CounterOverflow(id))?;
+            let completed = task.advanced_count(amount)?;
             task.set_completed(completed, now);
+            Ok(())
+        })
+    }
+
+    /// Publish counts, description, visibility and fields as a single update.
+    /// Snapshots and Live displays observe the entire change together. A
+    /// counter overflow or unknown task leaves all properties untouched.
+    /// Changed totals and backwards counts start a new speed estimate.
+    ///
+    /// ```
+    /// use rich_rust::prelude::*;
+    ///
+    /// let progress = Progress::new(Console::new().shared());
+    /// let task = progress.add_task("Discovering files", None);
+    /// progress.update_task(task, TaskUpdate {
+    ///     total: TaskTotalUpdate::Known(40),
+    ///     completed: Some(3),
+    ///     description: Some(Text::new("Uploading")),
+    ///     fields: [("filename".into(), Text::new("archive.tar"))].into(),
+    ///     ..TaskUpdate::default()
+    /// })?;
+    /// # Ok::<(), ProgressError>(())
+    /// ```
+    pub fn update_task(&self, id: TaskId, update: TaskUpdate) -> Result<(), ProgressError> {
+        self.with_task_mut(id, |task, now| {
+            let completed = match update.completed {
+                Some(completed) => completed,
+                None => task.advanced_count(update.advance)?,
+            };
+            let total = match update.total {
+                TaskTotalUpdate::Unchanged => task.total,
+                TaskTotalUpdate::Unknown => None,
+                TaskTotalUpdate::Known(total) => Some(total),
+            };
+            if completed != task.completed || total != task.total {
+                task.set_counts(total, completed, now);
+            }
+            if let Some(description) = update.description {
+                task.description = description;
+            }
+            if let Some(visible) = update.visible {
+                task.visible = visible;
+            }
+            task.fields.extend(update.fields);
             Ok(())
         })
     }
@@ -1537,9 +1622,7 @@ impl Progress {
     pub fn set_total(&self, id: TaskId, total: Option<u64>) -> Result<(), ProgressError> {
         self.with_task_mut(id, |task, now| {
             if task.total != total {
-                task.total = total;
-                task.reconcile_clock(now);
-                task.reset_samples(now);
+                task.set_counts(total, task.completed, now);
             }
             Ok(())
         })
@@ -2649,6 +2732,124 @@ mod tests {
             Err(ProgressError::CounterOverflow(id))
         );
         assert_eq!(progress.task(id).unwrap().completed, u64::MAX);
+    }
+
+    #[test]
+    fn task_update_reopens_finishes_and_validates_before_publishing() {
+        let progress = Progress::new(Console::new().shared());
+        let id = progress.add_task("queued", Some(0));
+        progress.set_field(id, "owner", "worker").unwrap();
+        let label = Text::styled("archive", Style::new().link("https://example.org/archive"));
+        progress
+            .update_task(
+                id,
+                TaskUpdate {
+                    total: TaskTotalUpdate::Known(12),
+                    completed: Some(4),
+                    description: Some(Text::new("transfer")),
+                    visible: Some(false),
+                    fields: [("file".into(), label.clone())].into(),
+                    ..TaskUpdate::default()
+                },
+            )
+            .unwrap();
+        let active = progress.task(id).unwrap();
+        assert!(active.running && !active.finished && !active.visible);
+        assert_eq!(active.remaining(), Some(8));
+        assert_eq!(active.speed, None);
+        assert_eq!(active.description.plain(), "transfer");
+        assert_eq!(active.fields["file"], label);
+        assert_eq!(active.fields["owner"].plain(), "worker");
+
+        progress
+            .update_task(
+                id,
+                TaskUpdate {
+                    advance: 8,
+                    visible: Some(true),
+                    ..TaskUpdate::default()
+                },
+            )
+            .unwrap();
+        let frozen = progress.task(id).unwrap();
+        assert!(frozen.finished && !frozen.running && frozen.visible);
+
+        let rejected = TaskUpdate {
+            advance: u64::MAX,
+            total: TaskTotalUpdate::Unknown,
+            description: Some(Text::new("rejected")),
+            visible: Some(false),
+            fields: [("file".into(), Text::new("rejected"))].into(),
+            ..TaskUpdate::default()
+        };
+        assert_eq!(
+            progress.update_task(id, rejected.clone()),
+            Err(ProgressError::CounterOverflow(id))
+        );
+        let after = progress.task(id).unwrap();
+        assert_eq!(after.completed, frozen.completed);
+        assert_eq!(after.total, frozen.total);
+        assert_eq!(after.description, frozen.description);
+        assert_eq!(after.fields, frozen.fields);
+        assert_eq!(after.visible, frozen.visible);
+        assert_eq!(after.elapsed, frozen.elapsed);
+        assert_eq!(after.speed, frozen.speed);
+
+        progress
+            .update_task(
+                id,
+                TaskUpdate {
+                    completed: Some(2),
+                    ..rejected.clone()
+                },
+            )
+            .unwrap();
+        let unknown = progress.task(id).unwrap();
+        assert!(unknown.running);
+        assert_eq!(unknown.total, None);
+        assert_eq!(unknown.completed, 2);
+        assert_eq!(unknown.speed, None);
+        progress.remove_task(id).unwrap();
+        assert_eq!(
+            progress.update_task(id, rejected),
+            Err(ProgressError::UnknownTask(id))
+        );
+    }
+
+    #[test]
+    fn concurrent_task_snapshots_keep_counts_and_fields_in_the_same_phase() {
+        let progress = Progress::new(Console::new().shared());
+        let id = progress.add_task("work", Some(1));
+        progress.set_field(id, "phase", "0").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for phase in 1..=500 {
+                    progress
+                        .update_task(
+                            id,
+                            TaskUpdate {
+                                advance: 1,
+                                total: TaskTotalUpdate::Known(phase + 1),
+                                fields: [("phase".into(), Text::new(phase.to_string()))].into(),
+                                ..TaskUpdate::default()
+                            },
+                        )
+                        .unwrap();
+                }
+            });
+            barrier.wait();
+            for _ in 0..500 {
+                let snapshot = progress.task(id).unwrap();
+                assert_eq!(snapshot.total, Some(snapshot.completed + 1));
+                assert_eq!(
+                    snapshot.fields["phase"].plain(),
+                    snapshot.completed.to_string()
+                );
+            }
+        });
+        assert_eq!(progress.task(id).unwrap().completed, 500);
     }
 
     #[test]
