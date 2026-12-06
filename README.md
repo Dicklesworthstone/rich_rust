@@ -1313,6 +1313,13 @@ let traceback = Traceback::new(
 console.print_exception(&traceback);
 ```
 
+Long tracebacks show the oldest 50 and newest 50 frames with an omission count
+between them. Use `.max_frames(20)` for a shorter stack, or `.max_frames(0)`
+to display every frame. Use `.suppress_path("vendor")` to keep dependency
+locations visible while omitting their source excerpts and locals.
+`RichLogger` exposes these settings as `tracebacks_max_frames` and
+`tracebacks_suppress_path`.
+
 For a normal Rust error, `Console::print_error` renders the message and its
 `Error::source()` chain without requiring the backtrace feature:
 

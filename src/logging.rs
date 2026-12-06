@@ -66,6 +66,8 @@ pub struct RichLogger {
     last_time: Mutex<Option<String>>,
     rich_tracebacks: bool,
     tracebacks_extra_lines: usize,
+    tracebacks_max_frames: usize,
+    tracebacks_suppress: Vec<std::path::PathBuf>,
     #[cfg(feature = "syntax")]
     tracebacks_theme: Option<String>,
 }
@@ -92,6 +94,8 @@ impl RichLogger {
             last_time: Mutex::new(None),
             rich_tracebacks: false,
             tracebacks_extra_lines: 3,
+            tracebacks_max_frames: crate::renderables::traceback::DEFAULT_MAX_FRAMES,
+            tracebacks_suppress: Vec::new(),
             #[cfg(feature = "syntax")]
             tracebacks_theme: None,
         }
@@ -194,6 +198,20 @@ impl RichLogger {
     #[must_use]
     pub fn tracebacks_extra_lines(mut self, extra_lines: usize) -> Self {
         self.tracebacks_extra_lines = extra_lines;
+        self
+    }
+
+    /// Limit the stack displayed with an error log. See [`Traceback::max_frames`].
+    #[must_use]
+    pub fn tracebacks_max_frames(mut self, max_frames: usize) -> Self {
+        self.tracebacks_max_frames = max_frames;
+        self
+    }
+
+    /// Omit source and locals for this file or directory in logged tracebacks.
+    #[must_use]
+    pub fn tracebacks_suppress_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.tracebacks_suppress.push(path.into());
         self
     }
 
@@ -404,7 +422,12 @@ impl RichLogger {
 
             Traceback::new(vec![frame], exception_type, exception_message)
         };
-        let report = report.extra_lines(self.tracebacks_extra_lines);
+        let mut report = report
+            .extra_lines(self.tracebacks_extra_lines)
+            .max_frames(self.tracebacks_max_frames);
+        for path in &self.tracebacks_suppress {
+            report = report.suppress_path(path);
+        }
         #[cfg(feature = "syntax")]
         if let Some(theme) = &self.tracebacks_theme {
             return report.source_theme(theme);

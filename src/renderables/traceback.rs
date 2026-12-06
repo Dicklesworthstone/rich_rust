@@ -30,6 +30,7 @@ use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::Text;
 use std::error::Error;
+use std::path::{Component, Path, PathBuf};
 
 use super::panel::Panel;
 
@@ -121,6 +122,8 @@ pub struct Traceback {
     exception_message: String,
     title: Text,
     extra_lines: usize,
+    max_frames: usize,
+    suppressed_paths: Vec<PathBuf>,
     show_locals: bool,
     #[cfg(feature = "syntax")]
     source_theme: Option<String>,
@@ -130,6 +133,22 @@ pub struct Traceback {
 }
 
 const MAX_ERROR_SOURCES: usize = 64;
+pub(crate) const DEFAULT_MAX_FRAMES: usize = 100;
+
+// Traceback paths may come from another build machine. Compare them
+// lexically, including "..", without opening or canonicalizing source files.
+fn source_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut result = PathBuf::new();
+    for component in absolute.components() {
+        if component == Component::ParentDir && result.file_name().is_some() {
+            result.pop();
+        } else if component != Component::ParentDir || !result.has_root() {
+            result.push(component);
+        }
+    }
+    result
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceChainEnd {
@@ -153,6 +172,8 @@ impl Traceback {
                 "[bold red]Traceback [bold dim red](most recent call last)[/]",
             ),
             extra_lines: 0,
+            max_frames: DEFAULT_MAX_FRAMES,
+            suppressed_paths: Vec::new(),
             show_locals: false,
             #[cfg(feature = "syntax")]
             source_theme: None,
@@ -221,6 +242,28 @@ impl Traceback {
     #[must_use]
     pub fn extra_lines(mut self, extra_lines: usize) -> Self {
         self.extra_lines = extra_lines;
+        self
+    }
+
+    /// Limit long stacks to their oldest and newest frames (100 by default).
+    /// Zero shows every frame. Like Python Rich, positive limits have a
+    /// minimum of four and reserve half the limit, rounded down, for each end.
+    #[must_use]
+    pub fn max_frames(mut self, max_frames: usize) -> Self {
+        self.max_frames = if max_frames == 0 {
+            0
+        } else {
+            max_frames.max(4)
+        };
+        self
+    }
+
+    /// Show only the location for frames in this file or directory.
+    /// Repeat to suppress several paths. Matching uses path components and
+    /// does not require the source files to exist.
+    #[must_use]
+    pub fn suppress_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.suppressed_paths.push(source_path(path.as_ref()));
         self
     }
 
@@ -474,28 +517,52 @@ impl Traceback {
         let exception_type_style = Style::parse("bold bright_red").ok();
 
         let mut content_lines: Vec<Vec<Segment<'static>>> = Vec::new();
-        for frame in &self.frames {
-            // Try to get source: first from provided context, then from filesystem
-            let source_result = self.get_frame_source(frame);
-
-            if let Some((source, first_line)) = source_result {
-                // Render frame header with location info using styled segments
-                if let Some(filename) = frame.filename.as_deref() {
-                    content_lines.push(vec![
-                        Segment::new(filename.to_string(), file_style.clone()),
-                        Segment::new(":", separator_style.clone()),
-                        Segment::new(frame.line.to_string(), lineno_style.clone()),
-                        Segment::new(" in ", separator_style.clone()),
-                        Segment::new(frame.name.clone(), func_style.clone()),
-                    ]);
-                } else {
-                    content_lines.push(vec![
-                        Segment::new("in ", separator_style.clone()),
-                        Segment::new(frame.name.clone(), func_style.clone()),
-                        Segment::new(":", separator_style.clone()),
-                        Segment::new(frame.line.to_string(), lineno_style.clone()),
-                    ]);
+        let count = self.frames.len();
+        let half = self.max_frames / 2;
+        let hidden = if self.max_frames == 0 {
+            0
+        } else {
+            count.saturating_sub(2 * half)
+        };
+        let head = if hidden == 0 { count } else { half };
+        let visible = self.frames[..head]
+            .iter()
+            .chain(&self.frames[head + hidden..]);
+        for (index, frame) in visible.enumerate() {
+            if hidden > 0 && index == head {
+                content_lines.push(vec![Segment::new(
+                    format!("... {hidden} frames hidden ..."),
+                    dim_style.clone(),
+                )]);
+            }
+            if let Some(filename) = frame.filename.as_deref() {
+                content_lines.push(vec![
+                    Segment::new(filename.to_string(), file_style.clone()),
+                    Segment::new(":", separator_style.clone()),
+                    Segment::new(frame.line.to_string(), lineno_style.clone()),
+                    Segment::new(" in ", separator_style.clone()),
+                    Segment::new(frame.name.clone(), func_style.clone()),
+                ]);
+                if !self.suppressed_paths.is_empty() {
+                    let path = source_path(Path::new(filename));
+                    if self
+                        .suppressed_paths
+                        .iter()
+                        .any(|prefix| path.starts_with(prefix))
+                    {
+                        continue;
+                    }
                 }
+            } else {
+                content_lines.push(vec![
+                    Segment::new("in ", separator_style.clone()),
+                    Segment::new(frame.name.clone(), func_style.clone()),
+                    Segment::new(":", separator_style.clone()),
+                    Segment::new(frame.line.to_string(), lineno_style.clone()),
+                ]);
+            }
+
+            if let Some((source, first_line)) = self.get_frame_source(frame) {
                 content_lines.push(vec![Segment::new(String::new(), None)]);
 
                 // Render source context with line numbers
@@ -533,43 +600,6 @@ impl Traceback {
                         content_lines.push(line);
                     }
                 }
-
-                if self.show_locals
-                    && let Some(locals) = frame.locals.as_ref()
-                    && !locals.is_empty()
-                {
-                    let locals_key_style = Style::parse("dim").ok();
-                    let locals_value_style = Style::parse("cyan").ok();
-                    content_lines.push(vec![Segment::new(String::new(), None)]);
-                    content_lines.push(vec![Segment::new("locals:", dim_style.clone())]);
-                    for (k, v) in locals {
-                        content_lines.push(vec![
-                            Segment::new("  ", None),
-                            Segment::new(format!("{k}="), locals_key_style.clone()),
-                            Segment::new(v.clone(), locals_value_style.clone()),
-                        ]);
-                    }
-                }
-
-                continue;
-            }
-
-            // A deployed binary may have filenames even when source is unavailable.
-            if let Some(filename) = frame.filename.as_deref() {
-                content_lines.push(vec![
-                    Segment::new(filename.to_string(), file_style.clone()),
-                    Segment::new(":", separator_style.clone()),
-                    Segment::new(frame.line.to_string(), lineno_style.clone()),
-                    Segment::new(" in ", separator_style.clone()),
-                    Segment::new(frame.name.clone(), func_style.clone()),
-                ]);
-            } else {
-                content_lines.push(vec![
-                    Segment::new("in ", separator_style.clone()),
-                    Segment::new(frame.name.clone(), func_style.clone()),
-                    Segment::new(":", separator_style.clone()),
-                    Segment::new(frame.line.to_string(), lineno_style.clone()),
-                ]);
             }
 
             if self.show_locals
@@ -772,6 +802,81 @@ mod tests {
         };
         let segments = traceback.render(&console, &options);
         segments.iter().map(|s| s.text.as_ref()).collect()
+    }
+
+    #[test]
+    fn frame_limit_keeps_both_ends_and_the_exception() {
+        let frames: Vec<_> = (0..7)
+            .map(|n| TracebackFrame::new(format!("call_{n}"), n + 1))
+            .collect();
+        let report = Traceback::new(frames, "Failure", "unexpected EOF");
+        for limit in [1, 4, 5] {
+            let output = render_to_text(&report.clone().max_frames(limit), 80);
+            let visible = [
+                "call_0",
+                "call_1",
+                "3 frames hidden",
+                "call_5",
+                "call_6",
+                "unexpected EOF",
+            ];
+            assert!(
+                visible
+                    .iter()
+                    .map(|word| output.find(word).unwrap())
+                    .is_sorted()
+            );
+            for name in ["call_2", "call_3", "call_4"] {
+                assert!(!output.contains(name));
+            }
+        }
+        for limit in [0, 8, usize::MAX] {
+            let output = render_to_text(&report.clone().max_frames(limit), 80);
+            assert!(output.contains("call_3"));
+            assert!(!output.contains("frames hidden"));
+        }
+        let deep = Traceback::new(
+            (0..102)
+                .map(|i| TracebackFrame::new("f", i))
+                .collect::<Vec<_>>(),
+            "Error",
+            "deep",
+        );
+        assert!(render_to_text(&deep, 80).contains("2 frames hidden"));
+    }
+
+    #[test]
+    fn suppressed_frames_keep_locations_and_skip_embedded_source_and_locals() {
+        let frame = |filename: &str, name: &str| {
+            TracebackFrame::new(name, 1)
+                .filename(filename)
+                .source_context(format!("code_{name}"), 1)
+                .locals(vec![("local".to_owned(), format!("value_{name}"))])
+        };
+        let report = Traceback::new(
+            vec![
+                frame("vendor/lib.rs", "library"),
+                frame("vendor/../app/main.rs", "app"),
+                frame("vendor-extra/lib.rs", "other"),
+                frame("generated.rs", "generated"),
+            ],
+            "Error",
+            "broken",
+        )
+        .suppress_path("./vendor")
+        .suppress_path("generated.rs")
+        .show_locals(true);
+        let output = render_to_text(&report, 80);
+        for name in ["library", "generated"] {
+            assert!(output.contains(&format!("in {name}")));
+            assert!(!output.contains(&format!("code_{name}")));
+            assert!(!output.contains(&format!("value_{name}")));
+        }
+        for name in ["app", "other"] {
+            assert!(output.contains(&format!("code_{name}")));
+            assert!(output.contains(&format!("value_{name}")));
+        }
+        assert!(output.contains("broken"));
     }
 
     #[test]
