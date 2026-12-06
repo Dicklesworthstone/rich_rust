@@ -3288,6 +3288,15 @@ redirection is supported via process-wide stdio overrides in interactive termina
 (`LiveOptions.redirect_stdout` / `redirect_stderr`), and proxy writers are also available
 (`Live::stdout_proxy()` / `Live::stderr_proxy()`). Jupyter-specific behavior is not supported.
 
+Noninteractive Live refreshes do not prepare frames or start a refresh worker.
+They also do not reserve process stdout/stderr capture, even if those process
+streams happen to be terminals. Ordinary console prints retain their ordering.
+Stopping the final active handle emits its latest content once when the driver
+is nontransient, preserving source newlines and bypassing viewport-height
+clipping. Transient sessions produce no final snapshot. Final writes and flushes
+remain fallible for both Live and Progress, with registration cleanup completed
+before the error is returned and no automatic replay of attempted output.
+
 ### 16.1 Data Structures
 
 #### VerticalOverflowMethod

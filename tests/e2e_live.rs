@@ -74,6 +74,17 @@ fn lifecycle_console(buffer: &SharedBuffer) -> Arc<Console> {
         .shared()
 }
 
+fn pipe_console(writer: impl Write + Send + 'static) -> Arc<Console> {
+    Console::builder()
+        .force_terminal(false)
+        .width(60)
+        .markup(false)
+        .highlight(false)
+        .file(Box::new(writer))
+        .build()
+        .shared()
+}
+
 // Run process-wide stdio replacement in a private Windows console. The
 // parent enforces a deadline even if Live::stop blocks with writers retained.
 #[cfg(windows)]
@@ -1727,6 +1738,242 @@ fn test_live_registration_during_final_render_keeps_session_running() {
     assert!(!output.contains("\x1b[?25h"));
     child.stop().unwrap();
     assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
+#[test]
+fn test_live_pipe_defers_frames_and_records_latest_final_snapshot_once() {
+    for final_content in ["final", "final\n", "final\n\n", "", "\n", "one\ntwo\nthree"] {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(60)
+            .height(1)
+            .record(true)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let live = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("initial"));
+        live.start(true).unwrap();
+        live.update(Text::new("intermediate"), true);
+        live.refresh().unwrap();
+        assert_eq!(buffer.contents(), "");
+
+        console.print_plain("log");
+        assert_eq!(buffer.contents(), "log\n");
+        live.update(
+            Text::styled(
+                final_content,
+                Style::new().bold().link("https://example.com/final"),
+            ),
+            false,
+        );
+        live.stop().unwrap();
+        let expected = format!("log\n{final_content}");
+        assert_eq!(buffer.contents(), expected);
+        assert_eq!(console.export_recorded_text(false, false), expected);
+        if final_content.contains("final") {
+            let styled = console.export_recorded_text(false, true);
+            assert!(styled.contains("https://example.com/final"));
+            assert!(styled.contains("\x1b[1m"));
+        }
+        live.stop().unwrap();
+        drop(live);
+        assert_eq!(buffer.contents(), expected);
+        assert_eq!(console.export_recorded_text(false, false), expected);
+    }
+}
+
+#[test]
+fn test_live_pipe_transient_and_screen_sessions_only_emit_logs() {
+    for screen in [false, true] {
+        let buffer = SharedBuffer::new();
+        let console = pipe_console(buffer.clone());
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                screen,
+                transient: true,
+                auto_refresh: true,
+                ..lifecycle_options()
+            },
+        )
+        .get_renderable(|| panic!("transient pipe output must not prepare a frame"));
+        live.start(true).unwrap();
+        live.refresh().unwrap();
+        console.print_plain("log");
+        live.stop().unwrap();
+        live.stop().unwrap();
+        drop(live);
+        assert_eq!(buffer.contents(), "log\n");
+    }
+}
+
+#[test]
+fn test_live_pipe_nested_handles_keep_driver_policy_and_final_owner() {
+    for transient in [false, true] {
+        for root_stops_first in [false, true] {
+            let buffer = SharedBuffer::new();
+            let console = pipe_console(buffer.clone());
+            let root = Live::with_options(
+                console.clone(),
+                LiveOptions {
+                    transient,
+                    ..lifecycle_options()
+                },
+            )
+            .renderable(Text::new("root"));
+            let child = Live::with_options(
+                console.clone(),
+                LiveOptions {
+                    transient: !transient,
+                    ..lifecycle_options()
+                },
+            )
+            .renderable(Text::new("child"));
+            root.start(true).unwrap();
+            child.start(true).unwrap();
+            console.print_plain("log");
+            let (first, last) = if root_stops_first {
+                (&root, &child)
+            } else {
+                (&child, &root)
+            };
+            first.stop().unwrap();
+            assert_eq!(buffer.contents(), "log\n");
+            last.update(Text::new("last active"), false);
+            last.stop().unwrap();
+            let expected = if transient {
+                "log\n"
+            } else {
+                "log\nlast active"
+            };
+            assert_eq!(buffer.contents(), expected);
+
+            buffer.clear();
+            let replacement = Live::with_options(console, lifecycle_options())
+                .renderable(Text::new("replacement"));
+            replacement.start(true).unwrap();
+            replacement.stop().unwrap();
+            assert_eq!(buffer.contents(), "replacement");
+        }
+    }
+}
+
+#[test]
+fn test_live_pipe_final_callback_can_start_replacement_without_stale_output() {
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = pipe_console(buffer.clone());
+        let replacement = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("replacement"));
+        let callback_replacement = replacement.clone();
+        let root = Live::with_options(console, lifecycle_options()).get_renderable(move || {
+            callback_replacement.start(true).unwrap();
+            Box::new(Text::new("retired root"))
+        });
+        root.start(true).unwrap();
+        root.stop().unwrap();
+        assert_eq!(buffer.contents(), "");
+        replacement.update(Text::new("latest replacement"), false);
+        replacement.stop().unwrap();
+        assert_eq!(buffer.contents(), "latest replacement");
+    });
+}
+
+#[test]
+fn test_live_pipe_final_renderer_panic_releases_session() {
+    let buffer = SharedBuffer::new();
+    let console = pipe_console(buffer.clone());
+    let live = Live::with_options(console.clone(), lifecycle_options())
+        .get_renderable(|| std::panic::panic_any(71_u64));
+    live.start(true).unwrap();
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.stop()))
+        .expect_err("stopping must propagate the final renderer's panic");
+    assert_eq!(payload.downcast_ref::<u64>(), Some(&71));
+    live.stop().unwrap();
+    console.print_plain("after panic");
+    let replacement =
+        Live::with_options(console, lifecycle_options()).renderable(Text::new("replacement"));
+    replacement.start(true).unwrap();
+    replacement.stop().unwrap();
+    assert_eq!(buffer.contents(), "after panic\nreplacement");
+}
+
+#[test]
+fn test_live_pipe_final_output_errors_are_reported_without_replay() {
+    use std::sync::atomic::Ordering;
+
+    for fail_flush in [false, true] {
+        let writer = FaultyLiveWriter::new();
+        writer.fail_write.store(!fail_flush, Ordering::SeqCst);
+        writer
+            .fail_flush
+            .store(usize::from(fail_flush), Ordering::SeqCst);
+        let live = Live::with_options(pipe_console(writer.clone()), lifecycle_options())
+            .renderable(Text::new("first snapshot"));
+        live.start(true).unwrap();
+        live.refresh().unwrap();
+        assert_eq!(writer.flushes.load(Ordering::SeqCst), 0);
+        let error = live.stop().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            if fail_flush {
+                "injected live flush failure"
+            } else {
+                "injected live write failure"
+            }
+        );
+        let first = if fail_flush { "first snapshot" } else { "" };
+        assert_eq!(writer.buffer.contents(), first);
+        live.stop().unwrap();
+        assert_eq!(writer.buffer.contents(), first);
+
+        live.update(Text::new("recovered"), false);
+        live.start(true).unwrap();
+        live.stop().unwrap();
+        assert_eq!(writer.buffer.contents(), format!("{first}recovered"));
+    }
+}
+
+#[test]
+fn test_progress_pipe_final_output_errors_are_reported_without_replay() {
+    use std::sync::atomic::Ordering;
+
+    for fail_flush in [false, true] {
+        let writer = FaultyLiveWriter::new();
+        writer.fail_write.store(!fail_flush, Ordering::SeqCst);
+        writer
+            .fail_flush
+            .store(usize::from(fail_flush), Ordering::SeqCst);
+        let progress = Progress::with_options(pipe_console(writer.clone()), lifecycle_options());
+        progress.set_columns(vec![Arc::new(|_: &TaskSnapshot| Text::new("snapshot"))]);
+        progress.add_task("job", Some(1));
+        progress.start().unwrap();
+        progress.refresh().unwrap();
+        assert_eq!(writer.flushes.load(Ordering::SeqCst), 0);
+        let error = progress.stop().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            if fail_flush {
+                "injected live flush failure"
+            } else {
+                "injected live write failure"
+            }
+        );
+        assert!(!progress.is_started());
+        let first = writer.buffer.contents();
+        assert_eq!(first.matches("snapshot").count(), usize::from(fail_flush));
+        progress.stop().unwrap();
+        assert_eq!(writer.buffer.contents(), first);
+
+        progress.start().unwrap();
+        progress.stop().unwrap();
+        assert_eq!(
+            writer.buffer.contents().matches("snapshot").count(),
+            usize::from(fail_flush) + 1
+        );
+    }
 }
 
 #[test]

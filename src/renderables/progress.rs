@@ -1372,11 +1372,17 @@ impl ProgressInner {
                 ProgressOperation::Start => Ok(()),
                 ProgressOperation::Stop if self.interactive => self.live.stop(),
                 ProgressOperation::Stop => {
-                    if !self.transient {
+                    if self.transient {
+                        Ok(())
+                    } else {
                         let display = lock_recover(&self.state).display();
-                        self.console.print_renderable(&display);
+                        let segments = display
+                            .render(&self.console, &self.console.options())
+                            .into_iter()
+                            .map(Segment::into_owned)
+                            .collect();
+                        self.console.write_rendered_segments(segments)
                     }
-                    Ok(())
                 }
                 ProgressOperation::Refresh => self.live.refresh(),
             };

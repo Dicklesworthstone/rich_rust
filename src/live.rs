@@ -80,6 +80,10 @@ impl Default for LiveOptions {
 /// the first display's screen, refresh, and transient settings remain in effect
 /// until the last active display stops.
 ///
+/// On noninteractive outputs, regular console messages pass through immediately
+/// and refreshes stay silent. Stopping a persistent display writes its latest
+/// content once; transient displays leave no final snapshot.
+///
 /// When using auto-refresh, an internal thread handles periodic updates.
 /// All internal state is protected by mutexes with poison recovery.
 ///
@@ -595,7 +599,8 @@ impl LiveInner {
 
     fn start_refresh_thread_if_current(self: &Arc<Self>) {
         let _transition = self.console.live_transition();
-        if self.options().auto_refresh
+        if self.console.is_interactive()
+            && self.options().auto_refresh
             && self
                 .console
                 .live_driver()
@@ -619,7 +624,7 @@ impl LiveInner {
         let live_options = self.options();
         let interactive = console.is_interactive();
         let generation = self.session_generation.load(Ordering::Acquire);
-        let raw = if interactive || !live_options.transient {
+        let raw = if interactive {
             Some(self.render_stack_segments(console, &options))
         } else {
             None
@@ -639,24 +644,22 @@ impl LiveInner {
         let options = self.options();
         let alt_screen = self.alt_screen_active.load(Ordering::SeqCst);
         let console_options = self.console.options();
-        let (raw, render_panic) = if render_final
-            && !alt_screen
-            && self.console.is_terminal()
-            && (self.console.is_interactive() || !options.transient)
-        {
-            // The session driver may have stopped before its children. Render
-            // the last active display, never the driver's retired content.
-            // No Live locks are held across this user code. Complete teardown
-            // before propagating an unwind, without calling the renderer again.
-            match panic::catch_unwind(AssertUnwindSafe(|| {
-                final_live.current_renderable(&self.console, &console_options)
-            })) {
-                Ok(raw) => (Some(raw), None),
-                Err(payload) => (None, Some(payload)),
-            }
-        } else {
-            (None, None)
-        };
+        let (raw, render_panic) =
+            if render_final && !alt_screen && (self.console.is_interactive() || !options.transient)
+            {
+                // The session driver may have stopped before its children. Render
+                // the last active display, never the driver's retired content.
+                // No Live locks are held across this user code. Complete teardown
+                // before propagating an unwind, without calling the renderer again.
+                match panic::catch_unwind(AssertUnwindSafe(|| {
+                    final_live.current_renderable(&self.console, &console_options)
+                })) {
+                    Ok(raw) => (Some(raw), None),
+                    Err(payload) => (None, Some(payload)),
+                }
+            } else {
+                (None, None)
+            };
         // A caller can hold StdoutLock/StderrLock while printing through this
         // Console or stopping a handle. Never wait for those standard locks
         // while owning a lifecycle, override, or Console writer lock. Readers
@@ -674,7 +677,8 @@ impl LiveInner {
                         shape: render.shape,
                     };
                     let mut segments = Vec::new();
-                    let final_newline = raw.is_some();
+                    let terminal = self.console.is_terminal();
+                    let final_newline = terminal && raw.is_some();
                     if let Some(raw) = raw {
                         if self.console.is_interactive() {
                             let controls = render.position_cursor_controls();
@@ -688,19 +692,25 @@ impl LiveInner {
                             VerticalOverflowMethod::Visible,
                             raw,
                         ));
-                        segments.push(Segment::line());
+                        if terminal {
+                            segments.push(Segment::line());
+                        }
                     }
                     let screen = self.alt_screen_active.swap(false, Ordering::SeqCst);
                     LiveFinish {
                         segments,
-                        cleanup: render.cleanup_segments(screen, options.transient, final_newline),
+                        cleanup: if terminal {
+                            render.cleanup_segments(screen, options.transient, final_newline)
+                        } else {
+                            Vec::new()
+                        },
                         // A hook can panic before any final output is written. That
                         // path must restore the frame still visible on the terminal.
-                        unwritten_cleanup: previous_render.cleanup_segments(
-                            screen,
-                            options.transient,
-                            false,
-                        ),
+                        unwritten_cleanup: if terminal {
+                            previous_render.cleanup_segments(screen, options.transient, false)
+                        } else {
+                            Vec::new()
+                        },
                     }
                 })
             }));
@@ -943,9 +953,7 @@ impl LiveInner {
             return driver.refresh_display();
         }
 
-        if (self.console.is_terminal() && !self.console.is_dumb_terminal())
-            || !self.options().transient
-        {
+        if self.console.is_interactive() {
             return self.console.refresh_live();
         }
         Ok(())
@@ -983,7 +991,7 @@ struct StdioRedirectLease {
 
 impl StdioRedirectLease {
     fn reserve(console: &Console, options: &LiveOptions) -> io::Result<Option<Arc<Self>>> {
-        if (!options.redirect_stdout && !options.redirect_stderr) || console.is_dumb_terminal() {
+        if (!options.redirect_stdout && !options.redirect_stderr) || !console.is_interactive() {
             return Ok(None);
         }
 
@@ -1715,6 +1723,40 @@ mod tests {
         let stored = live.inner.options();
         assert!(!stored.auto_refresh);
         assert!((stored.refresh_per_second - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_live_pipe_skips_refresh_worker_and_frame_preparation() {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(false)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let render_calls = Arc::clone(&calls);
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .get_renderable(move || {
+            render_calls.fetch_add(1, Ordering::SeqCst);
+            Box::new(Text::new("final"))
+        });
+        live.start(true).unwrap();
+        live.refresh().unwrap();
+        console.print_plain("log");
+        assert!(lock_recover(&live.inner.refresh_thread).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(buffer.text(), "log\n");
+
+        live.stop().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(buffer.text(), "log\nfinal");
     }
 
     #[test]

@@ -303,6 +303,15 @@ restoration, including failed installation cleanup. Saved copies are
 close-on-exec. A Linux real-PTY regression compares descriptor counts across
 18 stdout-only, stderr-only, and combined capture cycles.
 
+Noninteractive Live sessions skip intermediate frame rendering and refresh
+workers while ordinary console messages pass through. The final nontransient
+snapshot uses the latest deferred content once, with its source line endings,
+styles, links and full height retained. Transient sessions remain silent.
+Regressions cover nested owner order, callback-created replacements, panic
+cleanup, export recording, and final write/flush errors without replay. Progress
+also propagates final snapshot failures on files and pipes. Noninteractive
+consoles cannot acquire the process stdio capture lease.
+
 Live proxies propagate output errors through `write_all` and `flush`, while
 direct `write` preserves accepted-byte accounting and defers delivery errors
 until before the next input. Failure-injection tests cover short writes,

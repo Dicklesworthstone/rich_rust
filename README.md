@@ -840,6 +840,12 @@ fn main() -> std::io::Result<()> {
 For external writers, use `live.stdout_proxy()` / `live.stderr_proxy()` to route output
 through the Live display.
 
+When output goes to a file or pipe, Live keeps refreshes silent and prints the
+latest content once on stop. Ordinary console messages still appear immediately.
+Transient and alternate-screen displays leave no final snapshot. Noninteractive
+sessions do not start a refresh worker or capture process stdout/stderr. Explicit
+`Live::stop` and `Progress::stop` report final-output write and flush failures.
+
 Proxy `write_all`, formatted writes, and `flush` now report destination I/O
 errors. Direct `write` reports the source bytes it accepted; an output error
 after acceptance is deferred to the next write or flush, before any new input

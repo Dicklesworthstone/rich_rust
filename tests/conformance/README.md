@@ -119,6 +119,14 @@ real-PTY or cross-Console process-global redirection behavior.
 Two further coordinated unit cases verify retained-driver refresh after an
 obsolete startup fails and prevent worker publication during final retirement.
 
+The `test_live_pipe_*` regressions in `tests/e2e_live.rs` check silent refreshes,
+the latest final snapshot, source line endings, styled recording, nested handle
+order, reentrant replacement, panic cleanup, and final sink errors. Their quiet
+refresh/final-only expectations were independently checked against Python Rich
+13.9.4. The Progress failure regression checks write and flush error propagation
+without replay. An inline test also verifies that pipe output never publishes
+a refresh worker or evaluates a frame factory before final stopping.
+
 The separate `tests/live_stdio_terminal.rs` harness uses Python's standard-library
 PTY support to execute ten isolated Unix scenarios with real stdout/stderr
 descriptors. It reproduces overlapping capture and owner-first teardown hanging

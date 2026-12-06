@@ -249,6 +249,70 @@ fn require_conflict(owner: &Live, contender: &Live) {
     }
 }
 
+fn run_noninteractive_output_child() {
+    #[derive(Clone, Default)]
+    struct FileOutput(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for FileOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    assert_capture((false, false));
+    let output = FileOutput::default();
+    let console = Console::builder()
+        .force_terminal(false)
+        .width(80)
+        .file(Box::new(output.clone()))
+        .build()
+        .shared();
+    let live = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            screen: false,
+            transient: false,
+            ..live_options(true, true)
+        },
+    )
+    .renderable(Text::new("FILE_INITIAL"));
+    live.start(true).unwrap();
+    assert_capture((false, false));
+    assert!(output.0.lock().unwrap().is_empty());
+    console.print_plain("FILE_LOG");
+    checkpoint("NONINTERACTIVE_READY", None);
+    live.update(Text::new("FILE_FINAL"), false);
+    live.stop().unwrap();
+    assert_capture((false, false));
+    assert_eq!(output.0.lock().unwrap().as_slice(), b"FILE_LOG\nFILE_FINAL");
+    checkpoint("NONINTERACTIVE_STOPPED", None);
+
+    let (owner, calls) = counted_live(test_console(), (true, true), "OWNER_FRAME");
+    owner.start(true).unwrap();
+    assert_capture((true, true));
+    output.0.lock().unwrap().clear();
+    // Quiet file output never reserves process stdio, including while another
+    // Console owns it. Its logs and final frame stay in the configured writer.
+    live.start(true).unwrap();
+    console.print_plain("FILE_WHILE_OWNED");
+    live.update(Text::new("FILE_AGAIN"), false);
+    live.stop().unwrap();
+    assert_capture((true, true));
+    assert_eq!(
+        output.0.lock().unwrap().as_slice(),
+        b"FILE_WHILE_OWNED\nFILE_AGAIN"
+    );
+    checkpoint("NONINTERACTIVE_WITH_OWNER", Some(&calls));
+    owner.stop().unwrap();
+    assert_capture((false, false));
+    checkpoint("NONINTERACTIVE_OWNER_STOPPED", None);
+}
+
 fn run_ownership_child(scenario: &str) {
     let (owner_mode, contender_mode) = match scenario {
         "stdout_stdout" => ((true, false), (true, false)),
@@ -285,7 +349,15 @@ fn run_ownership_child(scenario: &str) {
         counted_live(contender_console, contender_mode, "CONTENDER_FRAME");
     checkpoint("OWNER_READY", Some(&owner_calls));
 
-    require_conflict(&owner, &contender);
+    if scenario == "fresh_console" {
+        // This Console observed a pipe at construction. Its noninteractive
+        // Live never captures stdio, so it may coexist with the active owner.
+        contender
+            .start(true)
+            .expect("start independent noninteractive Live");
+    } else {
+        require_conflict(&owner, &contender);
+    }
     assert_capture(owner_mode);
     assert_eq!(contender_calls.load(Ordering::SeqCst), 0);
     // Stopping a refused handle must not restore somebody else's terminal.
@@ -318,10 +390,13 @@ fn run_ownership_child(scenario: &str) {
     contender
         .start(true)
         .expect("retry refused handle after release");
-    assert_capture(contender_mode);
-    // A late-created Console retains its nonterminal rendering capabilities,
-    // while the restored descriptors now allow actual stdio capture. Its
-    // transient noninteractive display does not invoke a render factory.
+    assert_capture(if scenario == "fresh_console" {
+        (false, false)
+    } else {
+        contender_mode
+    });
+    // A late-created Console retains its nonterminal rendering capabilities
+    // after the descriptors recover. It must still leave process stdio alone.
     let retry_calls = (scenario != "fresh_console").then_some(contender_calls.as_ref());
     checkpoint("CONTENDER_READY", retry_calls);
     contender.stop().expect("stop subsequent owner");
@@ -864,7 +939,14 @@ def run_case(scenario):
             collect(0.05)
 
     try:
-        if scenario == 'descriptor_cycles':
+        if scenario == 'noninteractive_output':
+            checkpoint('NONINTERACTIVE_READY', (0, 0, 0, 0))
+            checkpoint('NONINTERACTIVE_STOPPED', (0, 0, 0, 0))
+            checkpoint('NONINTERACTIVE_WITH_OWNER', (1, 0, 1, 0))
+            checkpoint('NONINTERACTIVE_OWNER_STOPPED', (1, 1, 1, 1))
+            for marker in [b'FILE_INITIAL', b'FILE_LOG', b'FILE_FINAL', b'FILE_WHILE_OWNED', b'FILE_AGAIN']:
+                assert marker not in transcript, f'file output escaped into process stdio: {marker!r}'
+        elif scenario == 'descriptor_cycles':
             checkpoint('DESCRIPTORS_BASELINE', (0, 0, 0, 0))
             checkpoint('DESCRIPTORS_STOPPED', (18, 18, 18, 18))
         elif scenario == 'descriptor_rollback':
@@ -984,7 +1066,7 @@ def run_case(scenario):
             checkpoint('OWNER_STOPPED', (1, 1, 1, 1))
             if scenario == 'fresh_console':
                 # This Console cached nonterminal capabilities while stdout was
-                # redirected, so retrying capture must not emit screen controls.
+                # redirected, so neither session may capture or change the screen.
                 checkpoint('CONTENDER_READY', (1, 1, 1, 1))
                 checkpoint('CONTENDER_STOPPED', (1, 1, 1, 1))
             else:
@@ -1033,6 +1115,18 @@ fn run_pty_harness(test_name: &str, scenarios: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn live_noninteractive_output_does_not_capture_terminal() {
+    if std::env::var_os(CHILD_SCENARIO).is_some() {
+        run_noninteractive_output_child();
+    } else {
+        run_pty_harness(
+            "live_noninteractive_output_does_not_capture_terminal",
+            "noninteractive_output",
+        );
+    }
 }
 
 #[test]
