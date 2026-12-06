@@ -20,6 +20,130 @@ use rich_rust::text::Text;
 
 const CHILD_SCENARIO: &str = "RICH_RUST_INTERNAL_LIVE_STDIO_PTY_SCENARIO";
 
+#[test]
+fn stderr_console_preserves_pipeline_and_routes_live_output() {
+    const CASE: &str = "RICH_RUST_TEST_STDERR_CONSOLE";
+    if let Ok(mode) = std::env::var(CASE) {
+        let redirect_out = mode.contains('o');
+        let redirect_err = mode.contains('e');
+        let tty_out = io::stdout().is_terminal();
+        let tty_err = io::stderr().is_terminal();
+        let console = Console::builder()
+            .stderr(true)
+            .record(true)
+            .build()
+            .shared();
+        assert_eq!(console.is_terminal(), tty_err);
+        assert_eq!(console.color_system().is_some(), tty_err);
+
+        io::stdout().write_all(b"PIPE_BEGIN\n").unwrap();
+        let live = Live::with_options(console.clone(), live_options(redirect_out, redirect_err))
+            .renderable(Text::new("diagnostic frame"));
+        live.start(true).unwrap();
+        if tty_err {
+            assert_eq!((console.width(), console.height()), (63, 19));
+        }
+        assert_eq!(
+            io::stdout().is_terminal(),
+            tty_out && !(tty_err && redirect_out)
+        );
+        assert_eq!(io::stderr().is_terminal(), tty_err && !redirect_err);
+        io::stdout().write_all(b"data row\n").unwrap();
+        io::stderr().write_all(b"diagnostic raw\n").unwrap();
+        console.print_plain("diagnostic message");
+        live.stop().unwrap();
+        assert_eq!(io::stdout().is_terminal(), tty_out);
+        assert_eq!(io::stderr().is_terminal(), tty_err);
+        console.print_plain("diagnostic after stop");
+        if !tty_out && tty_err {
+            let custom = Console::builder()
+                .stderr(true)
+                .file(Box::new(io::sink()))
+                .build()
+                .shared();
+            let custom_live = Live::with_options(custom.clone(), live_options(true, true));
+            custom_live.start(false).unwrap();
+            assert!(io::stderr().is_terminal());
+            custom.print_plain("custom sink only");
+            custom_live.stop().unwrap();
+        }
+        io::stdout().write_all(b"PIPE_END\n").unwrap();
+        let recorded = console.export_recorded_text(false, false);
+        assert_eq!(
+            recorded.contains("data row"),
+            tty_err && tty_out && redirect_out
+        );
+        assert_eq!(recorded.contains("diagnostic raw"), tty_err && redirect_err);
+        return;
+    }
+
+    // Use independent endpoints so a frame or replay sent to the wrong
+    // destination is observable. Closing each slave after the child exits
+    // lets the parent collect the short terminal transcripts through EOF.
+    let driver = r#"
+import errno, fcntl, os, pty, struct, subprocess, sys, termios
+
+def transcript(fd):
+    result = bytearray()
+    try:
+        while chunk := os.read(fd, 65536):
+            result.extend(chunk)
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+    finally:
+        os.close(fd)
+    return bytes(result).replace(b'\r\n', b'\n')
+
+for out_tty, err_tty in [(False, True), (True, False), (True, True)]:
+    for mode in ['-', 'o', 'e', 'oe']:
+        out, out_slave = pty.openpty() if out_tty else (None, subprocess.PIPE)
+        err, err_slave = pty.openpty() if err_tty else (None, subprocess.PIPE)
+        if out_tty:
+            fcntl.ioctl(out_slave, termios.TIOCSWINSZ, struct.pack('HHHH',27,99,0,0))
+        if err_tty:
+            fcntl.ioctl(err_slave, termios.TIOCSWINSZ, struct.pack('HHHH',19,63,0,0))
+        env = dict(os.environ, RICH_RUST_TEST_STDERR_CONSOLE=mode, TERM='xterm-256color', FORCE_COLOR='0')
+        env.pop('NO_COLOR', None)
+        proc = subprocess.run([sys.argv[1], '--exact', sys.argv[2], '--nocapture'],
+            stdout=out_slave, stderr=err_slave, stdin=subprocess.DEVNULL,
+            env=env, start_new_session=True, timeout=10)
+        if out_tty:
+            os.close(out_slave)
+        if err_tty:
+            os.close(err_slave)
+        stdout = transcript(out) if out_tty else proc.stdout
+        stderr = transcript(err) if err_tty else proc.stderr
+        context = (out_tty, err_tty, mode, stdout, stderr)
+        assert proc.returncode == 0, context
+        data = stdout.split(b'PIPE_BEGIN\n', 1)[1].split(b'PIPE_END\n', 1)[0]
+        captured_out = err_tty and out_tty and 'o' in mode
+        assert data == (b'' if captured_out else b'data row\n'), context
+        assert stderr.count(b'data row') == int(captured_out), context
+        assert b'custom sink only' not in stdout + stderr, context
+        for marker in [b'diagnostic raw', b'diagnostic message', b'diagnostic after stop']:
+            assert stderr.count(marker) == 1, context
+"#;
+    let output = Command::new("python3")
+        .args(["-c", driver])
+        .arg(std::env::current_exe().unwrap())
+        .arg("stderr_console_preserves_pipeline_and_routes_live_output")
+        .output();
+    match output {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("SKIP stderr console terminal regression: python3 is unavailable");
+        }
+        result => {
+            let output = result.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
 fn test_console() -> Arc<Console> {
     Console::builder()
         .width(80)

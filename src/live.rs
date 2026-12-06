@@ -761,22 +761,16 @@ impl LiveInner {
             return Ok(());
         }
 
-        let options = self.options();
-        let mut redirect = StdioRedirect::start(
-            &self.console,
-            options.redirect_stdout,
-            options.redirect_stderr,
-            lease,
-        )?;
+        let mut redirect = StdioRedirect::start(&self.console, lease)?;
 
         // The pump waits for this startup transition, so captured output
         // cannot be replayed until its bypass writer and Live hook are ready.
-        if let Some(stdout) = redirect.stdout_override.clone() {
-            let original = self
-                .console
-                .swap_file(Box::new(OverrideWriter { inner: stdout }));
-            redirect.console_original_writer = Some(original);
-        }
+        let bypass = if self.console.writes_to_stderr() {
+            redirect.stderr_override.clone().map(OverrideWriter::boxed)
+        } else {
+            redirect.stdout_override.clone().map(OverrideWriter::boxed)
+        };
+        redirect.console_original_writer = bypass.map(|writer| self.console.swap_file(writer));
 
         *lock_recover(&self.stdio_redirect) = Some(redirect);
         Ok(())
@@ -963,6 +957,12 @@ struct OverrideWriter<T> {
     inner: Arc<Mutex<T>>,
 }
 
+impl<T: Write + Send + 'static> OverrideWriter<T> {
+    fn boxed(inner: Arc<Mutex<T>>) -> Box<dyn Write + Send> {
+        Box::new(Self { inner })
+    }
+}
+
 impl<T: Write> Write for OverrideWriter<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         lock_recover(&*self.inner).write(buf)
@@ -976,7 +976,10 @@ impl<T: Write> Write for OverrideWriter<T> {
 static STDIO_REDIRECT_OWNED: Mutex<bool> = Mutex::new(false);
 
 /// A shared startup/session reservation, never a lock held across user code.
-struct StdioRedirectLease;
+struct StdioRedirectLease {
+    stdout: bool,
+    stderr: bool,
+}
 
 impl StdioRedirectLease {
     fn reserve(console: &Console, options: &LiveOptions) -> io::Result<Option<Arc<Self>>> {
@@ -984,7 +987,7 @@ impl StdioRedirectLease {
             return Ok(None);
         }
 
-        // Check ownership before probing stdout: an owner's pipe is not a
+        // Check ownership before probing stdio: an owner's pipe is not a
         // terminal, including for Consoles constructed while capture is active.
         // Serialize this short probe so concurrent non-TTY starts never see a
         // temporary reservation as a real owner. No writes or callbacks occur
@@ -996,11 +999,23 @@ impl StdioRedirectLease {
                 "Live stdout/stderr capture is active or completing shutdown; reuse the active Console, disable redirection, or retry after its final stop",
             ));
         }
-        if !io::stdout().is_terminal() {
+        let stdout_is_terminal = io::stdout().is_terminal();
+        let destination_is_terminal = if console.writes_to_stderr() {
+            io::stderr().is_terminal()
+        } else {
+            stdout_is_terminal
+        };
+        // A diagnostic Live display must leave a piped stdout available for
+        // data, even with Live's default redirect_stdout setting.
+        let stdout = options.redirect_stdout && stdout_is_terminal;
+        if !destination_is_terminal || (!stdout && !options.redirect_stderr) {
             return Ok(None);
         }
         *owned = true;
-        Ok(Some(Arc::new(Self)))
+        Ok(Some(Arc::new(Self {
+            stdout,
+            stderr: options.redirect_stderr,
+        })))
     }
 }
 
@@ -1084,15 +1099,10 @@ struct StdioRedirect {
 }
 
 impl StdioRedirect {
-    fn start(
-        console: &Arc<Console>,
-        redirect_stdout: bool,
-        redirect_stderr: bool,
-        lease: Arc<StdioRedirectLease>,
-    ) -> io::Result<Self> {
+    fn start(console: &Arc<Console>, lease: Arc<StdioRedirectLease>) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let stdout_pipe = redirect_stdout.then(CaptureReader::pipe).transpose()?;
-        let stderr_pipe = redirect_stderr.then(CaptureReader::pipe).transpose()?;
+        let stdout_pipe = lease.stdout.then(CaptureReader::pipe).transpose()?;
+        let stderr_pipe = lease.stderr.then(CaptureReader::pipe).transpose()?;
         let (stdout, stdout_writer) = stdout_pipe.unzip();
         let (stderr, stderr_writer) = stderr_pipe.unzip();
         let mut redirect = Self {

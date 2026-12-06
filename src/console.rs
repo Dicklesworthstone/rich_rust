@@ -486,6 +486,12 @@ pub struct Console {
     height: Option<usize>,
     /// Use ASCII-safe box characters.
     safe_box: bool,
+    /// Whether the Console targets process stderr rather than stdout.
+    stderr: bool,
+    // Live temporarily replaces the process descriptor. Keep the terminal
+    // available for viewport queries, including resizes during capture.
+    #[cfg(unix)]
+    stderr_terminal: Option<std::os::fd::OwnedFd>,
     /// Output stream (defaults to stdout).
     file: Mutex<Box<dyn Write + Send>>,
     // Odd while the console's own writer is on the alternate screen. Changes
@@ -536,9 +542,17 @@ impl Console {
     /// Create a new console with default settings.
     #[must_use]
     pub fn new() -> Self {
-        let is_terminal = terminal::is_terminal();
+        Self::with_standard_stream(false)
+    }
+
+    fn with_standard_stream(stderr: bool) -> Self {
+        let (file, is_terminal): (Box<dyn Write + Send>, bool) = if stderr {
+            (Box::new(io::stderr()), terminal::is_stderr_terminal())
+        } else {
+            (Box::new(io::stdout()), terminal::is_terminal())
+        };
         let detected_color_system = if is_terminal {
-            terminal::detect_color_system()
+            terminal::detect_color_system_forced(true)
         } else {
             None
         };
@@ -556,7 +570,15 @@ impl Console {
             width: None,
             height: None,
             safe_box: false,
-            file: Mutex::new(Box::new(io::stdout())),
+            stderr,
+            #[cfg(unix)]
+            stderr_terminal: if stderr && io::IsTerminal::is_terminal(&io::stderr()) {
+                use std::os::fd::AsFd;
+                io::stderr().as_fd().try_clone_to_owned().ok()
+            } else {
+                None
+            },
+            file: Mutex::new(file),
             screen_generation: AtomicUsize::new(0),
             buffer: Mutex::new(Vec::new()),
             is_terminal,
@@ -582,28 +604,53 @@ impl Console {
     /// Get the console width.
     #[must_use]
     pub fn width(&self) -> usize {
-        self.width.unwrap_or_else(terminal::get_terminal_width)
+        self.width.unwrap_or_else(|| self.terminal_size().width)
     }
 
     /// Get the console height.
     #[must_use]
     pub fn height(&self) -> usize {
-        self.height.unwrap_or_else(terminal::get_terminal_height)
+        self.height.unwrap_or_else(|| self.terminal_size().height)
     }
 
     /// Get the console dimensions.
     #[must_use]
     pub fn size(&self) -> ConsoleDimensions {
-        ConsoleDimensions {
-            width: self.width(),
-            height: self.height(),
+        if let (Some(width), Some(height)) = (self.width, self.height) {
+            return ConsoleDimensions { width, height };
         }
+        let detected = self.terminal_size();
+        ConsoleDimensions {
+            width: self.width.unwrap_or(detected.width),
+            height: self.height.unwrap_or(detected.height),
+        }
+    }
+
+    fn terminal_size(&self) -> ConsoleDimensions {
+        #[cfg(unix)]
+        if let Some(terminal) = &self.stderr_terminal
+            && let Ok(size) = rustix::termios::tcgetwinsize(terminal)
+            && size.ws_col > 0
+            && size.ws_row > 0
+        {
+            return ConsoleDimensions {
+                width: usize::from(size.ws_col),
+                height: usize::from(size.ws_row),
+            };
+        }
+        terminal::get_terminal_size()
+            .map(|(width, height)| ConsoleDimensions { width, height })
+            .unwrap_or_default()
     }
 
     /// Check if this console outputs to a terminal.
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         self.force_terminal.unwrap_or(self.is_terminal)
+    }
+
+    pub(crate) const fn writes_to_stderr(&self) -> bool {
+        self.stderr
     }
 
     /// Get the color system in use.
@@ -687,14 +734,15 @@ impl Console {
     /// Create console options for rendering.
     #[must_use]
     pub fn options(&self) -> ConsoleOptions {
+        let size = self.size();
         ConsoleOptions {
-            size: self.size(),
+            size,
             legacy_windows: false,
             min_width: 1,
-            max_width: self.width(),
+            max_width: size.width,
             is_terminal: self.is_terminal(),
             encoding: String::from("utf-8"),
-            max_height: self.height(),
+            max_height: size.height,
             justify: None,
             overflow: None,
             no_wrap: None,
@@ -2706,6 +2754,7 @@ enum ColorSystemSetting {
 /// Builder for creating a Console with custom settings.
 #[derive(Default)]
 pub struct ConsoleBuilder {
+    stderr: bool,
     record: bool,
     color_system: ColorSystemSetting,
     force_terminal: Option<bool>,
@@ -2724,6 +2773,7 @@ pub struct ConsoleBuilder {
 impl std::fmt::Debug for ConsoleBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsoleBuilder")
+            .field("stderr", &self.stderr)
             .field("record", &self.record)
             .field("color_system", &self.color_system)
             .field("force_terminal", &self.force_terminal)
@@ -2745,6 +2795,16 @@ impl std::fmt::Debug for ConsoleBuilder {
 }
 
 impl ConsoleBuilder {
+    /// Write to standard error and detect terminal capabilities on that stream.
+    ///
+    /// An explicit [`file`](Self::file) takes precedence in either builder order.
+    /// A Live display on stderr leaves piped stdout available for program data.
+    #[must_use]
+    pub const fn stderr(mut self, enabled: bool) -> Self {
+        self.stderr = enabled;
+        self
+    }
+
     /// Record printed output for text, HTML and SVG export from the first print.
     #[must_use]
     pub fn record(mut self, enabled: bool) -> Self {
@@ -2850,7 +2910,7 @@ impl ConsoleBuilder {
     /// Build the console.
     #[must_use]
     pub fn build(self) -> Console {
-        let mut console = Console::new();
+        let mut console = Console::with_standard_stream(self.stderr && self.file.is_none());
         *console.record.get_mut() = self.record;
 
         console.force_terminal = self.force_terminal;
@@ -5191,6 +5251,24 @@ mod tests {
 
         fn total_bytes(&self) -> usize {
             self.writes.lock().unwrap().iter().sum()
+        }
+    }
+
+    #[test]
+    fn explicit_file_takes_precedence_over_stderr_in_either_order() {
+        for file_first in [true, false] {
+            let writer = TrackingWriter::new();
+            let file = Box::new(writer.clone());
+            let builder = Console::builder().force_terminal(false);
+            let console = if file_first {
+                builder.file(file).stderr(true)
+            } else {
+                builder.stderr(true).file(file)
+            }
+            .build();
+            assert!(!console.writes_to_stderr());
+            console.print_plain("custom");
+            assert_eq!(writer.total_bytes(), b"custom\n".len());
         }
     }
 

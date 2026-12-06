@@ -321,6 +321,17 @@ use rich_rust::prelude::*;
 let console = Console::new();
 ```
 
+For a CLI that writes data to stdout, send diagnostics to stderr.
+
+```rust
+let diagnostics = Console::builder().stderr(true).build();
+diagnostics.print("[yellow]Skipped a row with a missing date[/]");
+```
+
+The diagnostic console checks stderr for terminal and color support. Its
+Live displays leave piped stdout available for data even with the default
+redirection settings. An explicit `.file(...)` takes precedence over `.stderr(true)`.
+
 ### 2. Print Styled Text
 
 ```rust
