@@ -3272,6 +3272,18 @@ A process stdio `flush()` does not transmit a flush event through an OS pipe;
 callers requiring immediate partial output can use and flush a `LiveWriter`
 proxy.
 
+Proxy flush prints a complete partial line with its established newline. If
+trailing bytes can still complete a UTF-8 character, or a final escape command
+is unfinished, the complete raw logical line remains buffered. ANSI completeness
+probing leaves decoder style and hyperlink state untouched. The underlying
+console is still flushed, and a failure does not consume the deferred line.
+`LiveWriter::finish` supplies an actual EOF boundary: malformed UTF-8 is replaced,
+unfinished ANSI commands use the decoder's existing discard/recovery behavior,
+and attempted output is consumed once even if delivery fails. It reports a
+previously deferred output error before consuming a remaining tail, allowing
+the caller to handle the error and finish again. The process capture pump uses
+this finalizer for both stream tails after its readers have completed.
+
 Startup owns a registration generation. Failed terminal setup or initial
 refresh removes only that registration and attempts cleanup without rendering
 the failed content again. A callback-started child retains the original driver;

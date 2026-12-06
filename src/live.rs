@@ -126,13 +126,16 @@ impl Clone for Live {
 
 /// Write-only proxy that routes output through the Console during Live.
 ///
-/// Complete lines are decoded and printed together; a final partial line is
-/// printed by [`Write::flush`]. A successful [`Write::write`] accepts all supplied
+/// Complete lines are decoded and printed together; a complete partial line is
+/// printed by [`Write::flush`] with a newline. A trailing incomplete UTF-8
+/// character or ANSI sequence defers that whole line until more input arrives.
+/// Call [`Self::finish`] at end of input to resolve any remaining incomplete tail.
+/// A successful [`Write::write`] accepts all supplied
 /// source bytes into the proxy. If printing those bytes fails, the error is
 /// deferred until the next write (before accepting any new bytes) or flush.
 /// [`Write::write_all`] reports the output error before returning, so formatted
 /// writes also report failures promptly; its input may already be accepted.
-/// Always flush the proxy to emit its final tail and observe pending errors.
+/// Always finish the proxy to emit its final tail and observe pending errors.
 ///
 /// An error may follow partial terminal output, so attempted complete lines
 /// are consumed without automatic replay. An incomplete tail that has not yet
@@ -154,6 +157,43 @@ impl LiveWriter {
             decoder: AnsiDecoder::new(),
             pending_error: None,
         }
+    }
+
+    /// Finish the current input, emitting a final partial line with a newline.
+    ///
+    /// Unlike [`Write::flush`], this treats incomplete UTF-8 as malformed input
+    /// and uses replacement characters. Incomplete ANSI commands are discarded
+    /// with the same recovery behavior as [`AnsiDecoder::decode_line`].
+    /// A deferred output error is returned before consuming any buffered tail;
+    /// call again to finish that tail after handling the error.
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.flush_buffer(true)
+    }
+
+    fn flush_buffer(&mut self, end_of_input: bool) -> io::Result<()> {
+        if let Some(error) = self.take_error() {
+            return Err(error);
+        }
+        if self.buffer.is_empty() {
+            return self.console.flush_output();
+        }
+        if !end_of_input && incomplete_utf8_tail(&self.buffer) {
+            return self.console.flush_output();
+        }
+        let remainder = String::from_utf8_lossy(&self.buffer);
+        let line = Self::normalize_trailing_cr(&remainder);
+        let mut decoded = if end_of_input {
+            self.decoder.decode_line(line)
+        } else if let Some(decoded) = self.decoder.decode_line_if_complete(line) {
+            decoded
+        } else {
+            return self.console.flush_output();
+        };
+        // Consume only an attempted output batch. Deferred fragments above
+        // retain both their source bytes and the decoder's previous state.
+        self.buffer.clear();
+        decoded.end = "\n".to_string();
+        self.print_text(&decoded)
     }
 
     fn normalize_trailing_cr(line: &str) -> &str {
@@ -237,19 +277,23 @@ impl io::Write for LiveWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(error) = self.take_error() {
-            return Err(error);
+        self.flush_buffer(false)
+    }
+}
+
+fn incomplete_utf8_tail(mut bytes: &[u8]) -> bool {
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(_) => return false,
+            Err(error) => {
+                let Some(invalid_length) = error.error_len() else {
+                    return true;
+                };
+                // Known malformed bytes retain the existing lossy recovery.
+                // Continue checking in case a later code point is incomplete.
+                bytes = &bytes[error.valid_up_to() + invalid_length..];
+            }
         }
-        if self.buffer.is_empty() {
-            return self.console.flush_output();
-        }
-        let remainder = String::from_utf8_lossy(&self.buffer).to_string();
-        self.buffer.clear();
-        let mut decoded = self
-            .decoder
-            .decode_line(Self::normalize_trailing_cr(&remainder));
-        decoded.end = "\n".to_string();
-        self.print_text(&decoded)
     }
 }
 
@@ -1212,12 +1256,12 @@ impl StdioRedirect {
         let stdout = if stdout.buffer.is_empty() {
             Ok(())
         } else {
-            stdout.flush()
+            stdout.finish()
         };
         let stderr = if stderr.buffer.is_empty() {
             Ok(())
         } else {
-            stderr.flush()
+            stderr.finish()
         };
         result.and(stdout).and(stderr)
     }
@@ -2253,6 +2297,207 @@ mod tests {
         writer.flush().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(buffer.text(), "one\ntwo\ntail\n");
+    }
+
+    #[test]
+    fn test_live_writer_flush_preserves_every_split_utf8_character() {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(80)
+            .highlight(false)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let source = "café界🐱\n";
+        for split in (1..source.len()).filter(|&split| !source.is_char_boundary(split)) {
+            buffer.clear();
+            let mut writer = LiveWriter::new(Arc::clone(&console));
+            writer.write_all(&source.as_bytes()[..split]).unwrap();
+            writer.flush().unwrap();
+            writer.flush().unwrap();
+            assert_eq!(buffer.text(), "", "flush at byte {split}");
+            writer.write_all(&source.as_bytes()[split..]).unwrap();
+            writer.flush().unwrap();
+            assert_eq!(buffer.text(), source, "split at byte {split}");
+        }
+
+        // Known malformed bytes before an incomplete character must not hide
+        // that later boundary or cause the valid continuation to be replaced.
+        buffer.clear();
+        let mut writer = LiveWriter::new(console);
+        writer.write_all(b"bad \xff caf\xc3").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(buffer.text(), "");
+        writer.write_all(b"\xa9\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(buffer.text(), "bad \u{fffd} café\n");
+    }
+
+    #[test]
+    fn test_live_writer_flush_preserves_split_ansi_styles_and_links() {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(80)
+            .highlight(false)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let link = "https://example.test";
+        let cases = [
+            ("\x1b[31m", "\x1b[0m", 1, None, None),
+            (
+                "\x1b]8;;https://example.test\x07",
+                "\x1b]8;;\x07",
+                4,
+                Some(link),
+                Some(4),
+            ),
+            (
+                "\x1b]8;;https://example.test\x1b\\",
+                "\x1b]8;;\x1b\\",
+                4,
+                Some(link),
+                Some(4),
+            ),
+            ("\x1b(B", "\x1b(B", 4, None, Some(4)),
+        ];
+        for (open, close, body_color, body_link, suffix_color) in cases {
+            let source = format!("prefix {open}value{close} suffix\n");
+            let splits = (1..open.len())
+                .map(|offset| 7 + offset)
+                .chain((1..close.len()).map(|offset| 12 + open.len() + offset));
+            for split in splits {
+                let mut writer = LiveWriter::new(Arc::clone(&console));
+                writer.write_all(b"\x1b[34mprior\n").unwrap();
+                buffer.clear();
+                console.begin_capture();
+                writer.write_all(&source.as_bytes()[..split]).unwrap();
+                writer.flush().unwrap();
+                writer.flush().unwrap();
+                assert_eq!(buffer.text(), "", "sequence {open:?}, byte {split}");
+                writer.write_all(&source.as_bytes()[split..]).unwrap();
+                writer.flush().unwrap();
+                assert_eq!(buffer.text(), "prefix value suffix\n");
+                let segments = console.end_capture();
+                let style_for = |needle: &str| {
+                    segments
+                        .iter()
+                        .find(|segment| segment.text.contains(needle))
+                        .expect("visible text must survive fragmented commands")
+                        .style
+                        .as_ref()
+                };
+                let prefix = style_for("prefix").unwrap();
+                assert_eq!(prefix.color, Some(crate::color::Color::from_ansi(4)));
+                assert!(prefix.link.is_none());
+                let body = style_for("value").unwrap();
+                assert_eq!(body.color, Some(crate::color::Color::from_ansi(body_color)));
+                assert_eq!(body.link.as_deref(), body_link);
+                let suffix = style_for("suffix");
+                assert_eq!(
+                    suffix.and_then(|style| style.color.clone()),
+                    suffix_color.map(crate::color::Color::from_ansi)
+                );
+                assert!(suffix.and_then(|style| style.link.as_deref()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_live_writer_finish_recovers_incomplete_input_once() {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(80)
+            .highlight(false)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let cases: &[(&[u8], &str)] = &[
+            (b"utf8 \xf0\x9f", "utf8 \u{fffd}\n"),
+            (b"\x1b[31mansi \x1b[", "ansi \n"),
+            (b"osc \x1b]8;;https://example.test\x1b", "osc \n"),
+        ];
+        for &(source, expected) in cases {
+            buffer.clear();
+            let mut writer = LiveWriter::new(Arc::clone(&console));
+            writer.write_all(source).unwrap();
+            writer.flush().unwrap();
+            assert_eq!(buffer.text(), "");
+            writer.finish().unwrap();
+            assert_eq!(buffer.text(), expected);
+            writer.finish().unwrap();
+            assert_eq!(buffer.text(), expected, "finish must not replay output");
+        }
+
+        // Complete partial lines, including known malformed UTF-8, retain
+        // the established flush behavior: print once and append a newline.
+        buffer.clear();
+        let mut writer = LiveWriter::new(console);
+        writer.write_all(b"known \xff").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(buffer.text(), "known \u{fffd}\n");
+        writer.write_all(b"complete").unwrap();
+        writer.flush().unwrap();
+        writer.finish().unwrap();
+        assert_eq!(buffer.text(), "known \u{fffd}\ncomplete\n");
+    }
+
+    #[test]
+    fn test_live_writer_failed_flush_retains_incomplete_source() {
+        struct FailFlush {
+            buffer: SharedBuffer,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl Write for FailFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.buffer.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush failure"))
+                } else {
+                    self.buffer.flush()
+                }
+            }
+        }
+
+        let buffer = SharedBuffer::new();
+        let fail = Arc::new(AtomicBool::new(false));
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(80)
+            .highlight(false)
+            .file(Box::new(FailFlush {
+                buffer: buffer.clone(),
+                fail: Arc::clone(&fail),
+            }))
+            .build()
+            .shared();
+        let mut writer = LiveWriter::new(console);
+        writer.write_all(b"prefix \x1b[31mcaf\xc3").unwrap();
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(
+            writer.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(buffer.text(), "");
+        writer.write_all(b"\xa9\x1b[0m\n").unwrap();
+        writer.finish().unwrap();
+        assert_eq!(buffer.text(), "prefix café\n");
+    }
+
+    #[test]
+    fn test_stdio_pump_finishes_incomplete_utf8_and_ansi_at_eof() {
+        let (output, _) = pump_chunks(&[
+            (StdioStream::Stdout, b"out \xf0\x9f"),
+            (StdioStream::Stderr, b"err \x1b[31"),
+        ]);
+        assert_eq!(output, "out \u{fffd}\nerr \n");
     }
 
     fn pump_chunks(chunks: &[(StdioStream, &[u8])]) -> (String, Vec<Segment<'static>>) {

@@ -159,6 +159,15 @@ ANSI styles, malformed input recovery, and flushing only received partial tails.
 These are Rust capture regressions, not new Python fixtures or proof that stop
 drains unread pipes.
 
+The ANSI and LiveWriter fragment regressions exercise every interior byte split
+of representative Unicode characters, SGR commands, OSC8 open/close sequences
+with BEL and ST terminators, and character-set designators. Flush must defer
+incomplete source without altering prior styles or links; complete-line behavior
+remains unchanged. Separate tests check failed underlying flushes and explicit
+EOF recovery via `LiveWriter::finish`, including both capture-pump tails. These
+tests reproduce lost Unicode and leaked ANSI fragments without changing the
+Python fixture corpus or claiming complete terminal-emulation parity.
+
 A further real-PTY scenario stops Live inside its redirected-output callback,
 pauses that callback, and verifies that another Console receives `WouldBlock`
 without terminal side effects. The old line and partial tail must appear before

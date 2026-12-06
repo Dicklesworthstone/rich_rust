@@ -329,6 +329,14 @@ streams after errors; ordinary stop reports its first delivery error after
 restoring state and joining workers. Synthetic pump regressions verify first
 error preservation, both tails, lock release, cleanup, and subsequent restart.
 
+Explicit proxy flushes retain a whole logical line when its trailing UTF-8
+character or ANSI sequence is incomplete. Probing completeness does not advance
+decoder colors or hyperlinks. Complete partial lines retain the existing newline
+behavior; `LiveWriter::finish` resolves actual EOF using established malformed
+input recovery, and the capture pump finishes both tails. Seven inline regressions
+cover Unicode byte boundaries, SGR/OSC8/designator splits, previous decoder state,
+known malformed prefixes, deferred flush failures, and one-time EOF output.
+
 Captured stdout/stderr use independent line buffers and ANSI decoder state.
 Partial reads preserve line boundaries and split Unicode; malformed UTF-8 is
 replaced within its own line so later output continues. Three additional real-PTY

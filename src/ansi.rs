@@ -80,60 +80,37 @@ impl AnsiDecoder {
         let mut rest = line;
         while let Some((plain, after_esc)) = rest.split_once('\x1b') {
             self.append_plain(&mut text, plain);
-            rest = match after_esc.as_bytes().first() {
-                Some(b'[') => {
-                    let csi = &after_esc[1..];
-                    // Parameters and intermediates are ASCII. Stop at the first
-                    // other byte so a broken CSI can't swallow Unicode or a new ESC.
-                    let end = csi
-                        .bytes()
-                        .position(|b| !(0x20..=0x3f).contains(&b))
-                        .unwrap_or(csi.len());
-                    match csi.as_bytes().get(end) {
-                        Some(b'm') => {
-                            self.apply_sgr(&csi[..end]);
-                            &csi[end + 1..]
-                        }
-                        Some(0x40..=0x7e) => &csi[end + 1..],
-                        _ => &csi[end..],
-                    }
+            rest = match scan_escape(after_esc) {
+                EscapeSequence::Sgr(params, tail) => {
+                    self.apply_sgr(params);
+                    tail
                 }
-                Some(b']') => {
-                    let osc = &after_esc[1..];
-                    let end = osc.find(['\x07', '\x1b']).unwrap_or(osc.len());
-                    let tail = &osc[end..];
-                    if let Some(after) = tail
-                        .strip_prefix('\x07')
-                        .or_else(|| tail.strip_prefix("\x1b\\"))
-                    {
-                        self.apply_osc(&osc[..end]);
-                        after
-                    } else {
-                        // Discard incomplete OSC contents and resume at the
-                        // next control sequence (or end of line).
-                        tail
-                    }
+                EscapeSequence::Osc(content, tail) => {
+                    self.apply_osc(content);
+                    tail
                 }
-                Some(0x20..=0x2f) => {
-                    // Character-set designators such as ESC ( B have one or
-                    // more ASCII intermediate bytes before their final byte.
-                    let end = after_esc
-                        .bytes()
-                        .take_while(|b| (0x20..=0x2f).contains(b))
-                        .count();
-                    if matches!(after_esc.as_bytes().get(end), Some(0x30..=0x7e)) {
-                        &after_esc[end + 1..]
-                    } else {
-                        &after_esc[end..]
-                    }
-                }
-                Some(0x30..=0x7e) => &after_esc[1..],
-                _ => after_esc,
+                EscapeSequence::Ignored(tail) => tail,
+                EscapeSequence::Incomplete => "",
             };
         }
         self.append_plain(&mut text, rest);
 
         text
+    }
+
+    /// Decode a buffered line only when its final escape sequence is complete.
+    /// An incomplete line leaves all style and hyperlink state untouched.
+    pub(crate) fn decode_line_if_complete(&mut self, line: &str) -> Option<Text> {
+        let mut rest = line.rsplit_once('\r').map_or(line, |(_, after)| after);
+        while let Some((_, after_esc)) = rest.split_once('\x1b') {
+            rest = match scan_escape(after_esc) {
+                EscapeSequence::Sgr(_, tail)
+                | EscapeSequence::Osc(_, tail)
+                | EscapeSequence::Ignored(tail) => tail,
+                EscapeSequence::Incomplete => return None,
+            };
+        }
+        Some(self.decode_line(line))
     }
 
     fn append_plain(&self, text: &mut Text, plain: &str) {
@@ -405,6 +382,66 @@ impl AnsiDecoder {
     }
 }
 
+enum EscapeSequence<'a> {
+    Sgr(&'a str, &'a str),
+    Osc(&'a str, &'a str),
+    Ignored(&'a str),
+    Incomplete,
+}
+
+/// Read the bytes following ESC without changing decoder state. Complete-input
+/// decoding discards an incomplete sequence; streaming callers can retain it.
+fn scan_escape(after_esc: &str) -> EscapeSequence<'_> {
+    match after_esc.as_bytes().first() {
+        Some(b'[') => {
+            let csi = &after_esc[1..];
+            // Parameters and intermediates are ASCII. A malformed CSI must
+            // recover at Unicode or another ESC without swallowing either.
+            let end = csi
+                .bytes()
+                .position(|byte| !(0x20..=0x3f).contains(&byte))
+                .unwrap_or(csi.len());
+            match csi.as_bytes().get(end) {
+                Some(b'm') => EscapeSequence::Sgr(&csi[..end], &csi[end + 1..]),
+                Some(0x40..=0x7e) => EscapeSequence::Ignored(&csi[end + 1..]),
+                Some(_) => EscapeSequence::Ignored(&csi[end..]),
+                None => EscapeSequence::Incomplete,
+            }
+        }
+        Some(b']') => {
+            let osc = &after_esc[1..];
+            let Some(end) = osc.find(['\x07', '\x1b']) else {
+                return EscapeSequence::Incomplete;
+            };
+            let tail = &osc[end..];
+            if let Some(after) = tail
+                .strip_prefix('\x07')
+                .or_else(|| tail.strip_prefix("\x1b\\"))
+            {
+                EscapeSequence::Osc(&osc[..end], after)
+            } else {
+                // A new escape aborts a malformed OSC. A lone trailing ESC
+                // remains incomplete until its possible ST terminator arrives.
+                EscapeSequence::Ignored(tail)
+            }
+        }
+        Some(0x20..=0x2f) => {
+            let end = after_esc
+                .bytes()
+                .take_while(|byte| (0x20..=0x2f).contains(byte))
+                .count();
+            match after_esc.as_bytes().get(end) {
+                Some(0x30..=0x7e) => EscapeSequence::Ignored(&after_esc[end + 1..]),
+                Some(_) => EscapeSequence::Ignored(&after_esc[end..]),
+                None => EscapeSequence::Incomplete,
+            }
+        }
+        Some(0x30..=0x7e) => EscapeSequence::Ignored(&after_esc[1..]),
+        Some(_) => EscapeSequence::Ignored(after_esc),
+        None => EscapeSequence::Incomplete,
+    }
+}
+
 fn style_with_attr(attr: Attributes) -> Style {
     let mut style = Style::new();
     style.attributes.insert(attr);
@@ -520,5 +557,68 @@ mod tests {
         assert!(text.spans()[0].style.link.is_none());
         assert_eq!(Text::from_ansi("once\x1b").plain(), "once");
         assert_eq!(Text::from_ansi("x\x1b[12;\x1b[2Ky\x1b(Bz").plain(), "xyz");
+    }
+
+    #[test]
+    fn incomplete_line_probe_preserves_style_and_hyperlink_state() {
+        let mut decoder = AnsiDecoder::new();
+        let _ = decoder.decode_line("\x1b[34m\x1b]8;;https://old.example\x07");
+        let original = decoder.style.clone();
+
+        for tail in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[31",
+            "\x1b]0;title",
+            "\x1b]8;;https://pending.example",
+            "\x1b]8;;https://pending.example\x1b",
+            "\x1b(",
+            "\x1b#",
+        ] {
+            let input = format!("before \x1b[31m\x1b]8;;https://new.example\x07after{tail}");
+            assert!(
+                decoder.decode_line_if_complete(&input).is_none(),
+                "incomplete tail {tail:?} must remain buffered"
+            );
+            assert_eq!(
+                decoder.style, original,
+                "probing {tail:?} changed the previously accepted style"
+            );
+        }
+
+        let text = decoder
+            .decode_line_if_complete(
+                "before \x1b[31m\x1b]8;;https://new.example\x07after\x1b[0mend",
+            )
+            .unwrap();
+        assert_eq!(text.plain(), "before afterend");
+        assert_eq!(text.spans().len(), 2);
+        assert_eq!(text.spans()[0].style, original);
+        assert_eq!(text.spans()[1].style.color, Some(Color::from_ansi(1)));
+        assert_eq!(
+            text.spans()[1].style.link.as_deref(),
+            Some("https://new.example")
+        );
+        assert!(decoder.style.is_null());
+    }
+
+    #[test]
+    fn complete_line_probe_keeps_malformed_escape_and_carriage_return_recovery() {
+        let mut decoder = AnsiDecoder::new();
+        let text = decoder
+            .decode_line_if_complete("\x1b[12;界 \x1b]8;;aborted\x1b[31mred")
+            .unwrap();
+        assert_eq!(text.plain(), "界 red");
+        assert_eq!(text.spans().len(), 1);
+        assert_eq!(text.spans()[0].style.color, Some(Color::from_ansi(1)));
+        assert!(text.spans()[0].style.link.is_none());
+
+        let text = decoder
+            .decode_line_if_complete("\x1b]8;;unfinished\rvisible \x1b[34mblue\x1b[0m")
+            .unwrap();
+        assert_eq!(text.plain(), "visible blue");
+        assert_eq!(text.spans()[0].style.color, Some(Color::from_ansi(1)));
+        assert_eq!(text.spans()[1].style.color, Some(Color::from_ansi(4)));
+        assert!(decoder.style.is_null());
     }
 }

@@ -849,10 +849,17 @@ sessions do not start a refresh worker or capture process stdout/stderr. Explici
 Proxy `write_all`, formatted writes, and `flush` now report destination I/O
 errors. Direct `write` reports the source bytes it accepted; an output error
 after acceptance is deferred to the next write or flush, before any new input
-is accepted. Always flush a proxy to emit its final partial line and observe
+is accepted. Call `LiveWriter::finish()` at end of input to emit its final tail and observe
 pending failures. Attempted output is consumed even if the destination failed
 partway through, so retries do not automatically replay a partially printed
 line. A buffered tail that has not been attempted remains available.
+
+`flush()` prints a complete partial line with a newline. If that line ends inside
+a Unicode character or ANSI command, it retains the whole line until the next
+fragment arrives, preserving text, colors, and hyperlinks. `finish()` resolves
+actual end of input: malformed Unicode uses replacement characters and unfinished
+ANSI commands are discarded. Captured process streams are finished automatically
+when their readers close.
 
 Cloned `Live` handles share the display. Dropping a worker's clone leaves the
 other handles active; the last public handle stops its registration. Nested
