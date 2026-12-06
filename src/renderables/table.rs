@@ -510,7 +510,7 @@ pub struct Table {
     show_lines: bool,
     /// Extra blank lines between rows.
     leading: usize,
-    /// Table-level style.
+    /// Base style for the table frame (combined with `border_style`).
     style: Style,
     /// Alternating row styles.
     row_styles: Vec<Style>,
@@ -878,7 +878,18 @@ impl Table {
         self
     }
 
-    /// Set border style.
+    /// Set the base style for the table frame.
+    ///
+    /// As in Python Rich, `border_style` overrides this style. Cell content,
+    /// titles, and captions keep their own styles; use column, row, header,
+    /// footer, or cell styles to format them.
+    #[must_use]
+    pub fn style(mut self, style: Style) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Set border style, overriding the table frame's base style.
     #[must_use]
     pub fn border_style(mut self, style: Style) -> Self {
         self.border_style = style;
@@ -920,7 +931,17 @@ impl Table {
         self
     }
 
+    /// Set the footer style, with column footer and cell styles taking precedence.
+    #[must_use]
+    pub fn footer_style(mut self, style: Style) -> Self {
+        self.footer_style = style;
+        self
+    }
+
     /// Set alternating row styles.
+    ///
+    /// Stripes override column styles, while each explicit [`Row::style`]
+    /// overrides its stripe. Cell styles and styled content apply last.
     #[must_use]
     pub fn row_styles(mut self, styles: Vec<Style>) -> Self {
         self.row_styles = styles;
@@ -1396,6 +1417,7 @@ impl Table {
             return bounded.render_with(max_width, safe_box, height, measure_child, render_child);
         }
         let box_chars = self.effective_box(safe_box);
+        let border_style = self.style.combine(&self.border_style);
         let widths = self.calculate_widths_with(max_width, measure_child);
 
         if widths.is_empty() {
@@ -1425,7 +1447,7 @@ impl Table {
             && let Some(chars) = box_chars
         {
             let top = self.build_separator(chars, &widths, RowLevel::Top);
-            segments.push(Segment::new(top, Some(self.border_style.clone())));
+            segments.push(Segment::new(top, Some(border_style.clone())));
             segments.push(Segment::line());
         }
 
@@ -1495,7 +1517,7 @@ impl Table {
                 && let Some(chars) = box_chars
             {
                 let sep = self.build_separator(chars, &widths, RowLevel::HeadRow);
-                segments.push(Segment::new(sep, Some(self.border_style.clone())));
+                segments.push(Segment::new(sep, Some(border_style.clone())));
                 segments.push(Segment::line());
             }
         }
@@ -1506,9 +1528,9 @@ impl Table {
                 break;
             }
             let row_style = if self.row_styles.is_empty() {
-                &row.style
+                row.style.clone()
             } else {
-                &self.row_styles[row_idx % self.row_styles.len()]
+                self.row_styles[row_idx % self.row_styles.len()].combine(&row.style)
             };
 
             let overrides: Vec<_> = (0..widths.len())
@@ -1520,7 +1542,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    row_style,
+                    &row_style,
                     &col_styles,
                     &overrides,
                     self.padding.1.min(segments.remaining_height()),
@@ -1540,7 +1562,7 @@ impl Table {
                     &widths,
                     &cells,
                     &col_styles,
-                    row_style,
+                    &row_style,
                     &overrides,
                     RowLevel::Row,
                     segments.remaining_height(),
@@ -1551,7 +1573,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    row_style,
+                    &row_style,
                     &col_styles,
                     &overrides,
                     self.padding.1.min(segments.remaining_height()),
@@ -1567,7 +1589,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    row_style,
+                    &row_style,
                     &col_styles,
                     &overrides,
                     self.leading.min(segments.remaining_height()),
@@ -1582,7 +1604,7 @@ impl Table {
                 && let Some(chars) = box_chars
             {
                 let sep = self.build_separator(chars, &widths, RowLevel::Row);
-                segments.push(Segment::new(sep, Some(self.border_style.clone())));
+                segments.push(Segment::new(sep, Some(border_style.clone())));
                 segments.push(Segment::line());
             }
         }
@@ -1592,7 +1614,7 @@ impl Table {
             // Footer separator
             if let Some(chars) = box_chars {
                 let sep = self.build_separator(chars, &widths, RowLevel::FootRow);
-                segments.push(Segment::new(sep, Some(self.border_style.clone())));
+                segments.push(Segment::new(sep, Some(border_style.clone())));
                 segments.push(Segment::line());
             }
 
@@ -1650,7 +1672,7 @@ impl Table {
             && let Some(chars) = box_chars
         {
             let bottom = self.build_separator(chars, &widths, RowLevel::Bottom);
-            segments.push(Segment::new(bottom, Some(self.border_style.clone())));
+            segments.push(Segment::new(bottom, Some(border_style)));
             segments.push(Segment::line());
         }
 
@@ -1768,17 +1790,35 @@ impl Table {
             RowLevel::HeadRow => &chars.head,
             _ => &chars.foot,
         });
+        let border_style = self.style.combine(&self.border_style);
+        let divider_style = if cell_chars.is_some_and(|chars| chars[2].is_whitespace())
+            && matches!(row_level, RowLevel::Row)
+        {
+            // A blank divider continues the row background without copying its
+            // text attributes or hyperlink. An explicit frame background wins.
+            let mut background = Style::new();
+            background.bgcolor.clone_from(&row_style.bgcolor);
+            background.combine(&border_style)
+        } else {
+            border_style.clone()
+        };
 
         // Prepare cell content (split into lines)
         let mut row_cells_lines: Vec<Vec<Vec<Segment<'static>>>> = Vec::with_capacity(widths.len());
+        let mut row_cells_styles = Vec::with_capacity(widths.len());
         let mut max_height = 0;
 
         for (i, (&width, cell)) in widths.iter().zip(cells.iter()).enumerate() {
             let cell = cell.borrow();
-            let cell_style = cell_styles.get(i).copied().unwrap_or(&self.style);
             let override_style = cell_overrides.get(i).and_then(|style| style.as_ref());
 
-            let mut combined_style = self.style.combine(row_style).combine(cell_style);
+            let mut combined_style = match cell_styles.get(i) {
+                Some(cell_style) if matches!(row_level, RowLevel::HeadRow | RowLevel::FootRow) => {
+                    row_style.combine(cell_style)
+                }
+                Some(cell_style) => cell_style.combine(row_style),
+                None => row_style.clone(),
+            };
             if let Some(override_style) = override_style {
                 combined_style = combined_style.combine(override_style);
             }
@@ -1817,6 +1857,7 @@ impl Table {
 
             max_height = max_height.max(cell_lines_segments.len());
             row_cells_lines.push(cell_lines_segments);
+            row_cells_styles.push(combined_style);
         }
 
         // Render each line of the row
@@ -1832,20 +1873,14 @@ impl Table {
             {
                 segments.push(Segment::new(
                     chars[0].to_string(),
-                    Some(self.border_style.clone()),
+                    Some(border_style.clone()),
                 ));
             }
 
             for (i, (&width, cell_lines)) in widths.iter().zip(row_cells_lines.iter()).enumerate() {
-                // Reconstruct style for padding (needed if cell line is empty/missing)
-                let cell_style = cell_styles.get(i).copied().unwrap_or(&self.style);
-                let override_style = cell_overrides.get(i).and_then(|style| style.as_ref());
-                let mut combined_style = self.style.combine(row_style).combine(cell_style);
-                if let Some(override_style) = override_style {
-                    combined_style = combined_style.combine(override_style);
-                }
-                // Also combine with base cell style for consistency (background color)
-                combined_style = combined_style.combine(cells[i].borrow().style());
+                // Padding and vertical alignment use the same resolved style
+                // as the cell, including explicit attribute resets and links.
+                let combined_style = &row_cells_styles[i];
 
                 // Left padding
                 let (pad_left, pad_right) = self.column_padding(i, widths.len());
@@ -1875,7 +1910,7 @@ impl Table {
 
                 // Right padding
                 if pad_right {
-                    segments.push(Segment::new(pad_str.clone(), Some(combined_style)));
+                    segments.push(Segment::new(pad_str.clone(), Some(combined_style.clone())));
                 }
 
                 // Cell divider
@@ -1884,7 +1919,7 @@ impl Table {
                 {
                     segments.push(Segment::new(
                         chars[2].to_string(),
-                        Some(self.border_style.clone()),
+                        Some(divider_style.clone()),
                     ));
                 }
             }
@@ -1895,7 +1930,7 @@ impl Table {
             {
                 segments.push(Segment::new(
                     chars[3].to_string(),
-                    Some(self.border_style.clone()),
+                    Some(border_style.clone()),
                 ));
             }
 
@@ -2054,6 +2089,195 @@ mod tests {
     use crate::cells::cell_len;
     use crate::color::Color;
     use crate::style::Attributes;
+
+    #[test]
+    fn table_row_style_cascade_matches_python_rich_reference() {
+        // Independently rendered with Python Rich 13.9.4 Table.grid:
+        // column -> alternating row style -> explicit row -> styled Text.
+        let mut table = Table::grid()
+            .with_column(Column::new("").style(Style::parse("bold green on yellow").unwrap()))
+            .row_styles(vec![
+                Style::parse("red on blue").unwrap(),
+                Style::parse("magenta on black").unwrap(),
+            ]);
+        table.add_row(
+            Row::new(vec![Cell::new("A")])
+                .style(Style::parse("not bold cyan link https://example.com/row").unwrap()),
+        );
+        table.add_row(Row::new(vec![Cell::new("B")]).style(Style::new().italic()));
+        table.add_row(
+            Row::new(vec![Cell::new(Text::styled(
+                "C",
+                Style::parse("yellow underline link https://example.com/cell").unwrap(),
+            ))])
+            .style(Style::parse("not bold cyan").unwrap()),
+        );
+
+        let segments = table.render(30);
+        for (text, expected) in [
+            ("A", "not bold cyan on blue link https://example.com/row"),
+            ("B", "bold italic magenta on black"),
+            (
+                "C",
+                "not bold underline yellow on blue link https://example.com/cell",
+            ),
+        ] {
+            let segment = segments
+                .iter()
+                .find(|segment| segment.text == text)
+                .unwrap();
+            assert_eq!(segment.style, Some(Style::parse(expected).unwrap()));
+        }
+        assert_eq!(table.render_plain(30), "A\nB\nC\n");
+
+        // An explicit row still overrides its column without alternating styles.
+        let plain_row = Table::grid()
+            .with_column(Column::new("").style(Style::parse("bold green on yellow").unwrap()))
+            .with_row(Row::new(vec![Cell::new("D")]).style(Style::parse("not bold cyan").unwrap()));
+        assert_eq!(
+            plain_row.render(30)[0].style,
+            Some(Style::parse("not bold cyan on yellow").unwrap())
+        );
+    }
+
+    #[test]
+    fn table_frame_style_and_footer_match_python_rich_reference() {
+        // Python Rich 13.9.4 applies Table.style to the frame only. Annotations,
+        // headers, body cells and footers resolve their own independent styles.
+        let table = Table::new()
+            .box_style(&crate::r#box::SQUARE)
+            .style(Style::parse("bold red on blue link https://example.com/frame").unwrap())
+            .border_style(Style::parse("not bold cyan").unwrap())
+            .title("Title")
+            .title_style(Style::new().italic())
+            .caption("Caption")
+            .caption_style(Style::new().dim().italic())
+            .header_style(Style::parse("bold magenta").unwrap())
+            .footer_style(Style::parse("dim green").unwrap())
+            .show_footer(true)
+            .show_lines(true)
+            .with_column(
+                Column::new("Head")
+                    .footer("Foot")
+                    .style(Style::parse("yellow").unwrap()),
+            )
+            .with_row_cells(["Body"])
+            .with_row_cells(["Next"]);
+        let segments = table.render(30);
+        let expected_border =
+            Style::parse("not bold cyan on blue link https://example.com/frame").unwrap();
+        let borders: Vec<_> = segments
+            .iter()
+            .filter(|segment| {
+                !segment.text.is_empty()
+                    && segment.text.chars().all(|ch| "┌┐└┘─│├┤┬┴┼".contains(ch))
+            })
+            .collect();
+        assert!(borders.len() >= 12);
+        for segment in borders {
+            assert_eq!(segment.style.as_ref(), Some(&expected_border));
+        }
+        for (text, expected) in [
+            ("Title", "italic"),
+            ("Caption", "dim italic"),
+            ("Head", "bold magenta"),
+            ("Body", "yellow"),
+            ("Foot", "dim green"),
+        ] {
+            let segment = segments
+                .iter()
+                .find(|segment| segment.text.contains(text))
+                .unwrap();
+            assert_eq!(segment.style, Some(Style::parse(expected).unwrap()));
+        }
+        for width in [0, 1, 3, 8, 30] {
+            assert!(
+                table
+                    .render_plain(width)
+                    .lines()
+                    .all(|line| cell_len(line) <= width)
+            );
+        }
+    }
+
+    #[test]
+    fn table_whitespace_dividers_match_python_rich_reference() {
+        // Rich 13.9.4 SIMPLE dividers inherit only the row background; an
+        // explicit frame background overrides it. Text links never spill over.
+        for (base, border, expected) in [
+            ("", "", "on blue"),
+            ("", "on yellow", "on yellow"),
+            ("italic on green", "", "italic on green"),
+        ] {
+            let table = Table::new()
+                .box_style(&crate::r#box::SIMPLE)
+                .show_header(false)
+                .show_edge(false)
+                .padding(0, 0)
+                .style(Style::parse(base).unwrap())
+                .border_style(Style::parse(border).unwrap())
+                .row_styles(vec![
+                    Style::parse("bold red on blue link https://example.com/row").unwrap(),
+                ])
+                .with_columns([Column::default(), Column::default()])
+                .with_row_cells(["A", "B"]);
+            assert_eq!(table.render_plain(30), "A B\n");
+            let segments = table.render(30);
+            let divider = segments.iter().find(|segment| segment.text == " ").unwrap();
+            assert_eq!(divider.style, Some(Style::parse(expected).unwrap()));
+        }
+
+        // A visible separator keeps the frame style instead of the row background.
+        let table = Table::new()
+            .box_style(&crate::r#box::MINIMAL)
+            .show_header(false)
+            .show_edge(false)
+            .padding(0, 0)
+            .row_styles(vec![Style::parse("bold red on blue").unwrap()])
+            .with_columns([Column::default(), Column::default()])
+            .with_row_cells(["A", "B"]);
+        let segments = table.render(30);
+        let divider = segments.iter().find(|segment| segment.text == "│").unwrap();
+        assert_eq!(divider.style, Some(Style::new()));
+    }
+
+    #[test]
+    fn table_header_and_footer_column_and_cell_styles_keep_precedence() {
+        let table = Table::grid()
+            .show_header(true)
+            .show_footer(true)
+            .header_style(Style::parse("bold red on blue").unwrap())
+            .footer_style(Style::parse("bold magenta on black").unwrap())
+            .row_styles(vec![Style::parse("italic yellow on white").unwrap()])
+            .with_column_entries(
+                Column::from_entries(
+                    Cell::new("H").style(Style::new().underline()),
+                    Cell::new(Text::styled("F", Style::new().underline()))
+                        .style(Style::parse("yellow").unwrap()),
+                )
+                .header_style(Style::parse("not bold green").unwrap())
+                .footer_style(
+                    Style::parse("not bold cyan link https://example.com/footer").unwrap(),
+                )
+                .style(Style::new().dim()),
+            )
+            .with_row_cells(["B"]);
+        let segments = table.render(30);
+        for (text, expected) in [
+            ("H", "not bold underline green on blue"),
+            ("B", "dim italic yellow on white"),
+            (
+                "F",
+                "not bold underline yellow on black link https://example.com/footer",
+            ),
+        ] {
+            let segment = segments
+                .iter()
+                .find(|segment| segment.text == text)
+                .unwrap();
+            assert_eq!(segment.style, Some(Style::parse(expected).unwrap()));
+        }
+    }
 
     #[test]
     fn table_explicit_height_preserves_complete_styled_row_prefixes() {

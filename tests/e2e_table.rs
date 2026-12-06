@@ -677,6 +677,119 @@ fn e2e_table_alternating_rows() {
     tracing::info!("E2E table with alternating row styles test PASSED");
 }
 
+#[test]
+fn e2e_table_row_styles_survive_nested_cell_reflow_and_console_output() {
+    let child = Text::styled(
+        "猫e\u{301} abc",
+        Style::parse("italic yellow link https://example.com/child").unwrap(),
+    );
+    let mut table = Table::grid()
+        .expand(true)
+        .padding(1, 0)
+        .row_styles(vec![Style::parse("bold red on blue").unwrap()])
+        .with_column(
+            Column::new("")
+                .ratio(1)
+                .min_width(2)
+                .style(Style::parse("bold green on black").unwrap()),
+        )
+        .with_column(
+            Column::new("")
+                .width(2)
+                .style(Style::parse("bold green on black").unwrap()),
+        );
+    table.add_row_entries(
+        Row::from_entries([TableEntry::measurable(child), TableEntry::from("OK")])
+            .style(Style::parse("not bold cyan link https://example.com/row").unwrap()),
+    );
+
+    let expected_child =
+        Style::parse("not bold italic yellow on blue link https://example.com/child").unwrap();
+    let expected_row = Style::parse("not bold cyan on blue link https://example.com/row").unwrap();
+    for width in [5, 9, 17, 5] {
+        let console = Console::builder()
+            .width(width)
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .build();
+        let segments = console.capture_segments(|console| console.print_renderable(&table));
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(plain.lines().all(|line| cells::cell_len(line) == width));
+
+        let mut child_source = String::new();
+        for segment in &segments {
+            if segment
+                .style
+                .as_ref()
+                .and_then(|style| style.link.as_deref())
+                == Some("https://example.com/child")
+            {
+                assert_eq!(segment.style.as_ref(), Some(&expected_child));
+                child_source.extend(segment.text.chars().filter(|ch| !ch.is_whitespace()));
+            }
+        }
+        assert_eq!(child_source, "猫e\u{301}abc");
+        let status = segments
+            .iter()
+            .find(|segment| segment.text == "OK")
+            .unwrap();
+        assert_eq!(status.style.as_ref(), Some(&expected_row));
+
+        let encoded = console.capture(|console| console.print_renderable(&table));
+        assert!(encoded.contains("https://example.com/child"));
+        assert!(encoded.contains("https://example.com/row"));
+        assert!(encoded.contains("\x1b["));
+    }
+}
+
+#[test]
+fn e2e_table_row_styles_cover_padding_ragged_cells_and_vertical_fill() {
+    let style = Style::parse("not bold cyan on blue link https://example.com/row").unwrap();
+    let mut table = Table::grid()
+        .padding(1, 1)
+        .pad_edge(true)
+        .leading(1)
+        .row_styles(vec![Style::parse("bold red on black").unwrap()])
+        .with_column(
+            Column::new("")
+                .width(3)
+                .vertical(VerticalAlign::Middle)
+                .style(Style::parse("bold green on yellow").unwrap()),
+        )
+        .with_column(
+            Column::new("")
+                .width(2)
+                .style(Style::parse("bold magenta on white").unwrap()),
+        );
+    table.add_row(Row::new(vec![Cell::new("x"), Cell::new("u\nv\nw")]).style(style.clone()));
+    table.add_row(Row::new(vec![Cell::new("z")]).style(style.clone()));
+
+    let console = Console::builder().width(20).build();
+    let segments = console.capture_segments(|console| console.print_renderable(&table));
+    let lines = rich_rust::segment::split_lines(segments.into_iter());
+    let physical: Vec<_> = lines.iter().filter(|line| !line.is_empty()).collect();
+    // Three visible rows, their top/bottom padding, one leading row, and the
+    // second row plus its padding. The absent second cell still has row styling.
+    assert_eq!(physical.len(), 9);
+    for line in &physical {
+        assert_eq!(rich_rust::segment::line_length(line), 8);
+        for segment in *line {
+            assert_eq!(segment.style.as_ref(), Some(&style));
+        }
+    }
+    let content: Vec<String> = physical
+        .iter()
+        .map(|line| line.iter().map(|segment| segment.text.as_ref()).collect())
+        .collect();
+    assert_eq!(content[1], "     u  ");
+    assert_eq!(content[2], " x   v  ");
+    assert_eq!(content[3], "     w  ");
+    assert_eq!(content[7], " z      ");
+}
+
 // =============================================================================
 // Snapshot Tests for Visual Regression
 // =============================================================================
