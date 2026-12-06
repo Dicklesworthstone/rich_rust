@@ -85,7 +85,7 @@
 //!   (tuned for code rather than prose reflow).
 
 use crate::cells;
-use crate::color::Color;
+use crate::color::{Color, ColorTriplet, blend_rgb};
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::segment::Segment;
@@ -551,7 +551,8 @@ impl Syntax {
         self
     }
 
-    /// Provide a custom syntect theme set (e.g. loaded via [`Self::load_themes_from_folder`]).
+    /// Add syntect themes (e.g. loaded via [`Self::load_themes_from_folder`]).
+    /// A registered name overrides the built-in theme with the same name.
     #[must_use]
     pub fn theme_set(mut self, theme_set: Arc<ThemeSet>) -> Self {
         self.custom_theme_set = Some(theme_set);
@@ -795,18 +796,16 @@ impl Syntax {
     }
 
     fn resolve_theme(&self) -> Option<&Theme> {
-        if self.ansi_theme().is_some() {
-            // The ANSI path reads lexical scopes directly; this theme is not
-            // used for its colors, but keeps existing resolution paths shared.
-            return THEME_SET.themes.get(PYTHON_RICH_FALLBACK_THEME);
+        if let Some(theme) = self.custom_theme() {
+            return Some(theme);
         }
-        let themes = self.custom_theme_set.as_deref().unwrap_or(&THEME_SET);
-        let name = if self.uses_python_rich_theme() {
-            PYTHON_RICH_FALLBACK_THEME
-        } else {
-            &self.theme_name
+        // The compatibility palettes read lexical scopes directly. A backing
+        // Syntect theme keeps their lexer initialization shared.
+        let name = match self.theme_name.as_str() {
+            PYTHON_RICH_THEME | "ansi_dark" | "ansi_light" => PYTHON_RICH_FALLBACK_THEME,
+            name => name,
         };
-        themes.themes.get(name)
+        THEME_SET.themes.get(name)
     }
 
     /// Render the syntax-highlighted code to segments.
@@ -1241,13 +1240,7 @@ impl Syntax {
     }
 
     fn ansi_theme(&self) -> Option<&'static ScopeSyntaxTheme> {
-        // An explicitly supplied registry may already use one of these names.
-        // Preserve its existing custom-theme behavior.
-        if self
-            .custom_theme_set
-            .as_ref()
-            .is_some_and(|themes| themes.themes.contains_key(&self.theme_name))
-        {
+        if self.custom_theme().is_some() {
             return None;
         }
         match self.theme_name.as_str() {
@@ -1276,7 +1269,7 @@ impl Syntax {
             let bg_color = theme
                 .settings
                 .background
-                .unwrap_or(syntect::highlighting::Color::BLACK);
+                .unwrap_or(syntect::highlighting::Color::WHITE);
             Color::from_rgb(bg_color.r, bg_color.g, bg_color.b)
         }
     }
@@ -1347,11 +1340,23 @@ impl Syntax {
         let bg = if let Some(ref override_bg) = self.background_color {
             override_bg.clone()
         } else {
-            let bg_color = theme
-                .settings
-                .background
-                .unwrap_or(syntect::highlighting::Color::BLACK);
-            Color::from_rgb(bg_color.r, bg_color.g, bg_color.b)
+            let token = style.background;
+            let rgb = ColorTriplet::new(token.r, token.g, token.b);
+            if token.a == 255 {
+                Color::from_triplet(rgb)
+            } else {
+                // TextMate scopes can use translucent fills for diagnostics
+                // and diffs. Terminals need their effective opaque RGB color.
+                let base = theme
+                    .settings
+                    .background
+                    .unwrap_or(syntect::highlighting::Color::WHITE);
+                Color::from_triplet(blend_rgb(
+                    ColorTriplet::new(base.r, base.g, base.b),
+                    rgb,
+                    f64::from(token.a) / 255.0,
+                ))
+            }
         };
 
         let mut rich_style = Style::new().color(fg).bgcolor(bg);
@@ -1380,7 +1385,11 @@ impl Syntax {
     }
 
     fn uses_python_rich_theme(&self) -> bool {
-        self.theme_name == PYTHON_RICH_THEME
+        self.theme_name == PYTHON_RICH_THEME && self.custom_theme().is_none()
+    }
+
+    fn custom_theme(&self) -> Option<&Theme> {
+        self.custom_theme_set.as_ref()?.themes.get(&self.theme_name)
     }
 
     fn is_rust_language(language: &str) -> bool {

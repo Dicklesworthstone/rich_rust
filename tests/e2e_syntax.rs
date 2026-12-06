@@ -232,6 +232,90 @@ fn default_syntax_theme_leaves_custom_rgb_theme_colors_and_attributes_intact() {
 }
 
 #[test]
+fn custom_themes_preserve_token_backgrounds_and_resolve_builtin_names() {
+    use std::sync::Arc;
+    use syntect::highlighting::{Color as TokenColor, StyleModifier, Theme, ThemeItem, ThemeSet};
+
+    let mut theme = Theme::default();
+    theme.settings.background = Some(TokenColor::BLACK);
+    theme.scopes.push(ThemeItem {
+        scope: "string".parse().unwrap(),
+        style: StyleModifier {
+            background: Some(TokenColor {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 128,
+            }),
+            ..StyleModifier::default()
+        },
+    });
+    let mut themes = ThemeSet::new();
+    for name in ["diagnostics", "python-rich-default", "ansi_dark"] {
+        themes.themes.insert(name.to_owned(), theme.clone());
+    }
+    let code = "name = \"alert\"";
+    let base = Syntax::new(code, "python").theme_set(Arc::new(themes));
+    let warning = Color::from_rgb(128, 0, 0);
+    for name in ["diagnostics", "python-rich-default", "ansi_dark"] {
+        let snippet = base.clone().theme(name);
+        let highlighted = snippet.highlight(code);
+        assert_eq!(
+            syntax_style_at(&highlighted, "alert").bgcolor.as_ref(),
+            Some(&warning)
+        );
+        let segments = snippet.render(Some(32)).unwrap();
+        let background = |s: &str| {
+            segments
+                .iter()
+                .find(|seg| seg.text.contains(s))
+                .unwrap()
+                .style
+                .as_ref()
+                .unwrap()
+                .bgcolor
+                .clone()
+        };
+        assert_eq!(background("alert"), Some(warning.clone()));
+        assert_eq!(background("name"), Some(Color::from_rgb(0, 0, 0)));
+        assert_eq!(background("  "), Some(Color::from_rgb(0, 0, 0)));
+        let overridden = snippet
+            .background_color(Color::from_ansi(4))
+            .highlight(code);
+        assert_eq!(
+            syntax_style_at(&overridden, "alert").bgcolor,
+            Some(Color::from_ansi(4))
+        );
+    }
+    for name in ["InspiredGitHub", "ansi_light"] {
+        assert_eq!(
+            base.clone().theme(name).render(None).unwrap(),
+            Syntax::new(code, "python")
+                .theme(name)
+                .render(None)
+                .unwrap()
+        );
+    }
+    assert!(matches!(
+        base.theme("unknown-test-theme").render(None),
+        Err(SyntaxError::UnknownTheme(_))
+    ));
+}
+
+#[test]
+fn adding_custom_themes_retains_the_default_palette() {
+    let source = "let x = 1;";
+    let original = Syntax::new(source, "rust");
+    let extended = original
+        .clone()
+        .theme_set(std::sync::Arc::new(syntect::highlighting::ThemeSet::new()));
+    assert_eq!(
+        original.render(None).unwrap(),
+        extended.render(None).unwrap()
+    );
+}
+
+#[test]
 fn default_syntax_theme_keeps_markdown_source_emphasis_attributes() {
     let source = "# Heading\n**bold** and _emphasis_ and ***both***\n";
     let highlighted = Syntax::new("", "markdown").highlight(source);
