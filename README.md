@@ -414,6 +414,14 @@ are not rendered; measurement still considers all rows to keep column widths
 stable. Visible cells retain their natural height for vertical alignment.
 Ordinary console output and `table.render(width)` still render the full table.
 
+Body cell styles combine column defaults, alternating row stripes, explicit
+`Row::style`, cell overrides, and text styles in that order. Explicit row styles
+therefore remain effective in striped tables, including negative attributes such
+as `not dim`. Multiline filler and padding follow the same precedence. Global
+`header_style` and `footer_style` remain separate from body stripes, with each
+column's header/footer style taking precedence. Whitespace column dividers retain
+the row background unless the border style supplies its own background.
+
 ### 4. Create a Panel
 
 ```rust
@@ -491,6 +499,13 @@ let theme = Theme::from_style_definitions([("warning", "bold red")], true).unwra
 let console = Console::builder().theme(theme).build();
 console.print("[warning]Danger[/]");
 ```
+
+`Console::use_theme` returns a guard for a temporary overlay. Dropping the guard
+removes that overlay even when newer themes remain active, and surviving inherited
+themes are rebuilt from the remaining stack. If a manual `pop_theme` already
+removed the overlay, dropping its old guard leaves any replacement untouched.
+Themes are shared by all threads using the console; moving a guard to another
+thread preserves its ownership and cleanup behavior.
 
 ### Style Attributes
 

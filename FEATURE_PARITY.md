@@ -44,7 +44,7 @@ This document is the source of truth. If code or docs change, update this file, 
 | Protocol | Protocol hooks (`rich.protocol` / `rich_cast`) | Implemented | `src/protocol.rs`, `src/console.rs`, `src/renderables/mod.rs` | Conformance fixtures: `protocol/rich_cast` (casts via `__rich__` to a string and highlights it), `protocol/measure` (uses `__rich_measure__` via `Console.measure`, output rendered through standard string pipeline). |
 | ANSI | ANSI decode (`rich.ansi` / `Text.from_ansi`) | Implemented | `src/ansi.rs`, `src/text.rs`, `src/live.rs` | Conformance fixtures: `text/from_ansi_basic`, `text/from_ansi_osc8_link`. The decoder recognizes Python splitlines boundaries and both BEL- and ST-terminated OSC commands. Inline tests cover Unicode recovery, unprinted terminal titles, style carry, and OSC 8 link boundaries. The line-buffered Live proxy keeps last-carriage-return overwrite behavior. |
 | Emoji | Emoji code replacement (`:smile:`) | Implemented | `src/emoji.rs`, `src/console.rs` | Unit tests + Python fixture conformance |
-| Theme | Theme + named styles (`rule.line`, `[warning]`) | Implemented | `src/theme.rs`, `src/console.rs` | Unit tests + Python fixture conformance (`text/theme_named_style`) |
+| Theme | Theme + named styles (`rule.line`, `[warning]`) | Implemented | `src/theme.rs`, `src/console.rs` | Scoped guards retire their own overlays after out-of-order destruction, manual pop, or a move to another thread. Surviving inherited layers are rebuilt while replacement barriers and the protected base retain their meaning. Console-wide visibility and constant-time named lookup are preserved. Five ownership regressions cover resolved and emitted styles, nesting, and unwind cleanup; the existing `text/theme_named_style` Python fixture remains unchanged. |
 | Text | Styled spans, wrapping and full justification | Implemented | `src/text.rs` | Renderable text and strings honor allocated width, overflow, and justification; explicit heights clip while normal output scrolls. Full justification expands nonfinal wrapped lines and preserves explicit paragraph boundaries, styles, and hyperlinks. Unicode tab stops use terminal cell widths. Appending and joining preserve child base styles and links under span overrides. Inline regressions include seven independently obtained Python Rich 13.9.4 wrapping cases; E2E and property tests cover the broader text pipeline. |
 | Measurement | Min/max width protocol | Implemented | `src/measure.rs` | Built-in Text, str/String, Panel, and responsive measurable panels implement RichMeasure. Text distinguishes longest words from natural line widths; strings honor markup/emoji and console tabs. Regressions cover Unicode, empty/whitespace content, extreme tab/padding values, measured wrappers, and Columns reflow without speculative rendering. |
 | Unicode width | CJK/emoji width | Implemented | `src/cells.rs`, `src/segment.rs` | Segment splits replace a bisected double-width character with a styled space in each half, retaining exact crop/division widths and hyperlinks. Regressions include independent Python Rich 13.9.4 split/crop/divide cases, combining marks across style boundaries, nested Layout cells, and Unicode geometry properties. |
@@ -97,6 +97,14 @@ Inline and E2E regressions check exact styled prefixes, Unicode, hyperlinks,
 extreme padding/leading, and callback counts across Layout resizes. The direct
 `Table::render(width)` API and unconstrained console output remain unbounded.
 This is a Rust bounded-rendering contract, not Python's direct Table-hook behavior.
+
+Table body styling composes column defaults, stripe styles, explicit row styles,
+cell overrides, and text styles. Padding and vertical/ragged filler retain the
+same effective style. `Table::footer_style` exposes the global footer style;
+column header/footer styles override their respective global role styles without
+inheriting body stripes. Independent Python Rich 13.9.4 expectations cover
+negative attributes, explicit text spans, role isolation, and whitespace column
+dividers that inherit row backgrounds while respecting border overrides.
 
 Progress columns render immutable `TaskSnapshot`s outside the task lock. Fields
 are a `BTreeMap<String, Text>` and retain literal text, spans, and hyperlinks;

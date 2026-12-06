@@ -658,10 +658,18 @@ impl Console {
     }
 
     /// Use a theme for the duration of the returned guard.
+    ///
+    /// Themes are shared by all threads using this console. Dropping a guard
+    /// removes its own overlay, even when newer overlays remain or the guard
+    /// moves to another thread. Surviving inherited themes retain their own
+    /// styles and inherit from the remaining stack.
     #[must_use]
     pub fn use_theme(&self, theme: Theme, inherit: bool) -> ThemeGuard<'_> {
-        self.push_theme(theme, inherit);
-        ThemeGuard { console: self }
+        let scope = lock_recover(&self.theme_stack).push_scoped_theme(theme, inherit);
+        ThemeGuard {
+            console: self,
+            scope,
+        }
     }
 
     /// Check if colors are enabled.
@@ -2678,11 +2686,12 @@ impl LogOptions {
 /// RAII guard returned by [`Console::use_theme`].
 pub struct ThemeGuard<'a> {
     console: &'a Console,
+    scope: Arc<()>,
 }
 
 impl Drop for ThemeGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.console.pop_theme();
+        lock_recover(&self.console.theme_stack).remove_scoped_theme(&self.scope);
     }
 }
 
@@ -2903,6 +2912,195 @@ mod tests {
         let console = Console::new();
         assert!(console.width() > 0);
         assert!(console.height() > 0);
+    }
+
+    #[test]
+    fn theme_guards_restore_lifo_layers_and_unwind_to_the_base() {
+        let console = Console::builder()
+            .theme(Theme::from_style_definitions([("notice", "red")], false).unwrap())
+            .build();
+        let outer = console.use_theme(
+            Theme::from_style_definitions([("notice", "blue")], false).unwrap(),
+            true,
+        );
+        let inner = console.use_theme(
+            Theme::from_style_definitions([("notice", "green")], false).unwrap(),
+            false,
+        );
+        assert_eq!(console.get_style("notice"), Style::parse("green").unwrap());
+        drop(inner);
+        assert_eq!(console.get_style("notice"), Style::parse("blue").unwrap());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _temporary = console.use_theme(
+                Theme::from_style_definitions([("notice", "yellow")], false).unwrap(),
+                false,
+            );
+            panic!("unwind through a scoped theme");
+        }));
+        assert!(result.is_err());
+        assert_eq!(console.get_style("notice"), Style::parse("blue").unwrap());
+        drop(outer);
+        assert_eq!(console.get_style("notice"), Style::parse("red").unwrap());
+        assert_eq!(console.pop_theme(), Err(ThemeStackError));
+    }
+
+    #[test]
+    fn theme_guards_remove_their_own_overlay_and_rebase_surviving_styles() {
+        let console = Console::builder()
+            .theme(Theme::from_style_definitions([("notice", "red")], false).unwrap())
+            .highlight(false)
+            .file(Box::new(io::sink()))
+            .build();
+        let outer = console.use_theme(
+            Theme::from_style_definitions([("notice", "blue"), ("outer", "bold")], false).unwrap(),
+            true,
+        );
+        let inner = console.use_theme(
+            Theme::from_style_definitions([("inner", "underline")], false).unwrap(),
+            true,
+        );
+        drop(outer);
+
+        assert_eq!(console.get_style("notice"), Style::parse("red").unwrap());
+        assert!(console.try_get_style("outer").is_err());
+        assert_eq!(console.get_style("inner"), Style::new().underline());
+        let printed = console.capture_segments(|console| {
+            console.print("[notice]restored[/] [inner]retained[/]");
+        });
+        let restored = printed
+            .iter()
+            .find(|segment| segment.text == "restored")
+            .unwrap();
+        let retained = printed
+            .iter()
+            .find(|segment| segment.text == "retained")
+            .unwrap();
+        assert_eq!(restored.style.as_ref(), Some(&Style::parse("red").unwrap()));
+        assert_eq!(retained.style.as_ref(), Some(&Style::new().underline()));
+
+        drop(inner);
+        assert_eq!(console.get_style("notice"), Style::parse("red").unwrap());
+        assert!(console.try_get_style("inner").is_err());
+        assert_eq!(console.pop_theme(), Err(ThemeStackError));
+    }
+
+    #[test]
+    fn theme_guards_rebase_across_replacement_themes_without_leaking_hidden_styles() {
+        for remove_outer_first in [false, true] {
+            let console = Console::builder()
+                .theme(Theme::from_style_definitions([("base", "red")], false).unwrap())
+                .build();
+            let mut outer = Some(console.use_theme(
+                Theme::from_style_definitions([("outer", "bold")], false).unwrap(),
+                true,
+            ));
+            let replacement = console.use_theme(
+                Theme::from_style_definitions([("replacement", "italic")], false).unwrap(),
+                false,
+            );
+            let inner = console.use_theme(
+                Theme::from_style_definitions([("inner", "underline")], false).unwrap(),
+                true,
+            );
+            assert!(console.try_get_style("base").is_err());
+            assert!(console.try_get_style("outer").is_err());
+
+            if remove_outer_first {
+                drop(outer.take());
+                assert!(console.try_get_style("base").is_err());
+                assert!(console.try_get_style("outer").is_err());
+                assert_eq!(console.get_style("replacement"), Style::new().italic());
+                assert_eq!(console.get_style("inner"), Style::new().underline());
+            }
+            drop(replacement);
+            assert_eq!(console.get_style("base"), Style::parse("red").unwrap());
+            assert!(console.try_get_style("replacement").is_err());
+            assert_eq!(console.get_style("inner"), Style::new().underline());
+            if let Some(outer) = outer {
+                assert_eq!(console.get_style("outer"), Style::new().bold());
+                drop(outer);
+            }
+            assert!(console.try_get_style("outer").is_err());
+            assert_eq!(console.get_style("inner"), Style::new().underline());
+            drop(inner);
+            assert_eq!(console.get_style("base"), Style::parse("red").unwrap());
+            assert_eq!(console.pop_theme(), Err(ThemeStackError));
+        }
+    }
+
+    #[test]
+    fn theme_guards_do_not_pop_replacements_after_manual_removal() {
+        let console = Console::builder()
+            .theme(Theme::from_style_definitions([("notice", "red")], false).unwrap())
+            .build();
+        let old = console.use_theme(
+            Theme::from_style_definitions([("notice", "blue")], false).unwrap(),
+            true,
+        );
+        console.pop_theme().unwrap();
+        console.push_theme(
+            Theme::from_style_definitions([("notice", "green")], false).unwrap(),
+            true,
+        );
+        drop(old);
+        assert_eq!(console.get_style("notice"), Style::parse("green").unwrap());
+        console.pop_theme().unwrap();
+        assert_eq!(console.get_style("notice"), Style::parse("red").unwrap());
+
+        let popped = console.use_theme(
+            Theme::from_style_definitions([("notice", "blue")], false).unwrap(),
+            true,
+        );
+        console.pop_theme().unwrap();
+        let replacement = console.use_theme(
+            Theme::from_style_definitions([("notice", "green")], false).unwrap(),
+            true,
+        );
+        drop(popped);
+        assert_eq!(console.get_style("notice"), Style::parse("green").unwrap());
+        drop(replacement);
+        assert_eq!(console.get_style("notice"), Style::parse("red").unwrap());
+        assert_eq!(console.pop_theme(), Err(ThemeStackError));
+    }
+
+    #[test]
+    fn theme_guards_preserve_global_visibility_when_dropped_on_another_thread() {
+        let console = Console::builder()
+            .theme(Theme::from_style_definitions([("notice", "red")], false).unwrap())
+            .highlight(false)
+            .file(Box::new(io::sink()))
+            .record(true)
+            .build();
+        let moved = console.use_theme(
+            Theme::from_style_definitions([("notice", "blue")], false).unwrap(),
+            true,
+        );
+        std::thread::scope(|scope| {
+            let console = &console;
+            scope
+                .spawn(move || {
+                    assert_eq!(console.get_style("notice"), Style::parse("blue").unwrap());
+                    let worker = console.use_theme(
+                        Theme::from_style_definitions([("notice", "green")], false).unwrap(),
+                        true,
+                    );
+                    drop(moved);
+                    assert_eq!(console.get_style("notice"), Style::parse("green").unwrap());
+                    console.print("[notice]worker[/]");
+                    drop(worker);
+                    assert_eq!(console.get_style("notice"), Style::parse("red").unwrap());
+                })
+                .join()
+                .unwrap();
+        });
+        let printed = console.end_capture();
+        let worker = printed
+            .iter()
+            .find(|segment| segment.text == "worker")
+            .unwrap();
+        assert_eq!(worker.style.as_ref(), Some(&Style::parse("green").unwrap()));
+        assert_eq!(console.pop_theme(), Err(ThemeStackError));
     }
 
     #[test]

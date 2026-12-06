@@ -43,6 +43,12 @@ collapsed markers, fixed guide alphabets, and styled borrowed renderables.
 Nested Markdown tests exercise container order, hanging indents, width bounds,
 and styled content using the Rust renderer's existing visual conventions.
 
+ThemeGuard regressions in `src/console.rs` exercise out-of-order destruction,
+manual pop followed by replacement, inherited layers and replacement barriers,
+cross-thread guard movement, normal nesting, and unwind cleanup. They verify
+resolved and emitted styles while preserving Console-wide visibility. These are
+Rust guard-ownership contracts, not Python thread-local-theme conformance.
+
 `wrap_does_not_charge_skipped_whitespace_to_the_next_line` in `src/text.rs`
 records six independently executed Python Rich 13.9.4 wrapping expectations.
 The related public Text tests exercise expanded tabs, styled Unicode, hyperlinks,
@@ -190,6 +196,10 @@ that fully offscreen cell renderers are skipped across Layout resizes. They cove
 Unicode, hyperlinks, vertical alignment, zero dimensions, and extreme padding
 and leading. These specify the Rust bounded-rendering contract; Python's direct
 Table hook clears height and delegates cropping to its enclosing Console/Layout.
+Table style regressions record independently executed Python Rich 13.9.4
+expectations for column/stripe/explicit-row/cell precedence, negative attributes,
+text spans, filler, header/footer role isolation, and whitespace-divider
+backgrounds with explicit border overrides. They leave existing fixtures intact.
 `logger_columns_match_python_rich_13_9_4` in `src/logging.rs` records independent
 log-grid output at widths 28, 32, and 40. Logger tests also exercise themes,
 highlighters, links, capture/hooks, and narrow console behavior. These behavioral

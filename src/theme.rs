@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::style::{Style, StyleParseError};
 
@@ -258,7 +258,16 @@ impl std::error::Error for ThemeStackError {}
 /// A stack of themes (Python Rich parity).
 #[derive(Debug, Clone)]
 pub struct ThemeStack {
-    entries: Vec<HashMap<String, Style>>,
+    base: Theme,
+    entries: Vec<ThemeStackEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct ThemeStackEntry {
+    theme: Theme,
+    inherit: bool,
+    styles: HashMap<String, Style>,
+    scope: Option<Arc<()>>,
 }
 
 impl ThemeStack {
@@ -266,35 +275,83 @@ impl ThemeStack {
     #[must_use]
     pub fn new(theme: Theme) -> Self {
         Self {
-            entries: vec![theme.styles],
+            base: theme,
+            entries: Vec::new(),
         }
     }
 
     /// Get a style by name from the top-most theme.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Style> {
-        self.entries.last().and_then(|styles| styles.get(name))
+        self.current_styles().get(name)
+    }
+
+    fn current_styles(&self) -> &HashMap<String, Style> {
+        self.entries
+            .last()
+            .map_or(&self.base.styles, |entry| &entry.styles)
     }
 
     /// Push a theme on top of the stack.
     pub fn push_theme(&mut self, theme: Theme, inherit: bool) {
+        self.push(theme, inherit, None);
+    }
+
+    pub(crate) fn push_scoped_theme(&mut self, theme: Theme, inherit: bool) -> Arc<()> {
+        let scope = Arc::new(());
+        self.push(theme, inherit, Some(Arc::clone(&scope)));
+        scope
+    }
+
+    fn push(&mut self, theme: Theme, inherit: bool, scope: Option<Arc<()>>) {
         let styles = if inherit {
-            let mut merged = self.entries.last().cloned().unwrap_or_else(HashMap::new);
-            merged.extend(theme.styles);
+            let mut merged = self.current_styles().clone();
+            merged.extend(theme.styles.clone());
             merged
         } else {
-            theme.styles
+            theme.styles.clone()
         };
-        self.entries.push(styles);
+        self.entries.push(ThemeStackEntry {
+            theme,
+            inherit,
+            styles,
+            scope,
+        });
+    }
+
+    pub(crate) fn remove_scoped_theme(&mut self, scope: &Arc<()>) {
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry
+                .scope
+                .as_ref()
+                .is_some_and(|owned| Arc::ptr_eq(owned, scope))
+        }) else {
+            // A manual pop may already have removed this guard's overlay.
+            return;
+        };
+        self.entries.remove(index);
+
+        // Merged snapshots make style lookup constant-time. Rebuild only the
+        // surviving layers that depended on the removed overlay; a replacement
+        // theme and everything above it are already independent of that layer.
+        for index in index..self.entries.len() {
+            if !self.entries[index].inherit {
+                break;
+            }
+            let inherited = if index == 0 {
+                &self.base.styles
+            } else {
+                &self.entries[index - 1].styles
+            };
+            let mut styles = inherited.clone();
+            styles.extend(self.entries[index].theme.styles.clone());
+            self.entries[index].styles = styles;
+        }
     }
 
     /// Pop (and discard) the top-most theme.
     pub fn pop_theme(&mut self) -> Result<(), ThemeStackError> {
-        if self.entries.len() == 1 {
-            return Err(ThemeStackError);
-        }
-        self.entries.pop();
-        Ok(())
+        self.entries.pop().map(|_| ()).ok_or(ThemeStackError)
     }
 }
 

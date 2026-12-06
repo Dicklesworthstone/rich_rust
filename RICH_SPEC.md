@@ -1619,6 +1619,15 @@ scrolling output, and `Table::render(width)` remains unbounded. This strengthens
 the Rust adapter's bounded-output contract; Python's direct Table hook clears
 height and relies on its enclosing Console/Layout to crop.
 
+Body style precedence is column defaults, alternating stripe, explicit row,
+cell override, then text base styles and spans. Explicit row styles remain
+effective when stripes are configured, and padding plus vertical/ragged filler
+use the same resolved cell style. Header/footer roles combine the table's global
+role style with the corresponding column role style instead of body stripes;
+`Table::footer_style` configures the global footer style. Whitespace column
+dividers inherit only the resolved row background, then apply border style.
+Glyph dividers and outer edges retain border styling.
+
 ### 9.1 Table Data Structures
 
 ```rust
@@ -2912,6 +2921,17 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Choice prompts | Implemented (`Select`, `Choice`; defaults resolve to canonical values, unknown defaults fail before input/output, and displayed choice/default text remains literal) |
 
 ### 15.3 Implemented (No Longer Excluded)
+
+`Console::use_theme` associates its guard with one specific overlay. Guard
+destruction removes that overlay, not the current top of the stack. Surviving
+inherited overlays are rebuilt from their original definitions against the
+remaining themes; an `inherit=false` overlay remains independent of lower ones.
+Manual removal makes later guard destruction a no-op, protecting replacement
+themes. The base theme cannot be popped. Theme visibility remains Console-wide,
+including across threads, and guards may move between threads without changing
+which overlay they own. Named-style lookup still uses the current merged map.
+These ownership guarantees are Rust behavior, not a claim of per-thread themes
+or exact Python scoped-lifetime parity.
 
 The following were previously listed as Phase 2+ items and are **now implemented**
 in `rich_rust` (some behind feature flags):
