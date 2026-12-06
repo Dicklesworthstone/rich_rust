@@ -357,7 +357,8 @@ fn golden_progress_bar_ascii() {
 #[test]
 fn golden_text_wrapped() {
     init_test_logging();
-    // Use Panel to demonstrate truncation to width (Panel does not wrap content).
+    // Reference output independently rendered with Python Rich 13.9.4 Panel(Text(...)).
+    // Text panels reflow all source content within their border and padding.
     let long_text = "This is a very long piece of text that should be wrapped \
         across multiple lines when rendered at a narrow width.";
 

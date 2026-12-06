@@ -14,11 +14,18 @@ use crate::text::{JustifyMethod, OverflowMethod, Text};
 
 use super::padding::PaddingDimensions;
 
+#[derive(Debug, Clone)]
+enum PanelContent<'a> {
+    Lines(Vec<Vec<Segment<'a>>>),
+    Plain(&'a str),
+    Text(&'a Text),
+}
+
 /// A bordered panel containing content.
 #[derive(Debug, Clone)]
 pub struct Panel<'a> {
-    /// Content lines to render inside the panel.
-    content_lines: Vec<Vec<Segment<'a>>>,
+    /// Keep text available for layout at the enclosing viewport's width.
+    content: PanelContent<'a>,
     /// Box drawing style.
     box_style: &'static BoxChars,
     /// Use ASCII-safe characters.
@@ -58,7 +65,7 @@ pub struct RenderablePanel<'a, R> {
 impl Default for Panel<'_> {
     fn default() -> Self {
         Self {
-            content_lines: Vec::new(),
+            content: PanelContent::Lines(Vec::new()),
             box_style: &ROUNDED,
             safe_box: None,
             expand: true,
@@ -88,7 +95,7 @@ impl<'a> Panel<'a> {
     /// ```
     #[must_use]
     pub fn with_renderable<R: Renderable>(mut self, child: R) -> RenderablePanel<'a, R> {
-        self.content_lines = Vec::new();
+        self.content = PanelContent::Lines(Vec::new());
         RenderablePanel {
             frame: self,
             child,
@@ -106,7 +113,7 @@ impl<'a> Panel<'a> {
         mut self,
         child: R,
     ) -> RenderablePanel<'a, R> {
-        self.content_lines = Vec::new();
+        self.content = PanelContent::Lines(Vec::new());
         RenderablePanel {
             frame: self,
             child,
@@ -114,11 +121,15 @@ impl<'a> Panel<'a> {
         }
     }
 
-    /// Create a new panel with content lines.
+    /// Create a panel with already laid-out content lines.
+    ///
+    /// Segments are cropped to the allocated interior, preserving their existing
+    /// layout. Use [`Self::from_text`] or [`Self::from_rich_text`] for text that
+    /// should wrap again when the panel is resized.
     #[must_use]
     pub fn new(content_lines: Vec<Vec<Segment<'a>>>) -> Self {
         Self {
-            content_lines,
+            content: PanelContent::Lines(content_lines),
             ..Self::default()
         }
     }
@@ -130,11 +141,10 @@ impl<'a> Panel<'a> {
     /// and use [`Panel::from_rich_text`].
     #[must_use]
     pub fn from_text(text: &'a str) -> Self {
-        let lines: Vec<Vec<Segment<'a>>> = text
-            .lines()
-            .map(|line| vec![Segment::new(line, None)])
-            .collect();
-        Self::new(lines)
+        Self {
+            content: PanelContent::Plain(text),
+            ..Self::default()
+        }
     }
 
     /// Create a panel from a pre-styled Text object.
@@ -143,20 +153,8 @@ impl<'a> Panel<'a> {
     /// [`crate::markup::render_or_plain`]).
     #[must_use]
     pub fn from_rich_text(text: &'a Text, width: usize) -> Self {
-        // Split into logical lines first, then render each line to segments.
-        let lines = text
-            .split_lines()
-            .into_iter()
-            .map(|line| {
-                line.render("")
-                    .into_iter()
-                    .map(super::super::segment::Segment::into_owned)
-                    .collect()
-            })
-            .collect();
-
         Self {
-            content_lines: lines,
+            content: PanelContent::Text(text),
             width: Some(width),
             ..Self::default()
         }
@@ -341,12 +339,136 @@ impl<'a> Panel<'a> {
     /// Render the panel to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'a>> {
-        self.render_lines(
-            max_width,
-            None,
-            self.height,
-            false,
-            self.content_lines.clone(),
+        let console = Console::builder()
+            .width(max_width)
+            .height(usize::MAX)
+            .build();
+        self.render_content(&console, &console.options())
+    }
+
+    fn effective_height(&self, options: &ConsoleOptions) -> Option<usize> {
+        match (self.height, options.height) {
+            (Some(panel), Some(parent)) => Some(panel.min(parent).min(options.max_height)),
+            (Some(height), None) => Some(height),
+            (None, Some(height)) => Some(height.min(options.max_height)),
+            (None, None) => None,
+        }
+    }
+
+    fn content_width(&self, console: &Console) -> usize {
+        match &self.content {
+            PanelContent::Lines(lines) => lines
+                .iter()
+                .map(|line| line_length(line))
+                .max()
+                .unwrap_or(0),
+            PanelContent::Plain(source) => Self::text_width(source, console.tab_size()),
+            PanelContent::Text(text) => Self::text_width(text.plain(), text.tab_size),
+        }
+    }
+
+    fn text_width(source: &str, tab_size: usize) -> usize {
+        source
+            .split('\n')
+            .map(|line| {
+                line.chars().fold(0_usize, |width, character| {
+                    let cells = if character == '\t' && tab_size > 0 {
+                        tab_size - width % tab_size
+                    } else {
+                        crate::cells::get_character_cell_size(character)
+                    };
+                    width.saturating_add(cells)
+                })
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn render_content(&self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        let height = self.effective_height(options);
+        if options.max_width == 0 || height == Some(0) {
+            return Vec::new();
+        }
+        let mut plain;
+        let text = match &self.content {
+            PanelContent::Lines(lines) => {
+                return self.render_lines(
+                    options.max_width,
+                    None,
+                    height,
+                    console.safe_box(),
+                    lines.clone(),
+                );
+            }
+            PanelContent::Plain(source) => {
+                // An empty plain panel has historically contained no body row.
+                // Explicit blank lines and pre-styled Text retain their rows.
+                if source.is_empty() {
+                    return self.render_lines(
+                        options.max_width,
+                        None,
+                        height,
+                        console.safe_box(),
+                        Vec::new(),
+                    );
+                }
+                // str::lines previously normalized CRLF; keep that behavior
+                // while retaining explicit trailing blank rows for Text layout.
+                plain = Text::new(source.replace("\r\n", "\n"));
+                plain.tab_size = console.tab_size();
+                &plain
+            }
+            PanelContent::Text(text) => text,
+        };
+        let width = self
+            .width
+            .unwrap_or_else(|| {
+                if self.expand {
+                    options.max_width
+                } else {
+                    self.natural_width(Self::text_width(text.plain(), text.tab_size))
+                }
+            })
+            .min(options.max_width);
+        let inner_width = width.saturating_sub(2);
+        // Preserve padding where possible, but reserve enough room for a source
+        // glyph before wrapping. A narrow frame must not turn all its text into
+        // padding, especially when the source contains double-width characters.
+        let minimum_text_width = text
+            .plain()
+            .chars()
+            .map(crate::cells::get_character_cell_size)
+            .max()
+            .unwrap_or(0)
+            .max(1)
+            .min(inner_width);
+        let padding_budget = inner_width.saturating_sub(minimum_text_width);
+        let mut frame = self.clone();
+        frame.padding.left = frame.padding.left.min(padding_budget);
+        frame.padding.right = frame.padding.right.min(padding_budget - frame.padding.left);
+        let content_width = inner_width - frame.padding.left - frame.padding.right;
+        let mut child_options = options.update_width(content_width);
+        child_options.min_width = 0;
+        // render_lines allocates the complete frame's height, prioritizing its
+        // content over optional vertical padding as on the preformatted path.
+        child_options.height = height.map(|height| height.saturating_sub(2));
+        child_options.max_height = child_options.height.unwrap_or(usize::MAX);
+        let lines = if content_width == 0 || child_options.height == Some(0) {
+            Vec::new()
+        } else {
+            // Text rendering inserts only internal newlines. Its final empty
+            // row, including an empty input or a trailing newline, is content.
+            split_lines(Renderable::render(text, console, &child_options).into_iter())
+                .into_iter()
+                .map(|line| line.into_iter().map(Segment::into_owned).collect())
+                .collect()
+        };
+        frame.render_lines(
+            options.max_width,
+            Some(width),
+            height,
+            console.safe_box(),
+            lines,
         )
     }
 
@@ -375,12 +497,25 @@ impl<'a> Panel<'a> {
             requested_width.unwrap_or(min_width).min(max_width)
         };
 
-        if panel_width == 0 {
+        if panel_width == 0 || height == Some(0) {
             return Vec::new();
         }
 
         // Inner width (inside borders)
         let inner_width = panel_width.saturating_sub(2);
+
+        if height == Some(1) {
+            let mut top = if panel_width == 1 {
+                vec![Segment::new(
+                    box_chars.top[0].to_string(),
+                    Some(self.border_style.clone()),
+                )]
+            } else {
+                self.render_top_border(box_chars, inner_width)
+            };
+            top.push(Segment::line());
+            return top;
+        }
 
         let mut pad_left = self.padding.left.min(inner_width);
         let mut pad_right = self.padding.right.min(inner_width - pad_left);
@@ -407,7 +542,7 @@ impl<'a> Panel<'a> {
                 pad_bottom = 0;
             } else {
                 let remaining_after_content = max_inner_lines - content_lines.len();
-                if pad_top + pad_bottom > remaining_after_content {
+                if pad_top.saturating_add(pad_bottom) > remaining_after_content {
                     let mut remaining = remaining_after_content;
                     pad_top = pad_top.min(remaining);
                     remaining = remaining.saturating_sub(pad_top);
@@ -772,27 +907,15 @@ impl<'a> Panel<'a> {
 
 impl Renderable for Panel<'_> {
     fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
-        self.render_lines(
-            options.max_width,
-            None,
-            self.height,
-            console.safe_box(),
-            self.content_lines.clone(),
-        )
+        self.render_content(console, options)
     }
 }
 
 impl RichMeasure for Panel<'_> {
-    fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
-        let width = self.width.unwrap_or_else(|| {
-            let content_width = self
-                .content_lines
-                .iter()
-                .map(|line| line_length(line))
-                .max()
-                .unwrap_or(0);
-            self.natural_width(content_width)
-        });
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        let width = self
+            .width
+            .unwrap_or_else(|| self.natural_width(self.content_width(console)));
         Measurement::exact(width.min(options.max_width))
     }
 }
@@ -858,7 +981,7 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
             .saturating_sub(frame.padding.left)
             .saturating_sub(frame.padding.right)
             .max(inner_width.min(1));
-        let height = frame.height.or(options.height);
+        let height = frame.effective_height(options);
         let interior_height = |h: usize| {
             h.saturating_sub(2)
                 .saturating_sub(frame.padding.top)
@@ -868,7 +991,7 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
         child_options.min_width = child_options.min_width.min(child_width);
         child_options.height = height.map(interior_height);
         child_options.max_height =
-            interior_height(options.max_height).min(child_options.height.unwrap_or(usize::MAX));
+            height.map_or_else(|| interior_height(options.max_height), interior_height);
 
         if child_width == 0 || child_options.height == Some(0) {
             return frame.render_lines(
@@ -917,7 +1040,7 @@ mod tests {
     #[test]
     fn test_panel_from_text() {
         let panel = Panel::from_text("Hello\nWorld");
-        assert_eq!(panel.content_lines.len(), 2);
+        assert!(matches!(panel.content, PanelContent::Plain("Hello\nWorld")));
     }
 
     #[test]
