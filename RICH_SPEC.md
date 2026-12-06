@@ -1608,6 +1608,17 @@ rendering. Fitting Panels, Groups, and automatic Columns layouts can measure a
 Table directly. Natural sizing does not claim complete parity with Python's
 column-collapse algorithm.
 
+The Rust `Renderable` adapter honors an explicit `ConsoleOptions::height`, capped
+by `max_height`, across the complete table flow. Its output is the styled prefix
+of the unbounded table, including titles, borders, header/footer rows, padding,
+leading, and captions. Zero width or height returns before child measurement or
+rendering. Width measurement still considers all rows, but wholly offscreen
+cells do not invoke their renderers. Visible cells retain their natural heights
+before vertical alignment and clipping. An absent explicit height preserves
+scrolling output, and `Table::render(width)` remains unbounded. This strengthens
+the Rust adapter's bounded-output contract; Python's direct Table hook clears
+height and relies on its enclosing Console/Layout to crop.
+
 ### 9.1 Table Data Structures
 
 ```rust

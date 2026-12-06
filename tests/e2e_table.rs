@@ -1150,3 +1150,100 @@ fn e2e_table_width_equals_overhead() {
     assert!(!output.is_empty(), "Should produce some output");
     tracing::info!("Width equals overhead test PASSED");
 }
+
+#[test]
+fn e2e_table_height_preserves_vertical_alignment_and_links() {
+    use rich_rust::renderables::Renderable;
+
+    let console = Console::builder().width(4).height(1).build();
+    let link = Style::new().bold().link("https://example.com/cell");
+    let table = Table::grid()
+        .with_column(Column::default().width(2))
+        .with_column(Column::default().width(1).vertical(VerticalAlign::Bottom))
+        .with_column(Column::default().width(1).vertical(VerticalAlign::Middle))
+        .with_row_cells([
+            Text::styled("界\nA\nB\nC", link.clone()),
+            Text::new("Z"),
+            Text::new("M"),
+        ]);
+
+    for (height, expected) in [
+        (2, "界  \nA  M\n"),
+        (0, ""),
+        (3, "界  \nA  M\nB   \n"),
+        (4, "界  \nA  M\nB   \nC Z \n"),
+        (2, "界  \nA  M\n"),
+    ] {
+        let options = console.options().update_dimensions(4, height);
+        let segments = Renderable::render(&table, &console, &options);
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(output, expected);
+        if height > 0 {
+            assert!(segments.iter().any(|segment| {
+                segment.text.contains('界') && segment.style.as_ref() == Some(&link)
+            }));
+        }
+    }
+
+    let scrolling = Renderable::render(&table, &console, &console.options());
+    let output: String = scrolling
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(output, "界  \nA  M\nB   \nC Z \n");
+}
+
+#[test]
+fn e2e_table_in_layout_renders_only_visible_rows_on_resize() {
+    use rich_rust::console::ConsoleOptions;
+    use rich_rust::renderables::{Layout, Renderable, TableEntry};
+    use rich_rust::segment::Segment;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RowCell {
+        index: usize,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Renderable for RowCell {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            vec![Segment::new(format!("r{}", self.index), None)]
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut table = Table::grid().with_column(Column::default().width(4));
+    for index in 0..100 {
+        table.add_row_cells([TableEntry::renderable(RowCell {
+            index,
+            calls: Arc::clone(&calls),
+        })]);
+    }
+    let layout = Layout::from_renderable(table);
+    let console = Console::builder().width(4).height(2).build();
+
+    let output: String = layout
+        .render(&console, &console.options())
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect();
+    assert_eq!(output, "r0  \nr1  ");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let output: String = layout
+        .render(&console, &console.options().update_dimensions(4, 4))
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect();
+    assert_eq!(output, "r0  \nr1  \nr2  \nr3  ");
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        layout.render(&console, &console.options().update_dimensions(4, 0)),
+        Vec::<Segment<'_>>::new()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+}

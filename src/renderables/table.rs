@@ -379,6 +379,13 @@ impl TableEntry {
     pub fn measurable(child: impl MeasurableTableCell + Send + Sync + 'static) -> Self {
         Self::Measurable(Arc::new(child))
     }
+
+    fn cell_style(&self) -> Option<Style> {
+        match self {
+            Self::Text(cell) => cell.style.clone(),
+            Self::Renderable(_) | Self::Measurable(_) => None,
+        }
+    }
 }
 
 impl<T: Into<Cell>> From<T> for TableEntry {
@@ -463,6 +470,10 @@ impl From<Vec<Cell>> for Row {
 }
 
 /// A data table with columns and rows.
+///
+/// An explicit [`ConsoleOptions::height`] limits rendered output to the first
+/// physical rows, capped by [`ConsoleOptions::max_height`]. With no explicit
+/// height, the full table is rendered for normal scrolling output.
 #[derive(Debug, Clone)]
 pub struct Table {
     /// Column definitions.
@@ -517,6 +528,66 @@ pub struct Table {
     title_justify: JustifyMethod,
     /// Caption justification.
     caption_justify: JustifyMethod,
+}
+
+/// Collect complete table rows without generating output below an explicit height.
+struct TableRenderBuffer {
+    segments: Vec<Segment<'static>>,
+    remaining_lines: Option<usize>,
+}
+
+impl TableRenderBuffer {
+    fn new(height: Option<usize>) -> Self {
+        Self {
+            segments: Vec::new(),
+            remaining_lines: height,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.remaining_lines == Some(0)
+    }
+
+    fn remaining_height(&self) -> usize {
+        self.remaining_lines.unwrap_or(usize::MAX)
+    }
+
+    fn push(&mut self, mut segment: Segment<'static>) {
+        if let Some(remaining) = self.remaining_lines.as_mut() {
+            if *remaining == 0 {
+                return;
+            }
+            if !segment.is_control() {
+                let mut completed = 0;
+                let mut end = segment.text.len();
+                for (index, _) in segment.text.match_indices('\n') {
+                    completed += 1;
+                    if completed == *remaining {
+                        end = index + 1;
+                        break;
+                    }
+                }
+                *remaining -= completed;
+                if end < segment.text.len() {
+                    segment.text = segment.text[..end].to_owned().into();
+                }
+            }
+        }
+        self.segments.push(segment);
+    }
+
+    fn extend(&mut self, segments: impl IntoIterator<Item = Segment<'static>>) {
+        if self.remaining_lines.is_none() {
+            self.segments.extend(segments);
+        } else {
+            for segment in segments {
+                if self.is_full() {
+                    break;
+                }
+                self.push(segment);
+            }
+        }
+    }
 }
 
 impl Default for Table {
@@ -1218,6 +1289,7 @@ impl Table {
         self.render_with(
             max_width,
             self.safe_box.unwrap_or(false),
+            None,
             &|child, width| {
                 let console = console.get_or_init(Console::new);
                 Self::measure_child(child, console, &console.options(), width)
@@ -1282,31 +1354,32 @@ impl Table {
         entries: impl Iterator<Item = Option<&'a TableEntry>>,
         widths: &[usize],
         render_child: &impl Fn(&dyn Renderable, usize) -> Text,
-    ) -> (Vec<Cow<'a, Text>>, Vec<Option<Style>>) {
+    ) -> Vec<Cow<'a, Text>> {
         entries
             .zip(widths)
             .map(|(entry, &width)| match entry {
-                Some(TableEntry::Text(cell)) => (Cow::Borrowed(&cell.content), cell.style.clone()),
+                Some(TableEntry::Text(cell)) => Cow::Borrowed(&cell.content),
                 Some(TableEntry::Renderable(child)) => {
-                    (Cow::Owned(render_child(child.as_ref(), width)), None)
+                    Cow::Owned(render_child(child.as_ref(), width))
                 }
                 Some(TableEntry::Measurable(child)) => {
-                    (Cow::Owned(render_child(child.as_ref(), width)), None)
+                    Cow::Owned(render_child(child.as_ref(), width))
                 }
-                None => (Cow::Owned(Text::new("")), None),
+                None => Cow::Owned(Text::new("")),
             })
-            .unzip()
+            .collect()
     }
 
     fn render_with(
         &self,
         max_width: usize,
         safe_box: bool,
+        height: Option<usize>,
         measure_child: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
         render_child: impl Fn(&dyn Renderable, usize) -> Text,
     ) -> Vec<Segment<'static>> {
         let render_width = self.width.unwrap_or(max_width).min(max_width);
-        if render_width == 0 {
+        if render_width == 0 || height == Some(0) {
             return Vec::new();
         }
         let (borders, padding_slots) = self.decoration_counts(self.columns.len());
@@ -1320,7 +1393,7 @@ impl Table {
             // Feasible layouts use the original configuration unchanged.
             let mut bounded = self.clone();
             bounded.padding.0 = padding_limit;
-            return bounded.render_with(max_width, safe_box, measure_child, render_child);
+            return bounded.render_with(max_width, safe_box, height, measure_child, render_child);
         }
         let box_chars = self.effective_box(safe_box);
         let widths = self.calculate_widths_with(max_width, measure_child);
@@ -1329,7 +1402,7 @@ impl Table {
             return Vec::new();
         }
 
-        let mut segments = Vec::new();
+        let mut segments = TableRenderBuffer::new(height);
         let has_body_rows = !self.rows.is_empty();
         let has_footer = self.show_footer && !self.columns.is_empty();
 
@@ -1341,12 +1414,14 @@ impl Table {
                 total_width,
                 &self.title_style,
                 self.title_justify,
+                segments.remaining_height(),
             ));
             segments.push(Segment::line());
         }
 
         // Top border
         if self.show_edge
+            && !segments.is_full()
             && let Some(chars) = box_chars
         {
             let top = self.build_separator(chars, &widths, RowLevel::Top);
@@ -1355,12 +1430,12 @@ impl Table {
         }
 
         // Header
-        if self.show_header && !self.columns.is_empty() {
-            let (header_cells, header_overrides) = Self::resolve_cells(
-                self.columns.iter().map(|c| Some(&c.header)),
-                &widths,
-                &render_child,
-            );
+        if self.show_header && !self.columns.is_empty() && !segments.is_full() {
+            let header_overrides: Vec<_> = self
+                .columns
+                .iter()
+                .map(|column| column.header.cell_style())
+                .collect();
             let header_styles: Vec<&Style> = self.columns.iter().map(|c| &c.header_style).collect();
             if self.padding.1 > 0 {
                 segments.extend(self.render_leading_lines(
@@ -1369,20 +1444,28 @@ impl Table {
                     &self.header_style,
                     &header_styles,
                     &header_overrides,
-                    self.padding.1,
+                    self.padding.1.min(segments.remaining_height()),
                     RowLevel::HeadRow,
                 ));
             }
-            segments.extend(self.render_row_content(
-                box_chars,
-                &widths,
-                &header_cells,
-                &header_styles,
-                &self.header_style,
-                &header_overrides,
-                RowLevel::HeadRow,
-            ));
-            segments.push(Segment::line());
+            if !segments.is_full() {
+                let header_cells = Self::resolve_cells(
+                    self.columns.iter().map(|c| Some(&c.header)),
+                    &widths,
+                    &render_child,
+                );
+                segments.extend(self.render_row_content(
+                    box_chars,
+                    &widths,
+                    &header_cells,
+                    &header_styles,
+                    &self.header_style,
+                    &header_overrides,
+                    RowLevel::HeadRow,
+                    segments.remaining_height(),
+                ));
+                segments.push(Segment::line());
+            }
             if self.padding.1 > 0 {
                 segments.extend(self.render_leading_lines(
                     box_chars,
@@ -1390,7 +1473,7 @@ impl Table {
                     &self.header_style,
                     &header_styles,
                     &header_overrides,
-                    self.padding.1,
+                    self.padding.1.min(segments.remaining_height()),
                     RowLevel::HeadRow,
                 ));
             }
@@ -1402,13 +1485,15 @@ impl Table {
                     &self.header_style,
                     &header_styles,
                     &header_overrides,
-                    self.leading,
+                    self.leading.min(segments.remaining_height()),
                     RowLevel::HeadRow,
                 ));
             }
 
             // Header separator
-            if let Some(chars) = box_chars {
+            if !segments.is_full()
+                && let Some(chars) = box_chars
+            {
                 let sep = self.build_separator(chars, &widths, RowLevel::HeadRow);
                 segments.push(Segment::new(sep, Some(self.border_style.clone())));
                 segments.push(Segment::line());
@@ -1417,18 +1502,18 @@ impl Table {
 
         // Data rows
         for (row_idx, row) in self.rows.iter().enumerate() {
+            if segments.is_full() {
+                break;
+            }
             let row_style = if self.row_styles.is_empty() {
                 &row.style
             } else {
                 &self.row_styles[row_idx % self.row_styles.len()]
             };
 
-            // Pad cells to match column count
-            let (cells, overrides) = Self::resolve_cells(
-                (0..widths.len()).map(|index| row.cells.get(index)),
-                &widths,
-                &render_child,
-            );
+            let overrides: Vec<_> = (0..widths.len())
+                .map(|index| row.cells.get(index).and_then(TableEntry::cell_style))
+                .collect();
 
             let col_styles: Vec<&Style> = self.columns.iter().map(|c| &c.style).collect();
             if self.padding.1 > 0 {
@@ -1438,20 +1523,30 @@ impl Table {
                     row_style,
                     &col_styles,
                     &overrides,
-                    self.padding.1,
+                    self.padding.1.min(segments.remaining_height()),
                     RowLevel::Row,
                 ));
             }
-            segments.extend(self.render_row_content(
-                box_chars,
-                &widths,
-                &cells,
-                &col_styles,
-                row_style,
-                &overrides,
-                RowLevel::Row,
-            ));
-            segments.push(Segment::line());
+            if !segments.is_full() {
+                // Only visible rows invoke child renderers. Width measurement
+                // still considers every row, including those below the crop.
+                let cells = Self::resolve_cells(
+                    (0..widths.len()).map(|index| row.cells.get(index)),
+                    &widths,
+                    &render_child,
+                );
+                segments.extend(self.render_row_content(
+                    box_chars,
+                    &widths,
+                    &cells,
+                    &col_styles,
+                    row_style,
+                    &overrides,
+                    RowLevel::Row,
+                    segments.remaining_height(),
+                ));
+                segments.push(Segment::line());
+            }
             if self.padding.1 > 0 {
                 segments.extend(self.render_leading_lines(
                     box_chars,
@@ -1459,7 +1554,7 @@ impl Table {
                     row_style,
                     &col_styles,
                     &overrides,
-                    self.padding.1,
+                    self.padding.1.min(segments.remaining_height()),
                     RowLevel::Row,
                 ));
             }
@@ -1475,7 +1570,7 @@ impl Table {
                     row_style,
                     &col_styles,
                     &overrides,
-                    self.leading,
+                    self.leading.min(segments.remaining_height()),
                     RowLevel::Row,
                 ));
             }
@@ -1483,6 +1578,7 @@ impl Table {
             // Row separator (if show_lines or end_section)
             if (self.show_lines || row.end_section)
                 && !is_last
+                && !segments.is_full()
                 && let Some(chars) = box_chars
             {
                 let sep = self.build_separator(chars, &widths, RowLevel::Row);
@@ -1492,7 +1588,7 @@ impl Table {
         }
 
         // Footer
-        if self.show_footer && !self.columns.is_empty() {
+        if has_footer && !segments.is_full() {
             // Footer separator
             if let Some(chars) = box_chars {
                 let sep = self.build_separator(chars, &widths, RowLevel::FootRow);
@@ -1500,11 +1596,11 @@ impl Table {
                 segments.push(Segment::line());
             }
 
-            let (footer_cells, footer_overrides) = Self::resolve_cells(
-                self.columns.iter().map(|c| Some(&c.footer)),
-                &widths,
-                &render_child,
-            );
+            let footer_overrides: Vec<_> = self
+                .columns
+                .iter()
+                .map(|column| column.footer.cell_style())
+                .collect();
             let footer_styles: Vec<&Style> = self.columns.iter().map(|c| &c.footer_style).collect();
             if self.padding.1 > 0 {
                 segments.extend(self.render_leading_lines(
@@ -1513,20 +1609,28 @@ impl Table {
                     &self.footer_style,
                     &footer_styles,
                     &footer_overrides,
-                    self.padding.1,
+                    self.padding.1.min(segments.remaining_height()),
                     RowLevel::FootRow,
                 ));
             }
-            segments.extend(self.render_row_content(
-                box_chars,
-                &widths,
-                &footer_cells,
-                &footer_styles,
-                &self.footer_style,
-                &footer_overrides,
-                RowLevel::FootRow,
-            ));
-            segments.push(Segment::line());
+            if !segments.is_full() {
+                let footer_cells = Self::resolve_cells(
+                    self.columns.iter().map(|c| Some(&c.footer)),
+                    &widths,
+                    &render_child,
+                );
+                segments.extend(self.render_row_content(
+                    box_chars,
+                    &widths,
+                    &footer_cells,
+                    &footer_styles,
+                    &self.footer_style,
+                    &footer_overrides,
+                    RowLevel::FootRow,
+                    segments.remaining_height(),
+                ));
+                segments.push(Segment::line());
+            }
             if self.padding.1 > 0 {
                 segments.extend(self.render_leading_lines(
                     box_chars,
@@ -1534,7 +1638,7 @@ impl Table {
                     &self.footer_style,
                     &footer_styles,
                     &footer_overrides,
-                    self.padding.1,
+                    self.padding.1.min(segments.remaining_height()),
                     RowLevel::FootRow,
                 ));
             }
@@ -1542,6 +1646,7 @@ impl Table {
 
         // Bottom border
         if self.show_edge
+            && !segments.is_full()
             && let Some(chars) = box_chars
         {
             let bottom = self.build_separator(chars, &widths, RowLevel::Bottom);
@@ -1550,17 +1655,21 @@ impl Table {
         }
 
         // Caption
-        if let Some(caption) = &self.caption {
+        if !segments.is_full()
+            && let Some(caption) = &self.caption
+        {
             let total_width = self.total_row_width(&widths).min(render_width);
             segments.extend(Self::render_title_or_caption(
                 caption,
                 total_width,
                 &self.caption_style,
                 self.caption_justify,
+                segments.remaining_height(),
             ));
             segments.push(Segment::line());
         }
 
+        let segments = segments.segments;
         if self.width_overhead(widths.len()) <= render_width {
             return segments;
         }
@@ -1646,6 +1755,7 @@ impl Table {
         row_style: &Style,
         cell_overrides: &[Option<Style>],
         row_level: RowLevel,
+        height: usize,
     ) -> Vec<Segment<'static>> {
         let mut segments = Vec::new();
         let (_, padding_slots) = self.decoration_counts(widths.len());
@@ -1714,7 +1824,8 @@ impl Table {
         // But cell_lines_segments usually has at least 1 line (even if empty).
         // Text::wrap always returns at least one line.
 
-        for h in 0..max_height {
+        let visible_height = max_height.min(height);
+        for h in 0..visible_height {
             // Left edge
             if self.show_edge
                 && let Some(chars) = cell_chars
@@ -1788,7 +1899,7 @@ impl Table {
                 ));
             }
 
-            if h < max_height - 1 {
+            if h < visible_height - 1 {
                 segments.push(Segment::line());
             }
         }
@@ -1822,6 +1933,7 @@ impl Table {
                 row_style,
                 cell_overrides,
                 row_level,
+                1,
             ));
             segments.push(Segment::line());
         }
@@ -1834,6 +1946,7 @@ impl Table {
         width: usize,
         style: &Style,
         justify: JustifyMethod,
+        height: usize,
     ) -> Vec<Segment<'static>> {
         if width == 0 {
             return Vec::new();
@@ -1843,7 +1956,7 @@ impl Table {
         annotation.set_style(style.combine(text.style()));
         annotation.justify = justify;
         let mut segments = Vec::new();
-        for (index, mut line) in annotation.wrap(width).into_iter().enumerate() {
+        for (index, mut line) in annotation.wrap(width).into_iter().take(height).enumerate() {
             if index != 0 {
                 segments.push(Segment::line());
             }
@@ -1927,6 +2040,7 @@ impl Renderable for Table {
         self.render_with(
             options.max_width,
             self.safe_box.unwrap_or_else(|| console.safe_box()),
+            options.height.map(|height| height.min(options.max_height)),
             &|child, width| Self::measure_child(child, console, options, width),
             |child, width| Self::render_child(child, console, options, width),
         )
@@ -1940,6 +2054,176 @@ mod tests {
     use crate::cells::cell_len;
     use crate::color::Color;
     use crate::style::Attributes;
+
+    #[test]
+    fn table_explicit_height_preserves_complete_styled_row_prefixes() {
+        fn lines(segments: Vec<Segment<'_>>) -> Vec<Vec<Segment<'_>>> {
+            let mut lines = crate::segment::split_lines(segments.into_iter());
+            if lines.last().is_some_and(Vec::is_empty) {
+                lines.pop();
+            }
+            lines
+        }
+
+        let link = Style::new().bold().link("https://example.com/height");
+        let table = Table::new()
+            .title(Text::styled("A long title\nsecond line", link.clone()))
+            .caption(Text::styled("A long caption\nlast line", link.clone()))
+            .padding(1, 1)
+            .leading(1)
+            .show_lines(true)
+            .show_footer(true)
+            .with_column(Column::new("Header\nnext").footer("Footer\nend"))
+            .with_column(
+                Column::new("Other")
+                    .footer("Total")
+                    .vertical(VerticalAlign::Bottom),
+            )
+            .with_row(Row::new(vec![
+                Cell::new(Text::styled("界\nlinked text\n\nlast", link)),
+                Cell::new("bottom"),
+            ]))
+            .with_row_cells(["final row", "done"]);
+        let console = Console::builder().width(40).height(2).build();
+        for width in [1, 7, 18, 28] {
+            let mut options = console.options().update_width(width);
+            // A terminal's height does not truncate normal scrolling output.
+            let complete = lines(Renderable::render(&table, &console, &options));
+            assert!(complete.len() > options.max_height);
+            options.max_height = usize::MAX;
+            for height in 0..=complete.len() + 1 {
+                options.height = Some(height);
+                let visible = lines(Renderable::render(&table, &console, &options));
+                assert_eq!(
+                    visible,
+                    complete[..height.min(complete.len())],
+                    "width={width}, height={height}"
+                );
+            }
+            for cap in [0, 1, 3] {
+                options.height = Some(usize::MAX);
+                options.max_height = cap;
+                assert_eq!(
+                    lines(Renderable::render(&table, &console, &options)),
+                    complete[..cap.min(complete.len())]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_height_skips_hidden_renderers_but_measures_all_rows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MeasuredCell {
+            width: usize,
+            content: &'static str,
+            measures: Arc<AtomicUsize>,
+            renders: Arc<AtomicUsize>,
+        }
+        impl RichMeasure for MeasuredCell {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                self.measures.fetch_add(1, Ordering::SeqCst);
+                Measurement::exact(self.width)
+            }
+        }
+        impl Renderable for MeasuredCell {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                self.renders.fetch_add(1, Ordering::SeqCst);
+                vec![Segment::new(self.content, None)]
+            }
+        }
+
+        let measures = Arc::new(AtomicUsize::new(0));
+        let first_renders = Arc::new(AtomicUsize::new(0));
+        let hidden_renders = Arc::new(AtomicUsize::new(0));
+        let table = Table::grid()
+            .with_row_cells([TableEntry::measurable(MeasuredCell {
+                width: 3,
+                content: "top",
+                measures: Arc::clone(&measures),
+                renders: Arc::clone(&first_renders),
+            })])
+            .with_row_cells([TableEntry::measurable(MeasuredCell {
+                width: 8,
+                content: "hiddenxx",
+                measures: Arc::clone(&measures),
+                renders: Arc::clone(&hidden_renders),
+            })]);
+        let console = Console::builder().width(20).build();
+        for (width, height, cap) in [(20, 0, 24), (20, 5, 0), (0, 5, 24)] {
+            let mut options = console.options().update_dimensions(width, height);
+            options.max_height = cap;
+            assert_eq!(
+                Renderable::render(&table, &console, &options),
+                Vec::<Segment<'_>>::new()
+            );
+        }
+        assert_eq!(measures.load(Ordering::SeqCst), 0);
+        assert_eq!(first_renders.load(Ordering::SeqCst), 0);
+        assert_eq!(hidden_renders.load(Ordering::SeqCst), 0);
+
+        let segments = Renderable::render(&table, &console, &console.options().update_height(1));
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "top     \n");
+        assert_eq!(measures.load(Ordering::SeqCst), 2);
+        assert_eq!(first_renders.load(Ordering::SeqCst), 1);
+        assert_eq!(hidden_renders.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn table_height_bounds_padding_and_leading_before_rendering_hidden_cells() {
+        struct HiddenCell;
+        impl Renderable for HiddenCell {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("a cell hidden below the height budget must not render");
+            }
+        }
+
+        let console = Console::builder().width(10).build();
+        let tables = [
+            Table::new()
+                .title("Title")
+                .with_row_cells([TableEntry::renderable(HiddenCell)]),
+            Table::new()
+                .with_column_entries(Column::from_entries(TableEntry::renderable(HiddenCell), "")),
+            Table::new()
+                .padding(1, usize::MAX)
+                .with_column_entries(Column::from_entries(TableEntry::renderable(HiddenCell), "")),
+            Table::grid()
+                .padding(0, usize::MAX)
+                .with_row_cells([TableEntry::renderable(HiddenCell)]),
+            Table::grid()
+                .padding(0, usize::MAX)
+                .show_footer(true)
+                .with_column_entries(Column::from_entries("", TableEntry::renderable(HiddenCell))),
+        ];
+        for (table, height) in tables.iter().zip([1, 1, 2, 3, 3]) {
+            let segments =
+                Renderable::render(table, &console, &console.options().update_height(height));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.lines().count(), height);
+            assert!(plain.lines().all(|line| cell_len(line) <= 10));
+        }
+
+        let table = Table::grid()
+            .with_column(Column::default().width(5))
+            .leading(usize::MAX)
+            .with_row_cells(["first"])
+            .with_row_cells([TableEntry::renderable(HiddenCell)]);
+        let segments = Renderable::render(&table, &console, &console.options().update_height(3));
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "first\n     \n     \n");
+    }
 
     #[test]
     fn table_natural_measurements_match_python_rich_reference() {

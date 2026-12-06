@@ -407,6 +407,13 @@ when the initial text lengths differ. An explicit table width enables the same
 allocation. A zero ratio keeps that column sized from its content; a table
 minimum width alone adds space in proportion to content widths.
 
+Inside a layout or another explicitly height-limited container, tables render
+only the allocated physical rows. Titles, borders, headers, padding, multiline
+cells, footers, and captions share that budget. Cells wholly below the viewport
+are not rendered; measurement still considers all rows to keep column widths
+stable. Visible cells retain their natural height for vertical alignment.
+Ordinary console output and `table.render(width)` still render the full table.
+
 ### 4. Create a Panel
 
 ```rust

@@ -89,6 +89,15 @@ guides, gutters, and padding. Explicit height limits clip the resulting flow;
 labels and cells retain their natural heights. Their regression cases preserve
 blank lines, styles, hyperlinks, and responsive nested panels/tables.
 
+Tables also honor explicit height across titles, borders, headers, body rows,
+padding, leading, footers, and captions. Zero dimensions avoid child callbacks;
+fully offscreen cells skip rendering while all rows still contribute width
+measurements. Visible cells retain natural heights for vertical alignment.
+Inline and E2E regressions check exact styled prefixes, Unicode, hyperlinks,
+extreme padding/leading, and callback counts across Layout resizes. The direct
+`Table::render(width)` API and unconstrained console output remain unbounded.
+This is a Rust bounded-rendering contract, not Python's direct Table-hook behavior.
+
 Progress columns render immutable `TaskSnapshot`s outside the task lock. Fields
 are a `BTreeMap<String, Text>` and retain literal text, spans, and hyperlinks;
 resetting a task preserves them. Built-in columns cover descriptions, bars,

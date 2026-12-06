@@ -177,6 +177,11 @@ rendering-composition additions.
 `src/renderables/table.rs` records independent Rich 13.9.4 natural, expanded,
 minimum-width, and explicit-width measurements. Additional tests cover fitting
 panels, Columns reflow, capped unknown children, and oversized padding.
+Table height regressions compare exact styled physical-line prefixes and verify
+that fully offscreen cell renderers are skipped across Layout resizes. They cover
+Unicode, hyperlinks, vertical alignment, zero dimensions, and extreme padding
+and leading. These specify the Rust bounded-rendering contract; Python's direct
+Table hook clears height and delegates cropping to its enclosing Console/Layout.
 `logger_columns_match_python_rich_13_9_4` in `src/logging.rs` records independent
 log-grid output at widths 28, 32, and 40. Logger tests also exercise themes,
 highlighters, links, capture/hooks, and narrow console behavior. These behavioral
