@@ -222,10 +222,10 @@ pub mod prelude {
         Padding, PaddingDimensions, Panel, Pretty, PrettyOptions, Progress, ProgressBar,
         ProgressColumn, ProgressError, ProgressIter, ProgressIterator, ProgressReader,
         ProgressWriter, Region, RenderableAlign, RenderablePadding, Row, Rule, Spinner,
-        SpinnerColumn, Table, TableEntry, TaskFieldColumn, TaskId, TaskOptions, TaskProgressColumn,
-        TaskSnapshot, TimeElapsedColumn, TimeRemainingColumn, TotalFileSizeColumn, Traceback,
-        TracebackFrame, TransferSpeedColumn, Tree, TreeGuides, TreeNode, VerticalAlign,
-        VerticalAlignMethod, align_text, inspect, print_exception,
+        SpinnerColumn, Styled, Table, TableEntry, TaskFieldColumn, TaskId, TaskOptions,
+        TaskProgressColumn, TaskSnapshot, TimeElapsedColumn, TimeRemainingColumn,
+        TotalFileSizeColumn, Traceback, TracebackFrame, TransferSpeedColumn, Tree, TreeGuides,
+        TreeNode, VerticalAlign, VerticalAlignMethod, align_text, inspect, print_exception,
     };
     pub use crate::segment::{
         ControlCode, ControlType, Segment, escape_control_codes, strip_control_codes,
@@ -255,7 +255,7 @@ pub use live::{Live, LiveOptions, VerticalOverflowMethod};
 pub use logging::RichLogger;
 #[cfg(feature = "tracing")]
 pub use logging::RichTracingLayer;
-pub use renderables::{Layout, LayoutSplitter, Region};
+pub use renderables::{Layout, LayoutSplitter, Region, Styled};
 pub use segment::Segment;
 pub use style::{Attributes, Style};
 pub use text::{Span, Text};

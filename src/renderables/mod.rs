@@ -11,6 +11,7 @@
 //! - [`Align`]: Text alignment utilities
 //! - [`Emoji`]: Single emoji renderable (Rich-style)
 //! - [`Group`]: Combine multiple renderables into one
+//! - [`Styled`]: Inherited and overriding styles for arbitrary renderables
 //!
 //! # Examples
 //!
@@ -109,6 +110,7 @@ pub mod panel;
 pub mod pretty;
 pub mod progress;
 pub mod rule;
+pub mod styled;
 pub mod table;
 pub mod traceback;
 pub mod tree;
@@ -132,6 +134,7 @@ pub use progress::{
     TotalFileSizeColumn, TransferSpeedColumn,
 };
 pub use rule::Rule;
+pub use styled::Styled;
 pub use table::{Cell, Column, Row, Table, TableEntry, VerticalAlign};
 pub use traceback::{Traceback, TracebackFrame, print_exception};
 pub use tree::{Tree, TreeGuides, TreeNode};
