@@ -1141,7 +1141,8 @@ impl Pager {
     ///
     /// Returns the console writer's error if fallback output fails.
     pub fn show(&self, console: &Console, content: &str) -> io::Result<()> {
-        if console.is_terminal() && !console.is_capturing_prints() {
+        if console.uses_standard_stream() && console.is_terminal() && !console.is_capturing_prints()
+        {
             let (command, args) = self.resolve_command();
             if spawn_pager(console, &command, &args, content).is_ok() {
                 return Ok(());
@@ -1165,7 +1166,8 @@ impl Pager {
                 segment.style = None;
             }
         }
-        if console.is_terminal() && !console.is_capturing_prints() {
+        if console.uses_standard_stream() && console.is_terminal() && !console.is_capturing_prints()
+        {
             let (command, args) = self.resolve_command();
             let content = console.encode_to_string(&segments);
             if spawn_pager(console, &command, &args, &content).is_ok() {
@@ -1840,36 +1842,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn pager_replays_content_when_child_consumes_input_then_fails() {
-        let (console, buffer) = pager_fallback_console(true);
+    fn pager_reports_failure_when_child_consumes_all_input() {
+        let console = Console::new();
         // grep consumes the entire input and exits 1 when the pattern is absent.
         let content = "[link]  界\t\n\ntrue";
-        Pager::new()
-            .command("grep -q missing")
-            .show(&console, content)
-            .unwrap();
-        assert_eq!(*buffer.0.lock().unwrap(), content.as_bytes());
+        let error = spawn_pager(
+            &console,
+            "grep",
+            &["-q".to_string(), "missing".to_string()],
+            content,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 
     #[cfg(unix)]
     #[test]
     fn pager_early_close_uses_child_exit_status() {
         let content = "first\n".repeat(1_000_000);
-        let (console, buffer) = pager_fallback_console(true);
+        let console = Console::new();
 
         // The input exceeds pipe capacity. A pager quitting successfully
         // without reading it is a normal user dismissal.
-        Pager::new()
-            .command("true")
-            .show(&console, &content)
-            .unwrap();
-        assert!(buffer.0.lock().unwrap().is_empty());
+        spawn_pager(&console, "true", &[], &content).unwrap();
 
-        Pager::new()
-            .command("false")
-            .show(&console, &content)
-            .unwrap();
-        assert!(buffer.0.lock().unwrap().as_slice() == content.as_bytes());
+        let error = spawn_pager(&console, "false", &[], &content).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 
     #[test]

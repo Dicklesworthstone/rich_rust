@@ -91,7 +91,7 @@ fn pipe_console(writer: impl Write + Send + 'static) -> Arc<Console> {
 #[test]
 fn windows_live_stop_with_retained_process_writers() {
     use std::fs::OpenOptions;
-    use std::io::{self, IsTerminal};
+    use std::io::{self, IsTerminal, Read};
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use std::process::Command;
     use std::time::Instant;
@@ -136,9 +136,13 @@ fn windows_live_stop_with_retained_process_writers() {
     assert!(io::stdout().is_terminal());
     let stdout_before = io::stdout().as_raw_handle();
     let stderr_before = io::stderr().as_raw_handle();
-    let buffer = SharedBuffer::new();
-    let console = lifecycle_console(&buffer);
-    console.begin_capture();
+    let console = Console::builder()
+        .width(60)
+        .markup(false)
+        .highlight(false)
+        .record(true)
+        .build()
+        .shared();
     let live = Live::with_options(
         console.clone(),
         LiveOptions {
@@ -176,9 +180,16 @@ fn windows_live_stop_with_retained_process_writers() {
             .collect();
         assert_eq!(actual, rows, "recorded {recorded:?}");
     }
-    buffer.clear();
+    // A restored standard-stream Console must follow a later stdout redirect,
+    // rather than retaining the saved writer from its completed Live session.
+    let (mut reader, writer) = os_pipe::pipe().unwrap();
+    let capture = stdio_override::StdoutOverride::from_io(writer).unwrap();
     console.print_plain("restored Console writer");
-    assert_eq!(buffer.contents(), "restored Console writer\n");
+    io::stdout().flush().unwrap();
+    drop(capture);
+    let mut restored = String::new();
+    reader.read_to_string(&mut restored).unwrap();
+    assert_eq!(restored, "restored Console writer\n");
 }
 
 fn lifecycle_options() -> LiveOptions {

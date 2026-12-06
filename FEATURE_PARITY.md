@@ -259,6 +259,15 @@ paging direct the child to the Console's standard stream: stderr consoles keep
 reports out of piped stdout. A subprocess regression verifies actual transformed
 pager output and failed-child fallback independently on stdout and stderr.
 
+An explicit Console writer has its own destination identity. It defaults to
+nonterminal/no detected color before explicit rendering overrides are applied;
+builder order and stderr selection cannot replace it. Live never reserves
+process stdio for a custom writer, including forced-terminal custom output while
+another Console owns capture. Pager routes raw and formatted documents through
+the custom sink, preserving recording, scoped capture, controls filtering and
+explicit color policy. Public subprocess and real-PTY regressions verify actual
+destinations while retaining external-pager early-quit/failure coverage.
+
 JSON formatting uses an explicit traversal stack instead of replacing deep
 containers with `[...]` or `{...}`. The `serde_json` `preserve_order` feature keeps
 parsed, constructed, and serialized key order; recursive sorting leaves the

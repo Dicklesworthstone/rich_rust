@@ -249,21 +249,21 @@ fn require_conflict(owner: &Live, contender: &Live) {
     }
 }
 
-fn run_noninteractive_output_child() {
-    #[derive(Clone, Default)]
-    struct FileOutput(Arc<Mutex<Vec<u8>>>);
+#[derive(Clone, Default)]
+struct FileOutput(Arc<Mutex<Vec<u8>>>);
 
-    impl Write for FileOutput {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+impl Write for FileOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn run_noninteractive_output_child() {
     assert_capture((false, false));
     let output = FileOutput::default();
     let console = Console::builder()
@@ -311,6 +311,92 @@ fn run_noninteractive_output_child() {
     owner.stop().unwrap();
     assert_capture((false, false));
     checkpoint("NONINTERACTIVE_OWNER_STOPPED", None);
+}
+
+fn run_custom_output_child() {
+    use rich_rust::color::ColorSystem;
+
+    let (owner, calls) = counted_live(test_console(), (true, true), "OWNER_FRAME");
+    for terminal in [false, true] {
+        assert_capture((false, false));
+        let output = FileOutput::default();
+        let builder = Console::builder()
+            .width(80)
+            .highlight(false)
+            .stderr(true)
+            .file(Box::new(output.clone()));
+        let console = if terminal {
+            builder
+                .force_terminal(true)
+                .color_system(ColorSystem::Standard)
+        } else {
+            builder
+        }
+        .build()
+        .shared();
+        assert_eq!(console.is_terminal(), terminal);
+        assert_eq!(
+            console.color_system(),
+            terminal.then_some(ColorSystem::Standard)
+        );
+        console.print("[bold red]CUSTOM_STYLE[/]");
+        let styled = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(styled.contains('\x1b'), terminal);
+        assert!(styled.contains("CUSTOM_STYLE"));
+        output.0.lock().unwrap().clear();
+
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                screen: false,
+                transient: false,
+                ..live_options(true, true)
+            },
+        )
+        .renderable(Text::new("CUSTOM_INITIAL"));
+        live.start(true).unwrap();
+        assert_capture((false, false));
+        io::stdout()
+            .write_all(b"CUSTOM_STDOUT_UNTOUCHED\n")
+            .unwrap();
+        io::stderr()
+            .write_all(b"CUSTOM_STDERR_UNTOUCHED\n")
+            .unwrap();
+        console.print_plain("CUSTOM_LOG");
+        live.update(Text::new("CUSTOM_FINAL"), false);
+        live.stop().unwrap();
+        assert_capture((false, false));
+        let captured = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        if terminal {
+            assert!(captured.contains("CUSTOM_INITIAL"));
+            assert_eq!(captured.matches("CUSTOM_LOG").count(), 1);
+            assert_eq!(captured.matches("CUSTOM_FINAL").count(), 1);
+            assert_eq!(captured.matches("\x1b[?25l").count(), 1);
+            assert_eq!(captured.matches("\x1b[?25h").count(), 1);
+        } else {
+            assert_eq!(captured, "CUSTOM_LOG\nCUSTOM_FINAL");
+        }
+        assert!(!captured.contains("UNTOUCHED"));
+
+        output.0.lock().unwrap().clear();
+        owner.start(true).unwrap();
+        live.start(true).unwrap();
+        console.print_plain("CUSTOM_OWNED");
+        live.stop().unwrap();
+        assert_capture((true, true));
+        let captured = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(captured.matches("CUSTOM_OWNED").count(), 1);
+        assert!(!captured.contains("OWNER_FRAME"));
+        let stage = if terminal {
+            "CUSTOM_FORCED"
+        } else {
+            "CUSTOM_DEFAULT"
+        };
+        checkpoint(&format!("{stage}_OWNER"), Some(&calls));
+        owner.stop().unwrap();
+        assert_capture((false, false));
+        checkpoint(&format!("{stage}_DONE"), None);
+    }
 }
 
 fn run_ownership_child(scenario: &str) {
@@ -423,8 +509,11 @@ impl Write for FailFirstFlush {
 fn run_rollback_child(scenario: &str) {
     let next_console = test_console();
     if scenario == "setup_failure" {
+        // This custom writer tests terminal-control rollback before capture.
+        // Other scenarios exercise real process-stream ownership and release.
         let console = Console::builder()
             .width(80)
+            .force_terminal(true)
             .file(Box::new(FailFirstFlush(true)))
             .build()
             .shared();
@@ -877,6 +966,9 @@ def run_case(scenario):
         env['TERM'] = 'xterm-256color'
         env['NO_COLOR'] = '1'
         env['RUST_BACKTRACE'] = '0'
+        if scenario == 'custom_output':
+            env.pop('NO_COLOR', None)
+            env['FORCE_COLOR'] = '0'
         os.execve(BINARY, [BINARY, '--exact', TEST_NAME,
                           '--nocapture', '--test-threads=1'], env)
 
@@ -939,7 +1031,16 @@ def run_case(scenario):
             collect(0.05)
 
     try:
-        if scenario == 'noninteractive_output':
+        if scenario == 'custom_output':
+            checkpoint('CUSTOM_DEFAULT_OWNER', (1, 0, 1, 0))
+            checkpoint('CUSTOM_DEFAULT_DONE', (1, 1, 1, 1))
+            checkpoint('CUSTOM_FORCED_OWNER', (2, 1, 2, 1))
+            checkpoint('CUSTOM_FORCED_DONE', (2, 2, 2, 2))
+            for marker in [b'CUSTOM_STYLE', b'CUSTOM_INITIAL', b'CUSTOM_LOG', b'CUSTOM_FINAL', b'CUSTOM_OWNED']:
+                assert marker not in transcript, f'custom output escaped into process stdio: {marker!r}'
+            for marker in [b'CUSTOM_STDOUT_UNTOUCHED\r\n', b'CUSTOM_STDERR_UNTOUCHED\r\n']:
+                assert transcript.count(marker) == 2, f'process output changed destination: {marker!r}'
+        elif scenario == 'noninteractive_output':
             checkpoint('NONINTERACTIVE_READY', (0, 0, 0, 0))
             checkpoint('NONINTERACTIVE_STOPPED', (0, 0, 0, 0))
             checkpoint('NONINTERACTIVE_WITH_OWNER', (1, 0, 1, 0))
@@ -1115,6 +1216,18 @@ fn run_pty_harness(test_name: &str, scenarios: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn live_custom_writer_preserves_destination_and_explicit_formatting() {
+    if std::env::var_os(CHILD_SCENARIO).is_some() {
+        run_custom_output_child();
+    } else {
+        run_pty_harness(
+            "live_custom_writer_preserves_destination_and_explicit_formatting",
+            "custom_output",
+        );
+    }
 }
 
 #[test]

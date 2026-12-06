@@ -1450,13 +1450,24 @@ fn pager_preserves_console_output_stream_in_pipelines() {
             .width(40)
             .build();
         // Transform the input so success cannot be confused with fallback.
-        let pager = Pager::new().command(if mode.ends_with("failure") {
+        let pager = Pager::new().command(if mode.ends_with("quit") {
+            "true"
+        } else if mode.ends_with("consumed_failure") {
+            "grep -q missing"
+        } else if mode.ends_with("failure") {
             "false"
         } else {
             "sed s/PAGER/PAGED/g"
         });
+        let raw = if mode.ends_with("quit") {
+            // A successful early dismissal must also succeed when the input
+            // exceeds pipe capacity and the parent encounters BrokenPipe.
+            "PAGER_RAW 界\t\n\n".repeat(65_536)
+        } else {
+            "PAGER_RAW 界\t\n\n".to_string()
+        };
         io::stdout().write_all(b"DATA_BEGIN\n").unwrap();
-        pager.show(&console, "PAGER_RAW 界\t\n\n").unwrap();
+        pager.show(&console, &raw).unwrap();
         pager
             .page(&console, |console| {
                 console.print("[bold]PAGER_FORMATTED[/]");
@@ -1467,7 +1478,16 @@ fn pager_preserves_console_output_stream_in_pipelines() {
         return;
     }
 
-    for mode in ["stdout", "stderr", "stdout_failure", "stderr_failure"] {
+    for mode in [
+        "stdout",
+        "stderr",
+        "stdout_failure",
+        "stderr_failure",
+        "stdout_consumed_failure",
+        "stderr_consumed_failure",
+        "stdout_quit",
+        "stderr_quit",
+    ] {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1492,7 +1512,11 @@ fn pager_preserves_console_output_stream_in_pipelines() {
         } else {
             "PAGED"
         };
-        let expected = format!("{prefix}_RAW 界\t\n\n{prefix}_FORMATTED\n");
+        let expected = if mode.ends_with("quit") {
+            String::new()
+        } else {
+            format!("{prefix}_RAW 界\t\n\n{prefix}_FORMATTED\n")
+        };
         if mode.starts_with("stderr") {
             assert_eq!(data, "", "pager contaminated stdout in {mode}");
             assert_eq!(stderr, expected, "{mode}");
@@ -1500,6 +1524,93 @@ fn pager_preserves_console_output_stream_in_pipelines() {
             assert_eq!(data, expected, "{mode}");
             assert_eq!(stderr, "", "{mode}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pager_custom_writer_preserves_documents_recording_and_explicit_color() {
+    use rich_rust::color::ColorSystem;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for allow_color in [false, true] {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let console = Console::builder()
+            .force_terminal(true)
+            .color_system(ColorSystem::Standard)
+            .highlight(true)
+            .markup(true)
+            .width(16)
+            .file(Box::new(Buffer(Arc::clone(&buffer))))
+            .build();
+        // This command succeeds and transforms its input, so a child process
+        // bypassing the custom writer cannot masquerade as a fallback.
+        let pager = Pager::new()
+            .command("sed s/PAGER/PAGED/g")
+            .allow_color(allow_color);
+        let raw = "[bold]PAGER_RAW 界 true 123[/]\t\r\n\nlast  ";
+        console.begin_capture();
+        pager.show(&console, raw).unwrap();
+        pager
+            .page(&console, |console| {
+                console.print("[bold red link=https://example.test]PAGER_FORMATTED[/]");
+                console.bell();
+            })
+            .unwrap();
+        let recorded = console.end_capture();
+        let recorded_plain: String = recorded.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(recorded_plain, format!("{raw}PAGER_FORMATTED\n"));
+        assert!(recorded.iter().all(|segment| !segment.is_control()));
+        let formatted_style = recorded
+            .iter()
+            .find(|segment| segment.text.contains("PAGER_FORMATTED"))
+            .unwrap()
+            .style
+            .as_ref();
+        if allow_color {
+            let style = formatted_style.unwrap();
+            assert_eq!(style.color, Some(Color::parse("red").unwrap()));
+            assert!(style.attributes.contains(Attributes::BOLD));
+            assert_eq!(style.link.as_deref(), Some("https://example.test"));
+        } else {
+            assert!(formatted_style.is_none());
+        }
+        let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        let formatted = output.strip_prefix(raw).unwrap();
+        assert_eq!(Text::from_ansi(formatted).plain(), "PAGER_FORMATTED");
+        assert!(formatted.ends_with('\n'));
+        assert_eq!(formatted.contains("\x1b["), allow_color);
+        assert_eq!(formatted.contains("\x1b]8;"), allow_color);
+
+        // An enclosing capture owns both raw and formatted pager output and
+        // must not send another copy to either the custom sink or recording.
+        console.begin_capture();
+        let captured = console.capture(|console| {
+            pager.show(console, "PAGER_CAPTURE\n").unwrap();
+            pager
+                .page(console, |console| console.print("[bold]PAGER_SCOPED[/]"))
+                .unwrap();
+        });
+        assert_eq!(
+            Text::from_ansi(&captured).plain(),
+            "PAGER_CAPTURE\nPAGER_SCOPED"
+        );
+        assert_eq!(captured.contains("\x1b["), allow_color);
+        assert!(console.end_capture().is_empty());
+        assert_eq!(*buffer.lock().unwrap(), output.as_bytes());
     }
 }
 

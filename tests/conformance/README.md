@@ -69,6 +69,17 @@ its input, proving that the external-child path ran; failed pagers must replay
 the original raw and formatted documents on the same console stream. These are
 Rust process-routing regressions, with no Python fixture changes.
 
+Custom-writer regressions verify conservative capability defaults, explicit
+force/color/no-color overrides, and file/stderr builder precedence. The public
+Pager test checks raw and formatted sink content, recording, style/link policy,
+filtered controls and nested capture. The real-PTY custom-output case verifies
+that both default and forced-terminal custom writers retain their own output,
+leave raw process streams untouched, and coexist with a standard Console's
+capture. External child-status tests still launch actual pagers; the public
+pipeline matrix includes successful early dismissal and consumed-input failure.
+The Windows retained-writer test uses a real standard-stream Console and checks
+physical writer restoration; native execution is still required independently.
+
 `wrap_does_not_charge_skipped_whitespace_to_the_next_line` in `src/text.rs`
 records six independently executed Python Rich 13.9.4 wrapping expectations.
 The related public Text tests exercise expanded tabs, styled Unicode, hyperlinks,

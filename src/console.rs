@@ -488,6 +488,8 @@ pub struct Console {
     safe_box: bool,
     /// Whether the Console targets process stderr rather than stdout.
     stderr: bool,
+    /// Whether the configured destination is one of the process standard streams.
+    uses_standard_stream: bool,
     // Live temporarily replaces the process descriptor. Keep the terminal
     // available for viewport queries, including resizes during capture.
     #[cfg(unix)]
@@ -571,6 +573,7 @@ impl Console {
             height: None,
             safe_box: false,
             stderr,
+            uses_standard_stream: true,
             #[cfg(unix)]
             stderr_terminal: if stderr && io::IsTerminal::is_terminal(&io::stderr()) {
                 use std::os::fd::AsFd;
@@ -651,6 +654,10 @@ impl Console {
 
     pub(crate) const fn writes_to_stderr(&self) -> bool {
         self.stderr
+    }
+
+    pub(crate) const fn uses_standard_stream(&self) -> bool {
+        self.uses_standard_stream
     }
 
     /// Get the color system in use.
@@ -2900,7 +2907,12 @@ impl ConsoleBuilder {
         self
     }
 
-    /// Set the output stream.
+    /// Set a custom output writer.
+    ///
+    /// Custom writers default to nonterminal output without automatic ANSI
+    /// styling. Use [`Self::force_terminal`] or [`Self::color_system`] to request
+    /// terminal formatting explicitly. Live and pager output stay in this
+    /// writer without redirecting the process standard streams.
     #[must_use]
     pub fn file(mut self, writer: Box<dyn Write + Send>) -> Self {
         self.file = Some(writer);
@@ -2913,6 +2925,11 @@ impl ConsoleBuilder {
         let mut console = Console::with_standard_stream(self.stderr && self.file.is_none());
         *console.record.get_mut() = self.record;
 
+        if self.file.is_some() {
+            console.uses_standard_stream = false;
+            console.is_terminal = false;
+            console.detected_color_system = None;
+        }
         console.force_terminal = self.force_terminal;
         match self.color_system {
             ColorSystemSetting::Auto => {
@@ -5256,10 +5273,17 @@ mod tests {
 
     #[test]
     fn explicit_file_takes_precedence_over_stderr_in_either_order() {
+        assert!(Console::new().uses_standard_stream());
+        assert!(
+            Console::builder()
+                .stderr(true)
+                .build()
+                .uses_standard_stream()
+        );
         for file_first in [true, false] {
             let writer = TrackingWriter::new();
             let file = Box::new(writer.clone());
-            let builder = Console::builder().force_terminal(false);
+            let builder = Console::builder().width(80);
             let console = if file_first {
                 builder.file(file).stderr(true)
             } else {
@@ -5267,9 +5291,53 @@ mod tests {
             }
             .build();
             assert!(!console.writes_to_stderr());
+            assert!(!console.uses_standard_stream());
+            assert!(!console.is_terminal());
+            assert_eq!(console.color_system(), None);
             console.print_plain("custom");
             assert_eq!(writer.total_bytes(), b"custom\n".len());
         }
+    }
+
+    #[test]
+    fn custom_file_preserves_explicit_terminal_and_color_overrides() {
+        for terminal in [false, true] {
+            let writer = TrackingWriter::new();
+            let console = Console::builder()
+                .width(80)
+                .highlight(false)
+                .file(Box::new(writer.clone()))
+                .force_terminal(terminal)
+                .color_system(ColorSystem::TrueColor)
+                .build();
+            assert!(!console.uses_standard_stream());
+            assert_eq!(console.is_terminal(), terminal);
+            assert_eq!(console.color_system(), Some(ColorSystem::TrueColor));
+            console.print("[bold red]styled[/]");
+            let styled_bytes = writer.total_bytes();
+            assert!(styled_bytes > b"styled\n".len());
+            console.show_cursor(false).unwrap();
+            assert_eq!(
+                writer.total_bytes(),
+                styled_bytes + usize::from(terminal) * b"\x1b[?25l".len()
+            );
+        }
+
+        let writer = TrackingWriter::new();
+        let console = Console::builder()
+            .width(80)
+            .highlight(false)
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .no_color()
+            .file(Box::new(writer.clone()))
+            .build();
+        assert!(!console.uses_standard_stream());
+        assert!(console.is_terminal());
+        assert_eq!(console.color_system(), None);
+        console.print("[bold red]styled[/]");
+        console.show_cursor(false).unwrap();
+        assert_eq!(writer.total_bytes(), b"styled\n\x1b[?25l".len());
     }
 
     impl Clone for TrackingWriter {

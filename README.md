@@ -332,6 +332,12 @@ The diagnostic console checks stderr for terminal and color support. Its
 Live displays leave piped stdout available for data even with the default
 redirection settings. An explicit `.file(...)` takes precedence over `.stderr(true)`.
 
+Custom writers default to nonterminal output without automatic ANSI styling.
+Use `.force_terminal(true)` or an explicit `.color_system(...)` when the writer
+should receive terminal formatting. These options preserve its destination:
+Live never captures process stdout/stderr for a custom writer, and paged reports
+go through that writer with normal recording and capture behavior.
+
 ### 2. Print Styled Text
 
 ```rust

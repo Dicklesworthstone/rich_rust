@@ -1281,6 +1281,16 @@ for the child's stdout without replacing the parent's descriptors. Failed pager
 startup or exit falls back through the console writer; successful early dismissal
 does not replay the document. Scoped capture continues to bypass the pager.
 
+Console retains the identity of its configured destination separately from
+terminal-formatting overrides and Live's temporary bypass writer. An arbitrary
+`.file(...)` writer defaults to nonterminal output with no detected color;
+explicit force/color/no-color settings are then applied normally. It takes
+precedence over stderr selection in either builder order. Such writers cannot
+reserve process stdio capture or launch a pager onto inherited standard streams.
+Live renders to the supplied writer, and Pager uses the normal Console sink so
+recording and scoped capture retain the document. Standard-stream consoles keep
+their existing terminal detection, external paging and capture behavior.
+
 ## 8. Box Characters
 
 > Source: `rich/box.py` (474 lines)

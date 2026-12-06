@@ -1035,7 +1035,10 @@ struct StdioRedirectLease {
 
 impl StdioRedirectLease {
     fn reserve(console: &Console, options: &LiveOptions) -> io::Result<Option<Arc<Self>>> {
-        if (!options.redirect_stdout && !options.redirect_stderr) || !console.is_interactive() {
+        if (!options.redirect_stdout && !options.redirect_stderr)
+            || !console.is_interactive()
+            || !console.uses_standard_stream()
+        {
             return Ok(None);
         }
 
