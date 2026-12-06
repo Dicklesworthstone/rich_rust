@@ -957,6 +957,79 @@ fn test_confirm_no() {
     assert!(!result);
 }
 
+#[test]
+fn test_confirm_prints_literal_choices_and_defaults_with_styled_labels() {
+    for markup in [true, false] {
+        for (default, choices, response, expected) in [
+            (None, "[y/n]", "y\n", true),
+            (Some(true), "[Y/n]", "\n", true),
+            (Some(false), "[y/N]", "\n", false),
+        ] {
+            let console = Console::builder()
+                .force_terminal(true)
+                .no_color()
+                .width(80)
+                .file(Box::new(io::sink()))
+                .build();
+            let mut confirm = Confirm::new("[bold]Continue?[/]").markup(markup);
+            if let Some(default) = default {
+                confirm = confirm.default(default);
+            }
+            let mut reader = input(response);
+            let printed = console.capture_segments(|console| {
+                assert_eq!(confirm.ask_from(console, &mut reader).unwrap(), expected);
+            });
+            let output: String = printed
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            let label = if markup {
+                "Continue?"
+            } else {
+                "[bold]Continue?[/]"
+            };
+            assert_eq!(output, format!("{label} {choices}: "));
+            if markup {
+                let label = printed
+                    .iter()
+                    .find(|segment| segment.text == "Continue?")
+                    .unwrap();
+                assert!(
+                    label
+                        .style
+                        .as_ref()
+                        .unwrap()
+                        .attributes
+                        .contains(Attributes::BOLD)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_confirm_retries_keep_choice_and_default_hints_visible() {
+    let console = Console::builder()
+        .force_terminal(true)
+        .no_color()
+        .width(80)
+        .file(Box::new(io::sink()))
+        .build();
+    let mut reader = input("maybe\n\n");
+    let printed = console.capture(|console| {
+        assert!(
+            !Confirm::new("Continue?")
+                .default(false)
+                .ask_from(console, &mut reader)
+                .unwrap()
+        );
+    });
+    assert_eq!(
+        printed,
+        "Continue? [y/N]: Please enter y or n.\nContinue? [y/N]: "
+    );
+}
+
 /// Test: Confirm accepts "yes" (full word) as true.
 #[test]
 fn test_confirm_yes_full() {

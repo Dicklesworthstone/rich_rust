@@ -1643,20 +1643,17 @@ impl Confirm {
     }
 
     fn print_prompt(&self, console: &Console) {
-        let mut prompt = self.label.clone();
-
         let choices = match self.default {
             Some(true) => "[Y/n]",
             Some(false) => "[y/N]",
             None => "[y/n]",
         };
-        prompt.push(' ');
-        prompt.push_str(choices);
-        prompt.push_str(": ");
+        let suffix = Text::new(format!(" {choices}: "));
 
-        console.print_with_options(
-            &prompt,
+        console.print_items_with_options(
+            &[self.label.as_str().into(), (&suffix).into()],
             &PrintOptions::new()
+                .with_sep("")
                 .with_markup(self.markup)
                 .with_no_newline(true)
                 .with_highlight(self.markup),

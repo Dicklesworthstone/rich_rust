@@ -352,6 +352,11 @@ Aborting panics and panicking cleanup writers remain outside this contract.
 
 ## Interactive Input
 
+`Confirm` composes its label with literal `[y/n]`, `[Y/n]`, or `[y/N]` choice and
+default hints, so markup parsing cannot consume them. Public output regressions
+cover all three defaults, styled and literal labels, selected Enter defaults, and
+retry prompts. Prompt and Select retain their existing literal-default behavior.
+
 | Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Typed input | `IntPrompt` / `FloatPrompt` | Implemented | `TypedPrompt<T>`, `IntPrompt` (`i64`), and `FloatPrompt` (`f64`) in `src/interactive.rs` | Input parses once through `FromStr`; typed validation applies to entered values and exact cloned defaults. Invalid input retries, while EOF, I/O, and byte-limit failures return. Defaults require `Clone + Display`, but prompts without defaults impose no formatting or cloning bounds. Regressions cover integer overflow, float syntax and finite-value validation, custom parser types, literal/default/password handling, and noninteractive behavior. |

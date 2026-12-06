@@ -49,6 +49,11 @@ cross-thread guard movement, normal nesting, and unwind cleanup. They verify
 resolved and emitted styles while preserving Console-wide visibility. These are
 Rust guard-ownership contracts, not Python thread-local-theme conformance.
 
+Confirm output regressions in `tests/e2e_interactive.rs` check literal choice and
+Enter-default hints with styled or literal labels, all three default modes, and
+retry output. They exercise the Rust input/printing API without altering Python
+fixture expectations.
+
 `wrap_does_not_charge_skipped_whitespace_to_the_next_line` in `src/text.rs`
 records six independently executed Python Rich 13.9.4 wrapping expectations.
 The related public Text tests exercise expanded tabs, styled Unicode, hyperlinks,

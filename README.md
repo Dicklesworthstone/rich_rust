@@ -1017,6 +1017,11 @@ returns the selected `Choice::value`. An unknown configured default is a validat
 error before any input or output. Choice labels and displayed defaults remain
 literal, even when markup is enabled for the prompt label.
 
+`Confirm` displays literal yes/no hints: `[y/n]` without a default, `[Y/n]` for a
+true default, and `[y/N]` for a false default. The uppercase choice is selected by
+Enter. These hints remain visible on retries while markup in the prompt label
+continues to work; `.markup(false)` also preserves the label literally.
+
 ### Logging
 
 ```rust
