@@ -132,6 +132,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use unicase::UniCase;
 
 #[cfg(feature = "syntax")]
 use crate::renderables::Syntax;
@@ -207,6 +208,16 @@ impl MarkdownDocument {
         let mut list_lengths = Vec::new();
         let mut open_lists = Vec::new();
         for event in Parser::new_ext(&source, options) {
+            let mut event = event.into_static();
+            // The parser resolves labels with Unicode case folding, but its
+            // events retain their spelling. Canonicalize both kinds once so
+            // references and definitions share an identity across reflows.
+            match &mut event {
+                Event::FootnoteReference(label) | Event::Start(Tag::FootnoteDefinition(label)) => {
+                    *label = UniCase::new(label.as_ref()).to_folded_case().into();
+                }
+                _ => {}
+            }
             match &event {
                 Event::Start(Tag::List(_)) => {
                     open_lists.push(list_lengths.len());
@@ -227,7 +238,7 @@ impl MarkdownDocument {
                 Event::Start(Tag::FootnoteDefinition(label)) => definitions.push(label.to_string()),
                 _ => {}
             }
-            events.push(event.into_static());
+            events.push(event);
         }
         // A definition may precede its first reference. Unreferenced notes
         // take the remaining numbers in definition order.
@@ -509,6 +520,7 @@ impl Markdown {
             "underline blue",
         );
         let mut segments = Vec::new();
+        let tab_size = markdown_tab_size(console);
         let mut style_stack = StyleStack::new(self.style.clone());
         let mut list_lengths = self.document.list_lengths.iter();
         let mut list_stack = Vec::new();
@@ -555,23 +567,22 @@ impl Markdown {
         }
 
         for event in &self.document.events {
-            if max_width > 0 {
-                let inline = !in_code_block
-                    && heading_start.is_none()
-                    && table.is_none()
-                    && is_prose_event(event);
-                if inline && prose_start.is_none() {
-                    ensure_prefix!(segments);
-                    prose_start = Some(segments.len());
-                } else if !inline && let Some(start) = prose_start.take() {
-                    wrap_prose(
-                        &mut segments,
-                        start,
-                        max_width,
-                        &container_prefix(&containers, &quote_style, false),
-                        self.justify,
-                    );
-                }
+            let inline = !in_code_block
+                && heading_start.is_none()
+                && table.is_none()
+                && is_prose_event(event);
+            if inline && prose_start.is_none() {
+                ensure_prefix!(segments);
+                prose_start = Some(segments.len());
+            } else if !inline && let Some(start) = prose_start.take() {
+                wrap_prose(
+                    &mut segments,
+                    start,
+                    max_width,
+                    &container_prefix(&containers, &quote_style, false),
+                    self.justify,
+                    tab_size,
+                );
             }
             match event {
                 Event::Start(tag) => {
@@ -988,7 +999,11 @@ impl Markdown {
                             }
                         }
                         TagEnd::TableCell => {
-                            current_row.push(take_styled_text(&mut segments, cell_start));
+                            let mut cell = take_styled_text(&mut segments, cell_start);
+                            cell.tab_size = tab_size;
+                            // Width allocation must see expanded cells, just as
+                            // wrapping does, including the active console's stops.
+                            current_row.push(cell.expand_tabs(tab_size));
                         }
                         _ => {}
                     }
@@ -1277,6 +1292,8 @@ fn render_heading<'a>(
     width: usize,
     console: Option<&Console>,
 ) -> Vec<Segment<'a>> {
+    let tab_size = markdown_tab_size(console);
+    expand_prose_tabs(&mut heading, 0, tab_size);
     // A frame needs two borders, two padding cells, and room for a wide
     // character. On smaller viewports keep the heading text readable.
     let framed = level == HeadingLevel::H1 && (width == 0 || width >= 6);
@@ -1286,7 +1303,14 @@ fn render_heading<'a>(
     } else {
         width - frame_width
     };
-    wrap_prose(&mut heading, 0, inner_width, &[], JustifyMethod::Center);
+    wrap_prose(
+        &mut heading,
+        0,
+        inner_width,
+        &[],
+        JustifyMethod::Center,
+        tab_size,
+    );
     if framed {
         let mut panel = Panel::new(split_lines(heading.into_iter())).box_style(&HEAVY);
         if let Some(style) =
@@ -1414,13 +1438,46 @@ fn take_styled_text(segments: &mut Vec<Segment<'_>>, start: usize) -> Text {
     text
 }
 
+fn markdown_tab_size(console: Option<&Console>) -> usize {
+    // Rich's Text console renderer treats zero as the default tab stop.
+    match console.map(Console::tab_size) {
+        None | Some(0) => 8,
+        Some(size) => size,
+    }
+}
+
+/// Expand a whole inline run so tab stops cross style and hyperlink boundaries.
+fn expand_prose_tabs(segments: &mut Vec<Segment<'_>>, start: usize, tab_size: usize) {
+    if tab_size == 0
+        || !segments[start..]
+            .iter()
+            .any(|segment| segment.text.contains('\t'))
+    {
+        return;
+    }
+    let text = take_styled_text(segments, start).expand_tabs(tab_size);
+    let expanded: Vec<Segment<'static>> = text
+        .render("")
+        .into_iter()
+        .map(Segment::into_owned)
+        .collect();
+    segments.extend(expanded);
+}
+
 fn wrap_prose(
     segments: &mut Vec<Segment<'_>>,
     start: usize,
     width: usize,
     prefix: &[Segment<'_>],
     justify: JustifyMethod,
+    tab_size: usize,
 ) {
+    // Measuring a raw tab as a zero-width control can incorrectly take the
+    // short-line path and emit padding beyond the actual terminal allocation.
+    expand_prose_tabs(segments, start, tab_size);
+    if width == 0 {
+        return;
+    }
     let gutter_width = line_length(prefix);
     let content_width = width.saturating_sub(gutter_width).max(1);
     if matches!(justify, JustifyMethod::Default | JustifyMethod::Left)

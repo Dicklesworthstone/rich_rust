@@ -2359,3 +2359,290 @@ plain fallback line
         "text-language fenced block must render: {text:?}"
     );
 }
+
+#[test]
+fn test_md_footnote_aliases_share_numbers_across_unicode_case_folding() {
+    // pulldown-cmark resolves footnotes with UniCase, retaining the original
+    // label spelling in events. These include folds beyond ASCII/lowercase.
+    for (first, second, definition) in [
+        ("NOTE", "note", "Note"),
+        ("STRASSE", "Straße", "straße"),
+        ("ΟΣ", "ος", "οσ"),
+        ("FFI", "ﬃ", "ffi"),
+    ] {
+        let source =
+            format!("See[^{first}] then[^{second}].\n\n[^{definition}]: important **note**.");
+        let markdown = Markdown::new(source.clone());
+        for width in [0, 12, 40] {
+            let segments = markdown.render(width);
+            let text: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            let compact: String = text
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect();
+            assert_eq!(compact, "See[1]then[1].[1]importantnote.", "{source}");
+            assert_eq!(markdown.source(), source);
+            let note = segments
+                .iter()
+                .find(|segment| segment.text.contains("note"))
+                .unwrap();
+            assert!(
+                note.style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+        }
+    }
+}
+
+#[test]
+fn test_md_footnote_identity_preserves_distinct_labels_and_all_definition_bodies() {
+    // Unicode folding does not merge a dotted and dotless i. Repeated aliases
+    // share a number, while distinct unreferenced notes still receive one each.
+    let source = "Read[^I] and[^ı].\n\n[^i]: Latin.\n\n[^ı]: Dotless.\n\n[^ORPHAN]: first body.\n\n[^orphan]: second body.\n\n[^last]: last body.";
+    let text = render_md_text(source, 40);
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Read[1] and[2].",
+            "[1] Latin.",
+            "[2] Dotless.",
+            "[3] first body.",
+            "[3] second body.",
+            "[4] last body.",
+        ]
+    );
+
+    let before = render_md_text("[^note]: important note.\n\nSee[^NOTE].", 0);
+    let compact: String = before
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    assert_eq!(compact, "[1]importantnote.See[1].");
+}
+
+#[test]
+fn test_md_prose_tabs_expand_before_measuring_and_wrapping() {
+    // Independently obtained from Python Rich 13.9.4 Text, the Paragraph
+    // renderer's underlying renderable; Markdown adds trailing width padding.
+    for (source, wide, narrow) in [
+        ("a\tb", "a       b   \n", "a    \nb    \n"),
+        ("界\tZ", "界      Z   \n", "界   \nZ    \n"),
+    ] {
+        assert_eq!(render_md_text(source, 12), wide);
+        assert_eq!(render_md_text(source, 5), narrow);
+        assert_eq!(render_md_text(source, 0), wide.trim_end());
+    }
+    assert_eq!(render_md_text("e\u{301}\tZ", 12), "e\u{301}       Z   \n");
+    assert_eq!(
+        render_md_text("a\tb  \nc\td", 12),
+        "a       b   \nc       d   \n"
+    );
+}
+
+#[test]
+fn test_md_console_tab_stops_cross_inline_styles_and_links() {
+    let console = Console::builder().width(18).tab_size(4).build();
+    let markdown = Markdown::new("**a**\t[**b\tc**](https://example.com)");
+    let segments = Renderable::render(&markdown, &console, &console.options().update_width(12));
+    let text: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(text, "a   b   c   \n");
+    let linked: String = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.com"))
+        })
+        .map(|segment| {
+            assert!(
+                segment
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+            segment.text.as_ref()
+        })
+        .collect();
+    assert_eq!(linked, "b   c");
+    assert!(
+        segments
+            .iter()
+            .find(|segment| segment.text == "a")
+            .unwrap()
+            .style
+            .as_ref()
+            .unwrap()
+            .attributes
+            .contains(Attributes::BOLD)
+    );
+
+    for width in [3, 6, 18] {
+        let segments =
+            Renderable::render(&markdown, &console, &console.options().update_width(width));
+        let text: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(!text.contains('\t'));
+        assert!(
+            text.lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width),
+            "width {width}: {text:?}"
+        );
+        assert_eq!(
+            text.chars()
+                .filter(char::is_ascii_alphabetic)
+                .collect::<String>(),
+            "abc"
+        );
+        for letter in ['b', 'c'] {
+            let style = segments
+                .iter()
+                .find(|segment| segment.text.contains(letter))
+                .unwrap()
+                .style
+                .as_ref()
+                .unwrap();
+            assert_eq!(style.link.as_deref(), Some("https://example.com"));
+            assert!(style.attributes.contains(Attributes::BOLD));
+        }
+    }
+}
+
+#[test]
+fn test_md_tabs_respect_nested_gutters_headings_and_table_measurement() {
+    let console = Console::builder().width(20).tab_size(4).build();
+    for (source, expected) in [
+        ("> a\tb", "│ a   b"),
+        ("- a\tb", "  • a   b"),
+        ("> - a\tb", "│   • a   b"),
+    ] {
+        let markdown = Markdown::new(source);
+        let segments = Renderable::render(&markdown, &console, &console.options());
+        let text: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(text.trim_end(), expected);
+        assert!(
+            text.lines()
+                .all(|line| rich_rust::cells::cell_len(line) == 20)
+        );
+    }
+
+    let heading = Markdown::new("# a\tb");
+    let natural: String = heading
+        .render(0)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(natural.contains("┃ a       b ┃"), "{natural:?}");
+    let heading_text: String = Renderable::render(&heading, &console, &console.options())
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(heading_text.contains("a   b"));
+    assert!(
+        heading_text
+            .lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 20)
+    );
+
+    let table = Markdown::new("| H |\n| --- |\n| [**a\tb**](https://example.com) |");
+    let segments = Renderable::render(&table, &console, &console.options());
+    let text: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(text.contains("│ a   b │"), "{text:?}");
+    assert!(
+        text.lines()
+            .all(|line| rich_rust::cells::cell_len(line) == 20)
+    );
+    let linked: String = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.com"))
+        })
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(linked, "a   b");
+}
+
+#[test]
+fn test_md_inline_code_tabs_expand_with_their_styles() {
+    let console = Console::builder().width(12).tab_size(4).build();
+    let markdown = Markdown::new("`a\tb`").code_style(Style::new().underline().bold());
+    let segments = Renderable::render(&markdown, &console, &console.options());
+    let text: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(text, " a  b       \n");
+    let code: String = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.attributes.contains(Attributes::UNDERLINE))
+        })
+        .map(|segment| {
+            assert!(
+                segment
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+            );
+            segment.text.as_ref()
+        })
+        .collect();
+    assert_eq!(code, " a  b ");
+}
+
+#[test]
+fn test_md_zero_console_tab_size_uses_rich_default_stops() {
+    // Python Rich 13.9.4 Text.__rich_console__ passes tab_size or 8 to wrap.
+    let zero = Console::builder().width(20).tab_size(0).build();
+    let eight = Console::builder().width(20).tab_size(8).build();
+    for source in [
+        "a\tb",
+        "> - **a**\t[b](https://example.com)",
+        "# a\tb",
+        "| H |\n| --- |\n| a\tb |",
+        "`a\tb`",
+    ] {
+        let markdown = Markdown::new(source);
+        let actual = Renderable::render(&markdown, &zero, &zero.options());
+        let expected = Renderable::render(&markdown, &eight, &eight.options());
+        assert_eq!(actual, expected, "{source}");
+        let text: String = actual.iter().map(|segment| segment.text.as_ref()).collect();
+        assert!(!text.contains('\t'), "{source}: {text:?}");
+        assert!(
+            text.lines()
+                .all(|line| rich_rust::cells::cell_len(line) == 20)
+        );
+    }
+}

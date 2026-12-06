@@ -65,6 +65,8 @@ syntect = { version = "5.3", optional = true }
 
 # Markdown rendering (Phase 3)
 pulldown-cmark = { version = "0.13.6", optional = true }
+# Match the parser's Unicode case folding for Markdown reference labels.
+unicase = { version = "2.10.0", optional = true }
 
 # JSON rendering (Phase 4)
 serde_json = { version = "1.0", optional = true, features = ["preserve_order"] }
@@ -108,7 +110,7 @@ test-log = { version = "0.2", features = ["trace"] }
 default = []
 conformance_test = ["full"]
 syntax = ["syntect"]
-markdown = ["pulldown-cmark"]
+markdown = ["pulldown-cmark", "dep:unicase"]
 json = ["serde_json", "serde"]
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
 backtrace = ["dep:backtrace"]

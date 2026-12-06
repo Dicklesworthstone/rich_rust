@@ -89,6 +89,14 @@ guides, gutters, and padding. Explicit height limits clip the resulting flow;
 labels and cells retain their natural heights. Their regression cases preserve
 blank lines, styles, hyperlinks, and responsive nested panels/tables.
 
+Markdown expands prose tabs before measurement and wrapping, including natural
+rendering, headings, nested gutters, styled links, inline code, and table cells.
+Console tab stops apply across style boundaries; zero uses the Rich default of
+eight. Footnote labels share the parser's Unicode case-folding identity without
+changing the original source or discarding definition bodies. Public regressions
+exercise Unicode aliases, distinct labels, repeated resizing, exact row widths,
+source retention, and styles/hyperlinks across expanded spaces.
+
 Tables also honor explicit height across titles, borders, headers, body rows,
 padding, leading, footers, and captions. Zero dimensions avoid child callbacks;
 fully offscreen cells skip rendering while all rows still contribute width

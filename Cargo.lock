@@ -1244,6 +1244,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "unicase",
  "unicode-width",
  "win-pipes-sys",
 ]

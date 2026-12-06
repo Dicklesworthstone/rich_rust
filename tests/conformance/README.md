@@ -43,6 +43,15 @@ collapsed markers, fixed guide alphabets, and styled borrowed renderables.
 Nested Markdown tests exercise container order, hanging indents, width bounds,
 and styled content using the Rust renderer's existing visual conventions.
 
+Markdown footnote regressions exercise the parser's Unicode case-folding rules,
+including multi-scalar folds, distinct labels and retained definition bodies.
+Prose-tab regressions verify literal spaces, exact allocated row widths, nested
+gutters, headings, table measurement, and styles/links across expansions. They
+also cover Console tab stops, the zero-to-eight fallback, natural-width rendering
+and ordinary inline code without requiring Syntax. Python Rich 13.9.4 Text
+rendering independently established the tab-stop expectations; fixture files
+are unchanged.
+
 ThemeGuard regressions in `src/console.rs` exercise out-of-order destruction,
 manual pop followed by replacement, inherited layers and replacement barriers,
 cross-thread guard movement, normal nesting, and unwind cleanup. They verify

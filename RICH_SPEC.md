@@ -2985,6 +2985,15 @@ for subsequent visible lines. Direct `Syntax::render(None)` and
 `Syntax::render(Some(0))` retain natural-width output. Clipping preserves styles
 and hyperlinks on retained segments in both renderables.
 
+Markdown expands prose tabs before measuring or wrapping an inline run, retaining
+style and hyperlink boundaries across inserted spaces. The active console's tab
+size applies to prose, headings and table cells; standalone rendering and a zero
+console setting use eight-cell stops. Container prefixes retain their own width.
+Code blocks and explicitly syntax-highlighted inline code retain their Syntax
+tab policy. Footnote labels use the parser's Unicode case folding once during
+document parsing, so references and definitions share stable numbers through
+reflow. Original source and every definition body remain available.
+
 The default non-Rust `python-rich-default` Syntax theme maps lexical scopes to
 its compatibility palette. Strings, comments, escapes, interpolation expressions,
 imports and declarations keep their semantic styles through excerpts, wrapping,

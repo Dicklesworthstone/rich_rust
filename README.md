@@ -1230,11 +1230,21 @@ Use `Markdown::justify(JustifyMethod::Full)` for justified paragraphs, or choose
 after its indentation. Headings, code blocks, and table cells retain their own
 layout rules.
 
+Prose tabs expand before wrapping and width measurement, including in headings,
+lists, blockquotes, links, ordinary inline code, and table cells. They use the active
+console's tab stops (eight by default); styles and hyperlinks extend across the
+expanded spaces. A zero console tab size uses the Markdown default of eight.
+
+Footnote references share one number across Unicode case variants, so `[^NOTE]`
+and `[^note]` resolve to the same definition. Source text and definition bodies
+remain intact across rendering and resizing.
+
 With both `markdown` and `syntax` enabled, `code_theme("InspiredGitHub")`
 selects a palette for fenced and indented code blocks. Enable highlighted inline
 code with `inline_code_lexer("rust")`; it follows the block palette unless
 `inline_code_theme("base16-ocean.dark")` selects a separate one. Inline token
 styles survive paragraph wrapping, links, emphasis, and table layout.
+Explicitly highlighted code retains the Syntax renderer's tab policy.
 
 `code_block_style` now also applies to highlighted blocks and their padding.
 Explicit attributes override the syntax theme, while unspecified token colors
