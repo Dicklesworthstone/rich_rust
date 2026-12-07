@@ -127,7 +127,8 @@
 
 use crate::r#box::{HEAVY, SQUARE};
 use crate::cells;
-use crate::console::Console;
+use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::{Column, Panel, Table};
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::{Style, StyleStack};
@@ -647,14 +648,6 @@ impl Markdown {
             (!stack.current().is_null()).then(|| stack.current().clone())
         };
 
-        let parse_fence_language = |info: &str| -> String {
-            info.split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
-
         macro_rules! ensure_prefix {
             ($segs:expr) => {
                 if table.is_none() && heading_start.is_none() {
@@ -813,7 +806,7 @@ impl Markdown {
                             // `syntax` feature is enabled, render through `Syntax` for parity with
                             // Python Rich Markdown.
                             if let CodeBlockKind::Fenced(info) = kind {
-                                code_block_language = parse_fence_language(info.as_ref());
+                                fence_language(info).clone_into(&mut code_block_language);
                             }
                             code_block_use_syntax = cfg!(feature = "syntax")
                                 && (!code_block_language.is_empty() || self.code_theme.is_some());
@@ -857,11 +850,7 @@ impl Markdown {
                         }
                         Tag::List(start_num) => {
                             let count = *list_lengths.next().expect("one count per parsed list");
-                            let numbering = start_num.map(|first| {
-                                let last = first.saturating_add(count.saturating_sub(1));
-                                (first, last.to_string().len())
-                            });
-                            list_stack.push(numbering);
+                            list_stack.push(list_numbering(*start_num, count));
                         }
                         Tag::Item => {
                             style_stack.push(resolve("markdown.item", None, "none"));
@@ -1046,9 +1035,7 @@ impl Markdown {
                         TagEnd::Image => {
                             if let Some((start, destination, pushed)) = images.pop() {
                                 if start == segments.len()
-                                    && let Some(filename) =
-                                        destination.trim_end_matches('/').rsplit('/').next()
-                                    && !filename.is_empty()
+                                    && let Some(filename) = image_filename(destination)
                                 {
                                     segments.push(Segment::new(
                                         filename.to_owned(),
@@ -1277,6 +1264,307 @@ impl Markdown {
     }
 }
 
+impl RichMeasure for Markdown {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if options.max_width == 0 {
+            return Measurement::zero();
+        }
+
+        // Measure parsed, visible content rather than Markdown source or a
+        // speculative render. Styling and syntax parsing cannot change these
+        // widths, and natural measurement is independent of the height limit.
+        let mut measured = MarkdownMeasurement::new(markdown_tab_size(Some(console)));
+        let list_indent = self.list_indent.min(options.max_width.saturating_sub(1));
+        let mut list_lengths = self.document.list_lengths.iter();
+        let mut lists = Vec::new();
+        let mut images = Vec::new();
+        let mut link = None;
+        let mut code = None;
+        let mut code_uses_syntax = false;
+        let mut table: Option<Table> = None;
+        let mut table_columns = 0;
+        let mut row = Vec::new();
+
+        for event in &self.document.events {
+            if !is_prose_event(event)
+                && !matches!(event, Event::HardBreak)
+                && code.is_none()
+                && table.is_none()
+            {
+                measured.finish_text(console, options);
+            }
+            match event {
+                Event::Start(Tag::Heading { level, .. }) => measured.heading = Some(*level),
+                Event::End(TagEnd::Heading(_)) => measured.heading = None,
+                Event::Start(Tag::BlockQuote(_)) => measured.gutters.push(2),
+                Event::Start(Tag::List(first)) => {
+                    let count = *list_lengths.next().expect("one count per parsed list");
+                    lists.push(list_numbering(*first, count));
+                }
+                Event::End(TagEnd::List(_)) => {
+                    lists.pop();
+                }
+                Event::Start(Tag::Item) => {
+                    if let Some(numbering) = lists.last() {
+                        let width = numbering.map_or_else(
+                            || {
+                                list_indent
+                                    .saturating_add(cells::get_character_cell_size(
+                                        self.bullet_char,
+                                    ))
+                                    .saturating_add(1)
+                            },
+                            |(_, digits)| list_indent.saturating_add(digits).saturating_add(2),
+                        );
+                        measured.gutters.push(width);
+                        // Even an empty list item displays its marker.
+                        measured.include(Measurement::zero(), options);
+                    }
+                }
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    let number = self.document.footnotes[label.as_ref()];
+                    measured
+                        .gutters
+                        .push(number.to_string().len().saturating_add(3));
+                    measured.include(Measurement::zero(), options);
+                }
+                Event::End(TagEnd::Item | TagEnd::FootnoteDefinition | TagEnd::BlockQuote(_)) => {
+                    measured.gutters.pop();
+                }
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    code = Some(String::new());
+                    code_uses_syntax = cfg!(feature = "syntax")
+                        && (self.code_theme.is_some()
+                            || matches!(kind, CodeBlockKind::Fenced(info) if !fence_language(info).is_empty()));
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    if let Some(code) = code.take() {
+                        let width = measured.content_width(options);
+                        let natural = code_natural_width(
+                            code,
+                            code_uses_syntax,
+                            console,
+                            &options.update_width(width),
+                        );
+                        let padding = code_block_horizontal_padding(width);
+                        let maximum = natural.saturating_add(padding * 2).max(if padding == 0 {
+                            1
+                        } else {
+                            4
+                        });
+                        // Code folds within the allocation, as Syntax does;
+                        // its preferred width retains normal block padding.
+                        measured.include(Measurement::new(0, maximum), options);
+                    }
+                }
+                Event::Start(Tag::Table(alignments)) => {
+                    table = Some(Table::new().box_style(&SQUARE));
+                    table_columns = alignments.len();
+                }
+                Event::End(TagEnd::TableCell) => row.push(measured.take_text()),
+                Event::End(TagEnd::TableHead) => {
+                    if let Some(table) = &mut table {
+                        for header in row.drain(..).take(table_columns) {
+                            table.add_column(Column::new(header));
+                        }
+                    }
+                }
+                Event::End(TagEnd::TableRow) => {
+                    if let Some(table) = &mut table {
+                        table.add_row_cells(row.drain(..));
+                    }
+                }
+                Event::End(TagEnd::Table) => {
+                    if let Some(table) = table.take() {
+                        let child_options = options.update_width(measured.content_width(options));
+                        measured.include(table.rich_measure(console, &child_options), options);
+                    }
+                }
+                Event::Start(Tag::Link { dest_url, .. }) if images.is_empty() => {
+                    link = Some(dest_url.as_ref());
+                }
+                Event::End(TagEnd::Link) if images.is_empty() => {
+                    if let Some(destination) = link.take()
+                        && !self.hyperlinks
+                        && !destination.is_empty()
+                    {
+                        measured.text.append(" (");
+                        measured.text.append(destination);
+                        measured.text.append(")");
+                    }
+                }
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    if images.is_empty() {
+                        measured.text.append("🌆 ");
+                    }
+                    images.push((measured.text.len(), dest_url));
+                }
+                Event::End(TagEnd::Image) => {
+                    if let Some((start, destination)) = images.pop()
+                        && start == measured.text.len()
+                        && let Some(filename) = image_filename(destination)
+                    {
+                        measured.text.append(filename);
+                    }
+                }
+                Event::Text(text) => {
+                    if let Some(code) = &mut code {
+                        code.push_str(text);
+                    } else {
+                        measured.text.append(text);
+                    }
+                }
+                Event::Code(code) => {
+                    let padded = table.is_none();
+                    if padded {
+                        measured.text.append(" ");
+                    }
+                    #[cfg(feature = "syntax")]
+                    if self.inline_code_lexer.is_some() {
+                        // CommonMark has already converted code-span line
+                        // endings to spaces. Syntax removes a leading BOM and
+                        // expands tabs at its own four-cell stops before prose
+                        // joins the highlighted code with surrounding text.
+                        let code =
+                            Text::new(code.strip_prefix('\u{feff}').unwrap_or(code)).expand_tabs(4);
+                        measured.text.append(code.plain());
+                    } else {
+                        measured.text.append(code);
+                    }
+                    #[cfg(not(feature = "syntax"))]
+                    measured.text.append(code);
+                    if padded {
+                        measured.text.append(" ");
+                    }
+                }
+                Event::SoftBreak => measured.text.append(" "),
+                Event::HardBreak => measured
+                    .text
+                    .append(if table.is_some() { " " } else { "\n" }),
+                Event::FootnoteReference(label) => {
+                    measured
+                        .text
+                        .append(&format!("[{}]", self.document.footnotes[label.as_ref()]));
+                }
+                Event::TaskListMarker(checked) => {
+                    measured.text.append(if *checked { "☑ " } else { "☐ " });
+                }
+                Event::Rule => {
+                    measured.include(
+                        Measurement::new(1, measured.content_width(options)),
+                        options,
+                    );
+                }
+                _ => {}
+            }
+        }
+        measured.finish_text(console, options);
+        measured.total.with_maximum(options.max_width)
+    }
+}
+
+/// Geometry shared by all inline kinds: formatting boundaries do not split
+/// words, and the console's tab stops reset at the content gutter.
+struct MarkdownMeasurement {
+    text: Text,
+    gutters: Vec<usize>,
+    heading: Option<HeadingLevel>,
+    total: Measurement,
+}
+
+impl MarkdownMeasurement {
+    fn new(tab_size: usize) -> Self {
+        let mut text = Text::new("");
+        text.tab_size = tab_size;
+        Self {
+            text,
+            gutters: Vec::new(),
+            heading: None,
+            total: Measurement::zero(),
+        }
+    }
+
+    fn gutter_width(&self) -> usize {
+        self.gutters
+            .iter()
+            .fold(0usize, |sum, width| sum.saturating_add(*width))
+    }
+
+    fn content_width(&self, options: &ConsoleOptions) -> usize {
+        content_width_after_gutter(options.max_width, self.gutter_width())
+    }
+
+    fn include(&mut self, content: Measurement, options: &ConsoleOptions) {
+        let gutter = self.gutter_width().min(options.max_width.saturating_sub(1));
+        self.total = self
+            .total
+            .union(&content.add(gutter).with_maximum(options.max_width));
+    }
+
+    fn take_text(&mut self) -> Text {
+        let text = std::mem::take(&mut self.text);
+        self.text.tab_size = text.tab_size;
+        text
+    }
+
+    fn finish_text(&mut self, console: &Console, options: &ConsoleOptions) {
+        if self.text.is_empty() && self.heading.is_none() {
+            return;
+        }
+        let text = self.take_text();
+        let mut content = text.rich_measure(console, options);
+        if self
+            .heading
+            .is_some_and(|level| heading_frame_width(level, self.content_width(options)) > 0)
+        {
+            content = content.add(4);
+            // Keep H1's frame when a short title fits: below six cells the
+            // render path intentionally switches to an unframed heading.
+            content.maximum = content.maximum.max(6);
+        }
+        self.include(content, options);
+    }
+}
+
+fn fence_language(info: &str) -> &str {
+    info.split_whitespace().next().unwrap_or("")
+}
+
+fn list_numbering(first: Option<u64>, count: u64) -> Option<(u64, usize)> {
+    first.map(|first| {
+        let last = first.saturating_add(count.saturating_sub(1));
+        (first, last.to_string().len())
+    })
+}
+
+fn image_filename(destination: &str) -> Option<&str> {
+    destination
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|filename| !filename.is_empty())
+}
+
+fn code_natural_width(
+    code: String,
+    use_syntax: bool,
+    console: &Console,
+    options: &ConsoleOptions,
+) -> usize {
+    #[cfg(feature = "syntax")]
+    if use_syntax {
+        // Syntax measurement normalizes physical source lines without lexing.
+        return Syntax::new(code, "text")
+            .rich_measure(console, options)
+            .maximum;
+    }
+    #[cfg(not(feature = "syntax"))]
+    let _ = (use_syntax, console, options);
+    let mut text = Text::new(code);
+    text.tab_size = 4;
+    text.natural_width()
+}
+
 /// Prefixes follow the nesting order in the document. A quote inside a list
 /// therefore has a different gutter from a list inside a quote.
 enum MarkdownContainer {
@@ -1308,13 +1596,18 @@ impl MarkdownContainer {
 }
 
 fn container_content_width(width: usize, containers: &[MarkdownContainer]) -> usize {
-    if width == 0 {
-        return 0;
-    }
     let gutter = containers.iter().fold(0usize, |sum, container| {
         sum.saturating_add(container.width())
     });
-    width.saturating_sub(gutter).max(1)
+    content_width_after_gutter(width, gutter)
+}
+
+fn content_width_after_gutter(width: usize, gutter: usize) -> usize {
+    if width == 0 {
+        0
+    } else {
+        width.saturating_sub(gutter).max(1)
+    }
 }
 
 fn container_prefix(
@@ -1410,6 +1703,16 @@ fn append_container_block<'a>(
     }
 }
 
+fn heading_frame_width(level: HeadingLevel, width: usize) -> usize {
+    // A frame needs two borders, two padding cells, and room for a wide
+    // character. On smaller viewports keep the heading text readable.
+    if level == HeadingLevel::H1 && (width == 0 || width >= 6) {
+        4
+    } else {
+        0
+    }
+}
+
 fn render_heading<'a>(
     mut heading: Vec<Segment<'a>>,
     level: HeadingLevel,
@@ -1421,10 +1724,8 @@ fn render_heading<'a>(
     if max_height == usize::MAX {
         expand_prose_tabs(&mut heading, 0, tab_size);
     }
-    // A frame needs two borders, two padding cells, and room for a wide
-    // character. On smaller viewports keep the heading text readable.
-    let framed = level == HeadingLevel::H1 && (width == 0 || width >= 6);
-    let frame_width = if framed { 4 } else { 0 };
+    let frame_width = heading_frame_width(level, width);
+    let framed = frame_width > 0;
     let inner_width = if width == 0 {
         line_length(&heading).max(1)
     } else {

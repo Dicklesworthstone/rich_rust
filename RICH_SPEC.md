@@ -3082,6 +3082,21 @@ for subsequent visible lines. Direct `Syntax::render(None)` and
 `Syntax::render(Some(0))` retain natural-width output. Clipping preserves styles
 and hyperlinks on retained segments in both renderables.
 
+Markdown implements `RichMeasure` using its shared parsed events. Adjacent
+inline formatting runs remain one measurement run, with Text's longest-word
+minimum and natural-line maximum. Visible image labels, footnote references,
+checkboxes and printed URL suffixes count; Markdown delimiters and hidden link
+destinations do not. Measurements include nested list, quote and footnote
+prefixes, H1 frame/padding thresholds, code side padding, and GFM Table geometry.
+Code retains a flexible minimum like Syntax; rules retain the allocated maximum.
+The result is clamped to available width and independent of explicit height.
+Measurement does not render, invoke highlighters or expand prose tabs; highlighted
+code follows Syntax source normalization and its four-cell tab policy. Shared
+helpers keep list numbering, gutter bounds, fence languages, image fallback
+labels and heading frame decisions aligned with rendering. Measured Panels,
+Align, Columns and Table cells can therefore allocate natural Markdown widths
+before rendering the document through the active Console.
+
 Markdown expands prose tabs before measuring or wrapping an inline run, retaining
 style and hyperlink boundaries across inserted spaces. The active console's tab
 size applies to prose, headings and table cells; standalone rendering and a zero

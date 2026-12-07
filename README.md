@@ -1426,6 +1426,26 @@ Use `Markdown::justify(JustifyMethod::Full)` for justified paragraphs, or choose
 after its indentation. Headings, code blocks, and table cells retain their own
 layout rules.
 
+Markdown implements `RichMeasure`, so fitting containers can use the document's
+natural width instead of reserving the entire console:
+
+```rust
+let card = Panel::default()
+    .expand(false)
+    .with_measurable(Markdown::new("**Ready** — [details](https://example.com)"));
+console.print_renderable(&card);
+```
+
+Use the same Markdown value with `Align::from_measurable`,
+`Columns::push_measurable`, or `TableEntry::measurable`. Measurement uses parsed
+visible text, actual list/quote/footnote prefixes, heading frames, code padding
+and table geometry. Hidden link destinations and formatting markers do not
+inflate widths; disabling hyperlinks includes printed destinations. It honors
+tab settings without rendering the document or running syntax highlighting.
+Natural width remains independent of an explicit height limit, and rules retain
+their available-width behavior. These are Rust composition APIs; full Python
+Markdown parity remains tracked separately.
+
 Prose tabs expand before wrapping and width measurement, including in headings,
 lists, blockquotes, links, ordinary inline code, and table cells. They use the active
 console's tab stops (eight by default); styles and hyperlinks extend across the

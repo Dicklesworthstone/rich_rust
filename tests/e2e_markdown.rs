@@ -49,6 +49,254 @@ fn console_export_text(source: &str, width: usize) -> String {
     console.export_renderable_text(&md)
 }
 
+#[test]
+fn markdown_measurement_uses_visible_inline_content_and_container_gutters() {
+    let console = Console::builder().width(80).tab_size(4).build();
+    for (source, minimum, maximum) in [
+        ("", 0, 0),
+        ("<!-- hidden -->", 0, 0),
+        (
+            "he**llo** [world](https://example.com/long-hidden-target)",
+            5,
+            11,
+        ),
+        ("a*bc*def", 6, 6),
+        ("a\t[界](target)", 2, 6),
+        ("a\u{7}b", 2, 2),
+        ("one&NewLine;three", 5, 5),
+        ("`a b`", 1, 5),
+        ("![alt](logo.png)", 3, 6),
+        ("![](folder/logo.svg)", 8, 11),
+        ("[![a](img)](docs)", 2, 4),
+        ("> - alpha beta", 11, 16),
+        ("9. a\n10. bb", 8, 8),
+        ("- outer\n  - inner", 13, 13),
+        ("- [x] alpha beta", 9, 16),
+        ("- ", 4, 4),
+        ("see[^n]\n\n[^n]: alpha beta", 9, 14),
+    ] {
+        let markdown = Markdown::new(source);
+        assert_eq!(
+            console.measure(&markdown, None),
+            Measurement::new(minimum, maximum),
+            "{source:?}"
+        );
+        assert_eq!(markdown.source(), source);
+    }
+    for (source, minimum, maximum) in [
+        ("[go](docs)", 6, 9),
+        ("[go](<Read me.md>)", 14, 17),
+        ("[![a](img)](docs)", 6, 11),
+        ("[![a](img)]()", 2, 4),
+    ] {
+        let markdown = Markdown::new(source).hyperlinks(false);
+        assert_eq!(
+            console.measure(&markdown, None),
+            Measurement::new(minimum, maximum),
+            "{source:?}"
+        );
+    }
+    assert_eq!(
+        console.measure(&Markdown::new("- a").list_indent(0).bullet_char('界'), None),
+        Measurement::exact(4)
+    );
+}
+
+#[test]
+fn markdown_measurement_includes_heading_code_and_table_geometry() {
+    let console = Console::builder().width(80).tab_size(4).build();
+    for (source, minimum, maximum) in [
+        ("# hello world", 9, 15),
+        ("# x", 5, 6),
+        ("#", 4, 6),
+        ("## hi there", 5, 8),
+        ("> # title", 11, 11),
+        ("---", 1, 80),
+        ("> ---", 3, 80),
+        ("```\na\tb\n```", 0, 7),
+        ("```rust\na\tb\n```", 0, 7),
+        ("    a\tb", 0, 7),
+        ("```\nx\n```", 0, 4),
+        ("```\n```", 0, 4),
+        ("> ```\n> a\tb\n> ```", 2, 9),
+        ("| A | B |\n|---|---|\n|hello world|界|", 14, 20),
+        ("> | A | B |\n> |---|---|\n> |hello world|界|", 16, 22),
+        ("| `ab` |\n|---|\n|[cd](url)|", 6, 6),
+        ("| X |\n|---|\n|a\tb|", 5, 9),
+    ] {
+        assert_eq!(
+            console.measure(&Markdown::new(source), None),
+            Measurement::new(minimum, maximum),
+            "{source:?}"
+        );
+    }
+    assert_eq!(
+        console.measure(
+            &Markdown::new("| `ab` |\n|---|\n|[cd](url)|").hyperlinks(false),
+            None
+        ),
+        Measurement::new(9, 12)
+    );
+    assert_eq!(
+        console.measure(
+            &Markdown::new("# hello world"),
+            Some(console.options().update_width(5))
+        ),
+        Measurement::exact(5)
+    );
+}
+
+#[test]
+fn markdown_measurement_retains_inline_code_tab_policy_in_each_feature_mode() {
+    let console = Console::builder().width(80).tab_size(8).build();
+    let prose = Markdown::new("a `b\tc` z");
+    assert_eq!(console.measure(&prose, None), Measurement::new(1, 12));
+    let highlighted = prose.inline_code_lexer("text");
+    #[cfg(feature = "syntax")]
+    let expected = Measurement::new(1, 11);
+    #[cfg(not(feature = "syntax"))]
+    let expected = Measurement::new(1, 12);
+    assert_eq!(console.measure(&highlighted, None), expected);
+
+    let table = Markdown::new("| `b\tc` |\n|---|").inline_code_lexer("text");
+    #[cfg(feature = "syntax")]
+    let expected = Measurement::new(5, 9);
+    #[cfg(not(feature = "syntax"))]
+    let expected = Measurement::new(5, 13);
+    assert_eq!(console.measure(&table, None), expected);
+}
+
+#[test]
+fn markdown_measures_without_expanding_tabs_and_ignores_height_clipping() {
+    let console = Console::builder().width(12).tab_size(usize::MAX).build();
+    let markdown = Markdown::new("hello\tworld");
+    assert_eq!(console.measure(&markdown, None), Measurement::new(5, 12));
+    assert_eq!(
+        console.measure(&markdown, Some(console.options().update_height(0))),
+        Measurement::new(5, 12)
+    );
+    assert_eq!(
+        console.measure(&markdown, Some(console.options().update_width(0))),
+        Measurement::zero()
+    );
+    assert_eq!(
+        console.measure(&Markdown::new("- x").list_indent(usize::MAX), None),
+        Measurement::exact(12)
+    );
+    let fallback = Console::builder().width(80).tab_size(0).build();
+    assert_eq!(
+        fallback.measure(&Markdown::new("a\tb"), None),
+        Measurement::new(1, 9)
+    );
+}
+
+#[test]
+fn measured_markdown_composes_in_panels_align_columns_and_table_cells() {
+    let console = Console::builder()
+        .width(80)
+        .force_terminal(false)
+        .safe_box(false)
+        .theme(
+            Theme::from_style_definitions(
+                [
+                    ("markdown.strong", "bold red"),
+                    ("markdown.link_url", "underline green"),
+                ],
+                true,
+            )
+            .unwrap(),
+        )
+        .build();
+    let destination = "https://example.com/details";
+    let markdown = Markdown::new(format!("**Hi** [界]({destination})"));
+    assert_eq!(console.measure(&markdown, None), Measurement::new(2, 5));
+    let panel = Panel::default()
+        .padding(0)
+        .expand(false)
+        .with_measurable(&markdown);
+    assert_eq!(console.measure(&panel, None), Measurement::exact(7));
+    assert_eq!(
+        console.export_renderable_text(&panel),
+        "╭─────╮\n│Hi 界│\n╰─────╯\n"
+    );
+    let aligned = Align::from_measurable(&markdown).right().width(10);
+    assert_eq!(console.export_renderable_text(&aligned), "     Hi 界");
+    let columns = Columns::new(Vec::new())
+        .push_measurable(&markdown)
+        .push_measurable(Markdown::new("**OK**"))
+        .gutter(2)
+        .expand(false);
+    assert_eq!(console.export_renderable_text(&columns), "Hi 界  OK");
+    let mut table = Table::grid().padding(1, 0);
+    table.add_row_cells([
+        TableEntry::measurable(markdown.clone()),
+        TableEntry::measurable(Markdown::new("**OK**")),
+    ]);
+    assert_eq!(console.measure(&table, None), Measurement::new(5, 8));
+    assert_eq!(console.export_renderable_text(&table), "Hi 界 OK\n");
+
+    for renderable in [&panel as &dyn Renderable, &aligned, &columns, &table] {
+        let segments = renderable.render(&console, &console.options());
+        let linked: String = segments
+            .iter()
+            .filter(|segment| {
+                segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.link.as_deref() == Some(destination))
+            })
+            .map(|segment| {
+                let style = segment.style.as_ref().unwrap();
+                assert_eq!(style.color, Some(Color::parse("green").unwrap()));
+                assert!(style.attributes.contains(Attributes::UNDERLINE));
+                segment.text.as_ref()
+            })
+            .collect();
+        assert_eq!(linked, "界");
+        assert!(segments.iter().any(|segment| segment.text == "Hi"
+            && segment.style.as_ref().is_some_and(|style| {
+                style.color == Some(Color::parse("red").unwrap())
+                    && style.attributes.contains(Attributes::BOLD)
+            })));
+    }
+
+    let _theme = console.use_theme(
+        Theme::from_style_definitions(
+            [
+                ("markdown.strong", "bold blue"),
+                ("markdown.link_url", "underline magenta"),
+            ],
+            true,
+        )
+        .unwrap(),
+        true,
+    );
+    assert_eq!(console.measure(&panel, None), Measurement::exact(7));
+    for width in [20, 7, 4, 20] {
+        console.set_width(Some(width));
+        let segments = Renderable::render(&panel, &console, &console.options());
+        let output: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            output
+                .lines()
+                .all(|row| rich_rust::cells::cell_len(row) <= width)
+        );
+        assert!(segments.iter().any(|segment| segment.text == "Hi"
+            && segment.style.as_ref().is_some_and(|style| {
+                style.color == Some(Color::parse("blue").unwrap())
+                    && style.attributes.contains(Attributes::BOLD)
+            })));
+        assert!(segments.iter().any(|segment| segment.text == "界"
+            && segment.style.as_ref().is_some_and(|style| {
+                style.color == Some(Color::parse("magenta").unwrap())
+                    && style.link.as_deref() == Some(destination)
+            })));
+    }
+}
+
 // =============================================================================
 // 1. Headers
 // =============================================================================

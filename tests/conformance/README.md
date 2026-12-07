@@ -55,6 +55,14 @@ collapsed markers, fixed guide alphabets, and styled borrowed renderables.
 Nested Markdown tests exercise container order, hanging indents, width bounds,
 and styled content using the Rust renderer's existing visual conventions.
 
+Markdown measurement tests in `tests/e2e_markdown.rs` assert visible-text minimum
+and maximum widths, container/heading/code/table geometry, link visibility,
+image fallbacks, custom tab stops and syntax-feature differences. Composition
+cases render measured Panels, Align, Columns and Table cells with exact output
+and retained styles/links after theme and width changes. These specify Rust
+natural-width composition without speculative rendering or changes to Python
+fixture expectations.
+
 Markdown table tests exercise the active Console's box choice, widths measured
 from offscreen cells, and the allotted height inside a blockquote. Markdown
 link tests cover email autolinks, UTF-8 percent encoding and existing escapes in
