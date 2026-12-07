@@ -685,12 +685,24 @@ impl LiveInner {
                     },
                 )
             } else {
+                let mut raw = Self::render_stack_segments(&lives, console, &options);
+                // A renderable's final newline terminates its last row.
+                // Remove just that terminator from the active frame, retaining
+                // preceding newlines as intentional blank rows. Final output
+                // keeps its original endings through the separate stop path.
+                if let Some(segment) = raw
+                    .iter_mut()
+                    .rfind(|segment| !segment.is_control() && !segment.text.is_empty())
+                    && segment.text.ends_with('\n')
+                {
+                    segment.text.to_mut().pop();
+                }
                 let mut render = LiveRender::default();
                 let segments = Self::render_live_segments(
                     &mut render,
                     &options,
                     self.options().vertical_overflow,
-                    Self::render_stack_segments(&lives, console, &options),
+                    raw,
                 );
                 (segments, render)
             }

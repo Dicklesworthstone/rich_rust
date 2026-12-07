@@ -3909,3 +3909,43 @@ fn live_crops_unbounded_children_and_one_row_overflow_markers_to_cell_width() {
     assert!(!buf.contents().contains("..."));
     live.stop().unwrap();
 }
+
+#[test]
+fn active_live_frames_ignore_one_final_terminator_and_preserve_blank_rows() {
+    struct Raw(&'static str);
+    impl rich_rust::renderables::Renderable for Raw {
+        fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+            vec![
+                Segment::styled(self.0, Style::new().bold()),
+                Segment::control(vec![ControlCode::new(ControlType::Bell)]),
+            ]
+        }
+    }
+    for (source, height, expected) in [
+        ("ok\n", 1, "ok\x07"),
+        ("ok\n", 2, "ok\x07"),
+        ("ok\n\n", 2, "ok\n\x07"),
+        ("ok\n\n\n", 3, "ok\n\n\x07"),
+        ("\n", 1, "\x07"),
+        ("\n\n", 2, "\n\x07"),
+        ("ok\nextra\n", 1, " ... "),
+    ] {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(true)
+            .width(5)
+            .height(height)
+            .no_color()
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let live = Live::with_options(console, lifecycle_options()).renderable(Raw(source));
+        live.start(true).unwrap();
+        assert_eq!(
+            buffer.contents(),
+            format!("\x1b[?25l{expected}"),
+            "{source:?}"
+        );
+        live.stop().unwrap();
+    }
+}
