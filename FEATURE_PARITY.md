@@ -215,11 +215,17 @@ override. Explicit `code_block_style` also applies to syntax-highlighted blocks
 and padding. Configurations retain plain styled-code behavior without the
 `syntax` feature. Seven new E2E regressions cover theme inheritance, independent
 fallbacks, explicit styles, wrapped links/emphasis, table reflow, and the
-Markdown-only build. The current E2E runs pass 165 tests with all features and
-160 with Markdown alone. The Python harness passes 50 unchanged references and
+Markdown-only build. Those code-theme changes passed 165 E2E tests with all
+features and 160 with Markdown alone. The Python harness passes 50 unchanged references and
 one documented, exact plain/ANSI correction for narrow fenced-code source loss.
 All 51 original Python `expected` objects remain intact; full Pygments parity is
 not claimed.
+
+With `syntax` enabled, `Markdown::syntax_set` and `theme_set` share custom
+registries with both fenced and inline code. Grammar replacement and theme
+fallback follow standalone Syntax, including custom names overriding built-ins.
+Three public E2E regressions cover a custom language, separate block/inline
+palettes, nested and table reflow, emphasis, links and literal source fallbacks.
 
 Code blocks reserve padding before wrapping, preserve significant spaces and
 blank source rows, and expand tabs at four-cell stops. Plain/unlabeled/indented

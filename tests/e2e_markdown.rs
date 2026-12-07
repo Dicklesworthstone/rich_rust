@@ -928,6 +928,195 @@ fn test_md_inline_highlighting_survives_table_reflow() {
     }
 }
 
+#[cfg(feature = "syntax")]
+fn markdown_test_grammars() -> std::sync::Arc<syntect::parsing::SyntaxSet> {
+    use syntect::parsing::{SyntaxDefinition, SyntaxSetBuilder};
+
+    let definition = SyntaxDefinition::load_from_str(
+        r"%YAML 1.2
+---
+name: AlertLanguage
+file_extensions: [alert]
+scope: source.alert
+contexts:
+  main:
+    - match: '\bALERT\b'
+      scope: keyword.control.alert
+...
+",
+        true,
+        None,
+    )
+    .unwrap();
+    let mut builder = SyntaxSetBuilder::new();
+    builder.add(definition);
+    std::sync::Arc::new(builder.build())
+}
+
+#[cfg(feature = "syntax")]
+fn markdown_test_themes() -> std::sync::Arc<syntect::highlighting::ThemeSet> {
+    use syntect::highlighting::{
+        Color as TokenColor, FontStyle, StyleModifier, Theme, ThemeItem, ThemeSet,
+    };
+
+    let color = |r, g, b| TokenColor { r, g, b, a: 255 };
+    let mut themes = ThemeSet::new();
+    for (name, keyword) in [
+        ("document", color(119, 136, 153)),
+        ("inline", color(170, 187, 204)),
+        ("python-rich-default", color(119, 136, 153)),
+    ] {
+        let mut theme = Theme::default();
+        theme.settings.foreground = Some(color(17, 34, 51));
+        theme.settings.background = Some(color(68, 85, 102));
+        theme.scopes.push(ThemeItem {
+            scope: "keyword.control.alert".parse().unwrap(),
+            style: StyleModifier {
+                foreground: Some(keyword),
+                font_style: Some(FontStyle::ITALIC),
+                ..StyleModifier::default()
+            },
+        });
+        themes.themes.insert(name.to_owned(), theme);
+    }
+    std::sync::Arc::new(themes)
+}
+
+/// Custom registries are shared by block and inline highlighting, with independent themes.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_custom_registries_highlight_blocks_and_inline_code() {
+    let md = Markdown::new("`ALERT normal`\n\n```alert\nALERT normal\n```")
+        .syntax_set(markdown_test_grammars())
+        .theme_set(markdown_test_themes())
+        .inline_code_lexer("alert")
+        .code_theme("document");
+    for (document, colors) in [
+        (
+            md.clone(),
+            [
+                Color::from_rgb(119, 136, 153),
+                Color::from_rgb(119, 136, 153),
+            ],
+        ),
+        (
+            md.clone().inline_code_theme("inline"),
+            [
+                Color::from_rgb(170, 187, 204),
+                Color::from_rgb(119, 136, 153),
+            ],
+        ),
+    ] {
+        let segments = document.render(32);
+        let keywords: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.text == "ALERT")
+            .collect();
+        assert_eq!(keywords.len(), 2);
+        for (keyword, color) in keywords.into_iter().zip(colors) {
+            let style = keyword.style.as_ref().unwrap();
+            assert_eq!(style.color, Some(color));
+            assert_eq!(style.bgcolor, Some(Color::from_rgb(68, 85, 102)));
+            assert!(style.attributes.contains(Attributes::ITALIC));
+        }
+    }
+}
+
+/// Registry-backed tokens retain their styles and links through nested document reflow.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_custom_registries_survive_nested_blocks_and_table_reflow() {
+    let md = Markdown::new(
+        "> ```alert\n> ALERT normal\n> ```\n\n| Code |\n| --- |\n| [**`ALERT normal`**](https://example.com/code) |",
+    )
+    .syntax_set(markdown_test_grammars())
+    .theme_set(markdown_test_themes())
+    .inline_code_lexer("alert")
+    .code_theme("document");
+    for width in [18, 32] {
+        let segments = md.render(width);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(
+            plain
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) == width)
+        );
+        let keywords: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.text == "ALERT")
+            .collect();
+        assert_eq!(keywords.len(), 2);
+        for keyword in keywords {
+            assert_eq!(
+                keyword.style.as_ref().unwrap().color,
+                Some(Color::from_rgb(119, 136, 153))
+            );
+        }
+        let mut linked = String::new();
+        for segment in &segments {
+            if let Some(style) = &segment.style
+                && style.link.as_deref() == Some("https://example.com/code")
+            {
+                assert!(style.attributes.contains(Attributes::BOLD));
+                linked.extend(segment.text.chars().filter(|ch| !ch.is_whitespace()));
+            }
+        }
+        assert_eq!(linked, "ALERTnormal");
+    }
+}
+
+/// Custom names override built-in palettes without hiding other built-in themes.
+#[cfg(feature = "syntax")]
+#[test]
+fn test_md_custom_themes_override_names_and_retain_fallbacks() {
+    let source = "`let x = 3;`\n\n```rust\nlet x = 3;\n```";
+    let baseline = Markdown::new(source).inline_code_lexer("rust");
+    let registered = baseline.clone().theme_set(markdown_test_themes());
+    let segments = registered.render(32);
+    let keywords: Vec<_> = segments
+        .iter()
+        .filter(|segment| segment.text.contains("let"))
+        .collect();
+    assert_eq!(keywords.len(), 2);
+    for keyword in keywords {
+        assert_eq!(
+            keyword.style.as_ref().unwrap().bgcolor,
+            Some(Color::from_rgb(68, 85, 102)),
+            "the custom python-rich-default theme replaces the default palette"
+        );
+    }
+    assert_eq!(
+        registered.code_theme("InspiredGitHub").render(32),
+        baseline.code_theme("InspiredGitHub").render(32)
+    );
+
+    // A registry may omit both the requested grammar and Plain Text. The
+    // fallback still preserves literal source and uses the selected theme.
+    let fallback = Markdown::new("`[red]界[/]`\n\n```unknown\n[red]界[/]\n```")
+        .syntax_set(markdown_test_grammars())
+        .theme_set(markdown_test_themes())
+        .inline_code_lexer("unknown")
+        .code_theme("document");
+    let segments = fallback.render(32);
+    let plain: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(plain.matches("[red]界[/]").count(), 2);
+    for segment in segments
+        .iter()
+        .filter(|segment| segment.text.contains("[red]"))
+    {
+        assert_eq!(
+            segment.style.as_ref().unwrap().bgcolor,
+            Some(Color::from_rgb(68, 85, 102))
+        );
+    }
+}
+
 /// Unknown configuration falls back independently and preserves literal markup-like code.
 #[cfg(feature = "syntax")]
 #[test]

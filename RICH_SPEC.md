@@ -3026,6 +3026,15 @@ tab policy. Footnote labels use the parser's Unicode case folding once during
 document parsing, so references and definitions share stable numbers through
 reflow. Original source and every definition body remain available.
 
+When `syntax` is enabled, Markdown's `syntax_set` and `theme_set` builders
+accept the same shared syntect registries as Syntax. Both fenced blocks and
+highlighted inline code receive them, including code in nested containers and
+table cells. The grammar set replaces the built-in set; registered themes take
+precedence over matching built-ins without hiding other built-in themes.
+`inline_code_theme` overrides `code_theme` only for inline code. Cloning a
+document shares its parsed source and registries. Unknown grammars and themes
+retain the established independent, source-preserving fallbacks.
+
 The default non-Rust `python-rich-default` Syntax theme maps lexical scopes to
 its compatibility palette. Strings, comments, escapes, interpolation expressions,
 imports and declarations keep their semantic styles through excerpts, wrapping,

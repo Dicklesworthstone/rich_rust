@@ -1344,6 +1344,27 @@ remain intact. Unknown languages and themes fall back independently and retain
 literal source text. With only `markdown` enabled, these syntax configuration
 methods keep the ordinary styled-code output.
 
+With `syntax` enabled, Markdown can also share the custom grammar and theme
+registries used by standalone Syntax:
+
+```rust
+let grammars = Syntax::load_syntaxes_from_folder("./syntaxes")?;
+let themes = Syntax::load_themes_from_folder("./themes")?;
+let document = Markdown::new("```custom\nexample code\n```")
+    .syntax_set(grammars)
+    .theme_set(themes)
+    .code_theme("document")
+    .inline_code_lexer("custom");
+console.print_renderable(&document);
+```
+
+Both fenced blocks and highlighted inline code use these registries through
+list, blockquote, and table reflow. A custom grammar set replaces the built-in
+set; include the built-in grammars when constructing it if needed. Custom theme
+names override matching built-ins while other built-in themes remain available.
+Clones share the registries and parsed document, and `inline_code_theme` still
+overrides the document palette for inline code.
+
 Code blocks reserve their padding before wrapping, so narrow layouts retain the
 complete source instead of cropping characters at row boundaries. Literal spaces,
 blank source rows, and four-cell tab stops are preserved. Plain, unlabeled, and

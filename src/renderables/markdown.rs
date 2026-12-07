@@ -106,7 +106,11 @@
 //!     .inline_code_theme("base16-ocean.dark");
 //! ```
 //!
-//! Without `syntax`, these settings retain the ordinary styled-code rendering.
+//! Custom syntect registries can be shared with `Syntax` through `syntax_set`
+//! and `theme_set`. They apply to both code blocks and inline code, including
+//! code inside lists, blockquotes, and tables.
+//!
+//! Without `syntax`, lexer and theme-name settings retain ordinary styled code.
 //! Unknown languages render as plain code; unknown themes use the built-in
 //! default palette. Neither fallback discards the source text.
 //!
@@ -138,6 +142,8 @@ use unicase::UniCase;
 
 #[cfg(feature = "syntax")]
 use crate::renderables::Syntax;
+#[cfg(feature = "syntax")]
+use syntect::{highlighting::ThemeSet, parsing::SyntaxSet};
 
 /// A markdown document that can be rendered to the terminal.
 #[derive(Debug, Clone)]
@@ -169,6 +175,12 @@ pub struct Markdown {
     /// Inline-code theme override; None follows the code-block theme.
     #[cfg(feature = "syntax")]
     inline_code_theme: Option<String>,
+    /// Custom grammars shared by fenced blocks and inline code.
+    #[cfg(feature = "syntax")]
+    custom_syntax_set: Option<Arc<SyntaxSet>>,
+    /// Custom syntax themes shared by fenced blocks and inline code.
+    #[cfg(feature = "syntax")]
+    custom_theme_set: Option<Arc<ThemeSet>>,
     /// Style for links.
     link_style: Option<Style>,
     /// Style for blockquotes.
@@ -328,6 +340,10 @@ impl Markdown {
             inline_code_lexer: None,
             #[cfg(feature = "syntax")]
             inline_code_theme: None,
+            #[cfg(feature = "syntax")]
+            custom_syntax_set: None,
+            #[cfg(feature = "syntax")]
+            custom_theme_set: None,
             link_style: None,
             quote_style: None,
             table_header_style: None,
@@ -421,6 +437,34 @@ impl Markdown {
     #[must_use]
     pub fn code_theme(mut self, theme: impl Into<String>) -> Self {
         self.code_theme = Some(theme.into());
+        self
+    }
+
+    /// Share custom syntect grammars with code blocks and inline code.
+    ///
+    /// Definitions can be loaded with [`Syntax::load_syntaxes_from_folder`].
+    /// Fenced language hints and [`Self::inline_code_lexer`] resolve against
+    /// this set; unknown languages render as plain code. Include the built-in
+    /// grammars when constructing the set if they are also needed. Load
+    /// definitions with `lines_include_newline = true` for multiline parsing.
+    #[cfg(feature = "syntax")]
+    #[must_use]
+    pub fn syntax_set(mut self, syntax_set: Arc<SyntaxSet>) -> Self {
+        self.custom_syntax_set = Some(syntax_set);
+        self
+    }
+
+    /// Share custom syntect themes with code blocks and inline code.
+    ///
+    /// Themes can be loaded with [`Syntax::load_themes_from_folder`]. Select a
+    /// registered theme with [`Self::code_theme`] or [`Self::inline_code_theme`].
+    /// A registered name overrides the built-in theme with the same name;
+    /// other built-in themes remain available. Cloning Markdown shares the
+    /// registries without reloading them or reparsing the document.
+    #[cfg(feature = "syntax")]
+    #[must_use]
+    pub fn theme_set(mut self, theme_set: Arc<ThemeSet>) -> Self {
+        self.custom_theme_set = Some(theme_set);
         self
     }
 
@@ -922,12 +966,10 @@ impl Markdown {
                                     } else {
                                         code_block_text.as_str()
                                     };
-                                    let mut syntax = Syntax::new(code, lang)
+                                    let syntax = self
+                                        .code_syntax(code, &lang)
                                         .word_wrap(Some(wrap_width))
                                         .padding(1, horizontal_padding);
-                                    if let Some(theme) = &self.code_theme {
-                                        syntax = syntax.theme(theme);
-                                    }
 
                                     // Console rendering resolves an unknown lexer to plain text
                                     // and an unknown theme to the built-in palette independently.
@@ -1165,11 +1207,26 @@ impl Markdown {
         }
     }
 
+    #[cfg(feature = "syntax")]
+    fn code_syntax(&self, code: &str, language: &str) -> Syntax {
+        let mut syntax = Syntax::new(code, language);
+        if let Some(syntax_set) = &self.custom_syntax_set {
+            syntax = syntax.syntax_set(Arc::clone(syntax_set));
+        }
+        if let Some(theme_set) = &self.custom_theme_set {
+            syntax = syntax.theme_set(Arc::clone(theme_set));
+        }
+        if let Some(theme) = &self.code_theme {
+            syntax = syntax.theme(theme);
+        }
+        syntax
+    }
+
     fn render_inline_code(&self, code: &str, style: Style, padded: bool) -> Vec<Segment<'static>> {
         #[cfg(feature = "syntax")]
         if let Some(language) = &self.inline_code_lexer {
-            let mut syntax = Syntax::new(code, language);
-            if let Some(theme) = self.inline_code_theme.as_ref().or(self.code_theme.as_ref()) {
+            let mut syntax = self.code_syntax(code, language);
+            if let Some(theme) = &self.inline_code_theme {
                 syntax = syntax.theme(theme);
             }
             // Code-span newlines are normalized to spaces by the Markdown
@@ -1745,7 +1802,7 @@ mod tests {
             let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
             // A following block may have queued its own separator. The fence
             // itself builds exactly the two visible code rows and top padding.
-            assert!(text.lines().filter(|row| row.starts_with('│')).count() == 3);
+            assert_eq!(text.lines().filter(|row| row.starts_with('│')).count(), 3);
             assert!(!text.contains("after"));
             assert!(!text.contains('x'));
         }

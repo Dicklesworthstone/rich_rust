@@ -255,6 +255,12 @@ source links, wrapping, and Markdown code. These scope-based tests supplement
 the unchanged exact Syntax/Markdown fixtures without claiming that every Syntect
 grammar classifies tokens identically to Pygments.
 
+The `test_md_custom_registries_*` and `test_md_custom_themes_*` public regressions
+exercise custom syntect assets through block and inline Markdown. They check
+token colors, theme precedence and fallback, nested/table reflow, emphasis,
+hyperlinks and literal unknown-language source. Existing Python fixtures remain
+unchanged; these tests specify the Rust registry composition API.
+
 Padded Syntax regressions in `tests/e2e_syntax.rs` reserve padding and gutters
 before wrapping, then reconstruct styled Unicode source across panel resizes.
 Exact output cases cover automatic/fixed columns, line numbering, height limits,
