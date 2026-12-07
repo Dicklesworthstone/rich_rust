@@ -44,8 +44,11 @@ fn live_respects_independent_standard_stream_destinations() {
             .renderable(Text::new("diagnostic frame"));
         live.start(true).unwrap();
         if terminal {
-            let expected = if use_stderr { (63, 19) } else { (47, 9) };
-            assert_eq!((console.width(), console.height()), expected);
+            let expected = std::env::var("RICH_RUST_TEST_PTY_VIEWPORT").unwrap();
+            assert_eq!(
+                format!("{}x{}", console.width(), console.height()),
+                expected
+            );
         }
         assert_eq!(
             io::stdout().is_terminal(),
@@ -109,14 +112,22 @@ def transcript(fd):
     return bytes(result).replace(b'\r\n', b'\n')
 
 for out_tty, err_tty in [(False, True), (True, False), (True, True)]:
-    for mode in ['err:-', 'err:o', 'err:e', 'err:oe', 'out:-', 'out:o', 'out:e', 'out:oe']:
+    cases = [(mode, (63, 19)) for mode in
+             ['err:-', 'err:o', 'err:e', 'err:oe', 'out:-', 'out:o', 'out:e', 'out:oe']]
+    if out_tty and err_tty:
+        # stdout remains a 47x9 terminal while stderr has unset dimensions.
+        cases += [('err:e', size) for size in [(0, 0), (63, 0), (0, 19)]]
+    for mode, (err_cols, err_rows) in cases:
         out, out_slave = pty.openpty() if out_tty else (None, subprocess.PIPE)
         err, err_slave = pty.openpty() if err_tty else (None, subprocess.PIPE)
         if out_tty:
             fcntl.ioctl(out_slave, termios.TIOCSWINSZ, struct.pack('HHHH',9,47,0,0))
         if err_tty:
-            fcntl.ioctl(err_slave, termios.TIOCSWINSZ, struct.pack('HHHH',19,63,0,0))
+            fcntl.ioctl(err_slave, termios.TIOCSWINSZ, struct.pack('HHHH',err_rows,err_cols,0,0))
         env = dict(os.environ, RICH_RUST_TEST_LIVE_DESTINATION=mode, TERM='xterm-256color', FORCE_COLOR='0')
+        env['RICH_RUST_TEST_PTY_VIEWPORT'] = (
+            f'{err_cols or 80}x{err_rows or 24}' if mode.startswith('err:') else '47x9'
+        )
         env.pop('NO_COLOR', None)
         proc = subprocess.run([sys.argv[1], '--exact', sys.argv[2], '--nocapture'],
             stdout=out_slave, stderr=err_slave, stdin=subprocess.DEVNULL,

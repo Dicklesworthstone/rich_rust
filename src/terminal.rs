@@ -25,14 +25,26 @@ fn read_env_settings() -> EnvSettings {
     }
 }
 
+// A newly allocated PTY may return a successful size ioctl with either
+// dimension still unset. Treat zero as unknown at the OS boundary only.
+pub(crate) fn reported_size(width: u16, height: u16) -> Option<(usize, usize)> {
+    match (width, height) {
+        (0, 0) => None,
+        (0, height) => Some((80, usize::from(height))),
+        (width, 0) => Some((usize::from(width), 24)),
+        (width, height) => Some((usize::from(width), usize::from(height))),
+    }
+}
+
 /// Get the terminal size (width, height) in cells.
 ///
-/// Returns `None` if the terminal size cannot be determined.
+/// Returns `None` if neither dimension is known. If the terminal reports
+/// just one dimension, the missing width or height defaults to 80 or 24.
 #[must_use]
 pub fn get_terminal_size() -> Option<(usize, usize)> {
     crossterm::terminal::size()
         .ok()
-        .map(|(w, h)| (w as usize, h as usize))
+        .and_then(|(width, height)| reported_size(width, height))
 }
 
 /// Get the terminal width in cells.
@@ -332,6 +344,14 @@ mod tests {
     fn test_is_stderr_terminal() {
         // Just ensure it runs (result depends on test environment)
         let _ = is_stderr_terminal();
+    }
+
+    #[test]
+    fn unreported_terminal_dimensions_preserve_each_known_axis() {
+        assert_eq!(reported_size(0, 0), None);
+        assert_eq!(reported_size(47, 0), Some((47, 24)));
+        assert_eq!(reported_size(0, 9), Some((80, 9)));
+        assert_eq!(reported_size(47, 9), Some((47, 9)));
     }
 
     #[test]

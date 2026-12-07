@@ -728,13 +728,12 @@ impl Console {
         #[cfg(unix)]
         if let Some(terminal) = &self.output_terminal
             && let Ok(size) = rustix::termios::tcgetwinsize(terminal)
-            && size.ws_col > 0
-            && size.ws_row > 0
         {
-            return ConsoleDimensions {
-                width: usize::from(size.ws_col),
-                height: usize::from(size.ws_row),
-            };
+            // Even an unsized output is authoritative. The controlling
+            // terminal (or the other process stream) may be a different PTY.
+            return terminal::reported_size(size.ws_col, size.ws_row)
+                .map(|(width, height)| ConsoleDimensions { width, height })
+                .unwrap_or_default();
         }
         terminal::get_terminal_size()
             .map(|(width, height)| ConsoleDimensions { width, height })
