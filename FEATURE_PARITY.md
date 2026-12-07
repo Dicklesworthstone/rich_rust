@@ -161,10 +161,16 @@ blank lines, styles, hyperlinks, and responsive nested panels/tables.
 Markdown implements `RichMeasure` for fitting Panels, Align, Columns, Groups,
 Trees and Table cells. Its parsed-content pass measures visible inline runs,
 container prefixes, heading frames, code padding and real Table geometry without
-rendering or lexing. Five public measurement/composition regressions cover exact
+rendering or lexing. Seven public measurement/composition regressions cover exact
 widths, hidden/printed URLs, images, code/tab feature modes, nested containers,
 zero/extreme settings and styled/link-preserving reflow. This is a Rust
 composition addition; the existing Python fixture corpus is unchanged.
+
+Intrinsic Markdown table measurement retains per-column bounds and one active
+cell while scanning all rows. Shared native Table geometry preserves decoration
+and width constraints. Regressions compare exact native measurements and check
+a 3,000-row document whose widest cell is hidden by the allocated height, with
+different tab stops and hyperlink modes. Parsing still covers the source.
 
 Markdown expands prose tabs before measurement and wrapping, including natural
 rendering, headings, nested gutters, styled links, inline code, and table cells.

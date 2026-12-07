@@ -3104,6 +3104,13 @@ labels and heading frame decisions aligned with rendering. Measured Panels,
 Align, Columns and Table cells can therefore allocate natural Markdown widths
 before rendering the document through the active Console.
 
+Markdown's intrinsic table measurement accumulates one minimum/maximum pair per
+column and releases each measured cell. The native Table constraint and
+decoration calculation consumes these accumulated bounds, retaining the same
+padding, borders, fixed-width and available-width behavior. Later hidden rows
+still contribute natural widths without retaining another full table body;
+parsing and the cached source events continue to cover the whole document.
+
 Markdown expands prose tabs before measuring or wrapping an inline run, retaining
 style and hyperlink boundaries across inserted spaces. The active console's tab
 size applies to prose, headings and table cells; standalone rendering and a zero

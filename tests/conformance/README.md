@@ -68,6 +68,14 @@ and retained styles/links after theme and width changes. These specify Rust
 natural-width composition without speculative rendering or changes to Python
 fixture expectations.
 
+`markdown_table_measurement_accumulates_native_cell_bounds` compares intrinsic
+widths with native Table geometry across available widths, quote gutters and
+ragged rows. The hidden-row regression checks later wide content in a large
+table, tabs, printed links and independent height limits. The Table unit
+regression `accumulated_cell_widths_keep_native_table_decoration_budgets` covers
+fixed widths, padding, grids and hidden edges. Measurement keeps per-column
+bounds and one cell at a time; the parser's source storage is unchanged.
+
 Markdown table tests exercise the active Console's box choice, widths measured
 from offscreen cells, and the allotted height inside a blockquote. Markdown
 link tests cover email autolinks, UTF-8 percent encoding and existing escapes in

@@ -191,6 +191,80 @@ fn markdown_measures_without_expanding_tabs_and_ignores_height_clipping() {
 }
 
 #[test]
+fn markdown_table_measurement_accumulates_native_cell_bounds() {
+    let console = Console::builder().width(80).build();
+    let source = "| **Name** | Value |\n|:---|---:|\n|alpha beta|界|\n|tiny|\n|z|`long value`|ignored excess column content|";
+    let markdown = Markdown::new(source);
+    let quoted = Markdown::new(format!("> {}", source.replace('\n', "\n> ")));
+    let native = Table::new()
+        .box_style(&rich_rust::r#box::SQUARE)
+        .with_columns([Column::new("Name"), Column::new("Value")])
+        .with_row_cells(["alpha beta", "界"])
+        .with_row_cells(["tiny", ""])
+        .with_row_cells(["z", "long value"]);
+    assert_eq!(console.measure(&native, None), Measurement::new(17, 27));
+
+    for width in [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 18, 27, 40] {
+        let options = console.options().update_width(width);
+        assert_eq!(
+            console.measure(&markdown, Some(options.clone())),
+            console.measure(&native, Some(options.clone())),
+            "width {width}"
+        );
+        if width >= 3 {
+            let expected = console
+                .measure(&native, Some(options.update_width(width - 2)))
+                .add(2)
+                .with_maximum(width);
+            assert_eq!(
+                console.measure(&quoted, Some(options)),
+                expected,
+                "quoted width {width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn markdown_table_measurement_includes_hidden_rows_without_losing_tab_or_link_widths() {
+    let destination = "https://example.com/details";
+    let mut source = String::from("| A | B |\n|---|---|\n");
+    source.push_str(&"|a|b|\n".repeat(3000));
+    source.push_str(&format!("|alpha beta gamma|a\t[界]({destination})|\n"));
+
+    for tab_size in [4, 8] {
+        let console = Console::builder().width(80).tab_size(tab_size).build();
+        for hyperlinks in [true, false] {
+            let markdown = Markdown::new(&source).hyperlinks(hyperlinks);
+            let mut last_cell = Text::new(if hyperlinks {
+                "a\t界".to_owned()
+            } else {
+                format!("a\t界 ({destination})")
+            });
+            last_cell.tab_size = tab_size;
+            let native = Table::new()
+                .box_style(&rich_rust::r#box::SQUARE)
+                .with_columns([Column::new("A"), Column::new("B")])
+                .with_row_cells(["a", "b"])
+                .with_row_cells([Text::new("alpha beta gamma"), last_cell]);
+
+            for width in [0, 1, 3, 8, 20, 80] {
+                let options = console.options().update_width(width);
+                let expected = console.measure(&native, Some(options.clone()));
+                assert_eq!(console.measure(&markdown, Some(options.clone())), expected);
+                for height in [0, 1, 2] {
+                    assert_eq!(
+                        console.measure(&markdown, Some(options.update_height(height))),
+                        expected,
+                        "tab {tab_size}, hyperlinks {hyperlinks}, width {width}, height {height}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn measured_markdown_composes_in_panels_align_columns_and_table_cells() {
     let console = Console::builder()
         .width(80)

@@ -1517,6 +1517,8 @@ or materialize their wrapped output. Alignment, full justification, and heading
 frames retain the same visible rows as a complete render. Parsing and source
 storage still cover the document, and tables still measure offscreen cells to
 allocate stable column widths.
+Intrinsic table measurement retains per-column width bounds and one cell at a
+time, including when a height limit hides most of a large table.
 Decoded line breaks preserve empty rows and repeat nested container prefixes.
 
 ### JSON

@@ -1005,7 +1005,7 @@ impl Table {
         &self,
         index: usize,
         available: usize,
-        omitted_maximum: usize,
+        accumulated: Measurement,
         text_size: &impl Fn(&Text) -> Measurement,
         child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
     ) -> (Measurement, bool) {
@@ -1013,7 +1013,7 @@ impl Table {
         if let Some(width) = column.width {
             return (Measurement::exact(width), false);
         }
-        let mut size = Measurement::new(0, omitted_maximum);
+        let mut size = accumulated;
         let mut flexible = false;
         let budget = available.min(column.max_width.unwrap_or(usize::MAX));
         let entries = self
@@ -1080,7 +1080,10 @@ impl Table {
                 let (measurement, unmeasured) = self.measure_column(
                     index,
                     available,
-                    omitted_row_widths.get(index).copied().unwrap_or_default(),
+                    Measurement::new(
+                        0,
+                        omitted_row_widths.get(index).copied().unwrap_or_default(),
+                    ),
                     &|text| Measurement::exact(text.natural_width()),
                     child_size,
                 );
@@ -2087,8 +2090,16 @@ impl Table {
     }
 }
 
-impl RichMeasure for Table {
-    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+impl Table {
+    /// Measure using already accumulated cell bounds alongside retained cells.
+    /// This lets streaming callers share native column constraints and geometry
+    /// without retaining every row solely for its intrinsic width.
+    pub(crate) fn measure_with_column_widths(
+        &self,
+        console: &Console,
+        options: &ConsoleOptions,
+        column_widths: &[Measurement],
+    ) -> Measurement {
         if options.max_width == 0 || self.columns.is_empty() {
             return Measurement::zero();
         }
@@ -2106,7 +2117,7 @@ impl RichMeasure for Table {
         {
             let mut bounded = self.clone();
             bounded.padding.0 = limit;
-            return bounded.rich_measure(console, options);
+            return bounded.measure_with_column_widths(console, options, column_widths);
         }
         let overhead = self.width_overhead(self.columns.len());
         let available = render_width.saturating_sub(overhead);
@@ -2115,7 +2126,7 @@ impl RichMeasure for Table {
             let (mut size, flexible) = self.measure_column(
                 index,
                 available,
-                0,
+                column_widths.get(index).copied().unwrap_or_default(),
                 &|text| text.rich_measure(console, options),
                 &|child, width| Self::measure_child(child, console, options, width),
             );
@@ -2132,6 +2143,12 @@ impl RichMeasure for Table {
             total.maximum = width;
         }
         total.clamp(self.min_width, Some(render_width))
+    }
+}
+
+impl RichMeasure for Table {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        self.measure_with_column_widths(console, options, &[])
     }
 }
 
@@ -2567,6 +2584,51 @@ mod tests {
                     .lines()
                     .all(|line| cell_len(line) <= width)
             );
+        }
+    }
+
+    #[test]
+    fn accumulated_cell_widths_keep_native_table_decoration_budgets() {
+        let console = Console::builder().width(usize::MAX).build();
+        let base = Table::new().with_columns([Column::default(), Column::default()]);
+        let accumulated = [Measurement::new(5, 11), Measurement::new(3, 6)];
+        let complete = base
+            .clone()
+            .with_row_cells(["hello world", "界 tab"])
+            .with_row_cells(["alpha", "z"]);
+        assert_eq!(
+            complete.rich_measure(&console, &console.options()),
+            Measurement::new(15, 24)
+        );
+
+        for table in [
+            base.clone(),
+            base.clone().collapse_padding(true).pad_edge(false),
+            base.clone().show_edge(false),
+            base.clone().padding(usize::MAX, 0),
+            base.clone().width(13).min_width(8),
+            Table::grid().with_columns([Column::default(), Column::default()]),
+            Table::grid()
+                .padding(2, 0)
+                .pad_edge(true)
+                .with_columns([Column::default(), Column::default()]),
+            Table::new().with_columns([
+                Column::default().width(4),
+                Column::default().no_wrap().min_width(2).max_width(5),
+            ]),
+        ] {
+            let complete = table
+                .clone()
+                .with_row_cells(["hello world", "界 tab"])
+                .with_row_cells(["alpha", "z"]);
+            for width in [0, 1, 2, 3, 6, 8, 9, 13, 20, 80, usize::MAX] {
+                let options = console.options().update_width(width);
+                assert_eq!(
+                    table.measure_with_column_widths(&console, &options, &accumulated),
+                    complete.rich_measure(&console, &options),
+                    "width {width}, table {table:?}"
+                );
+            }
         }
     }
 

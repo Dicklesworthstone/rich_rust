@@ -1282,8 +1282,8 @@ impl RichMeasure for Markdown {
         let mut code = None;
         let mut code_uses_syntax = false;
         let mut table: Option<Table> = None;
-        let mut table_columns = 0;
-        let mut row = Vec::new();
+        let mut table_widths = Vec::new();
+        let mut table_column = 0;
 
         for event in &self.document.events {
             if !is_prose_event(event)
@@ -1358,26 +1358,38 @@ impl RichMeasure for Markdown {
                     }
                 }
                 Event::Start(Tag::Table(alignments)) => {
-                    table = Some(Table::new().box_style(&SQUARE));
-                    table_columns = alignments.len();
+                    table = Some(
+                        Table::new()
+                            .box_style(&SQUARE)
+                            .with_columns((0..alignments.len()).map(|_| Column::default())),
+                    );
+                    table_widths.clear();
+                    table_widths.resize(alignments.len(), Measurement::zero());
+                    table_column = 0;
                 }
-                Event::End(TagEnd::TableCell) => row.push(measured.take_text()),
-                Event::End(TagEnd::TableHead) => {
-                    if let Some(table) = &mut table {
-                        for header in row.drain(..).take(table_columns) {
-                            table.add_column(Column::new(header));
-                        }
+                Event::End(TagEnd::TableCell) => {
+                    // Every row contributes its natural width, including rows
+                    // hidden by the viewport. Keep only column bounds and the
+                    // active cell, rather than reconstructing the whole table.
+                    let child_options = options.update_width(measured.content_width(options));
+                    let cell = measured.take_text().rich_measure(console, &child_options);
+                    if let Some(column) = table_widths.get_mut(table_column) {
+                        *column = column.union(&cell);
                     }
+                    table_column += 1;
                 }
-                Event::End(TagEnd::TableRow) => {
-                    if let Some(table) = &mut table {
-                        table.add_row_cells(row.drain(..));
-                    }
-                }
+                Event::End(TagEnd::TableHead | TagEnd::TableRow) => table_column = 0,
                 Event::End(TagEnd::Table) => {
                     if let Some(table) = table.take() {
                         let child_options = options.update_width(measured.content_width(options));
-                        measured.include(table.rich_measure(console, &child_options), options);
+                        measured.include(
+                            table.measure_with_column_widths(
+                                console,
+                                &child_options,
+                                &table_widths,
+                            ),
+                            options,
+                        );
                     }
                 }
                 Event::Start(Tag::Link { dest_url, .. }) if images.is_empty() => {
