@@ -36,8 +36,10 @@ use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::Text;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::error::Error;
+use std::ops::ControlFlow;
 use std::panic::PanicHookInfo;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -672,17 +674,17 @@ impl Traceback {
     ///
     /// Returns `Some((source, first_line))` if source is available,
     /// `None` if no source can be obtained.
-    fn get_frame_source(&self, frame: &TracebackFrame) -> Option<(String, usize)> {
+    fn get_frame_source(frame: &TracebackFrame) -> Option<(Cow<'_, str>, usize)> {
         // Priority 1: Use provided source context
         if let Some(ref source) = frame.source_context {
-            return Some((source.clone(), frame.source_first_line));
+            return Some((Cow::Borrowed(source), frame.source_first_line));
         }
 
         // Priority 2: Read from filesystem if filename is provided
         if let Some(ref filename) = frame.filename
             && let Ok(source) = std::fs::read_to_string(filename)
         {
-            return Some((source, 1));
+            return Some((Cow::Owned(source), 1));
         }
 
         None
@@ -736,7 +738,14 @@ impl Traceback {
             .collect()
     }
 
-    fn frame_lines(&self) -> Vec<Vec<Segment<'static>>> {
+    fn write_frames<'a>(
+        &'a self,
+        output: &mut DiagnosticRows<'_>,
+        mut source_for: impl FnMut(&'a TracebackFrame) -> Option<(Cow<'a, str>, usize)>,
+    ) -> ControlFlow<()> {
+        if output.remaining == 0 {
+            return ControlFlow::Break(());
+        }
         // Define styles for traceback components
         let file_style = Style::parse("cyan").ok();
         let lineno_style = Style::parse("bright_blue").ok();
@@ -745,7 +754,6 @@ impl Traceback {
         let dim_style = Style::parse("dim").ok();
         let exception_type_style = Style::parse("bold bright_red").ok();
 
-        let mut content_lines: Vec<Vec<Segment<'static>>> = Vec::new();
         let count = self.frames.len();
         let half = self.max_frames / 2;
         let hidden = if self.max_frames == 0 {
@@ -759,19 +767,19 @@ impl Traceback {
             .chain(&self.frames[head + hidden..]);
         for (index, frame) in visible.enumerate() {
             if hidden > 0 && index == head {
-                content_lines.push(vec![Segment::new(
+                output.push_line(vec![Segment::new(
                     format!("... {hidden} frames hidden ..."),
                     dim_style.clone(),
-                )]);
+                )])?;
             }
             if let Some(filename) = frame.filename.as_deref() {
-                content_lines.push(vec![
+                output.push_line(vec![
                     Segment::new(filename.to_string(), file_style.clone()),
                     Segment::new(":", separator_style.clone()),
                     Segment::new(frame.line.to_string(), lineno_style.clone()),
                     Segment::new(" in ", separator_style.clone()),
                     Segment::new(frame.name.clone(), func_style.clone()),
-                ]);
+                ])?;
                 if !self.suppressed_paths.is_empty() {
                     let path = source_path(Path::new(filename));
                     if self
@@ -783,28 +791,32 @@ impl Traceback {
                     }
                 }
             } else {
-                content_lines.push(vec![
+                output.push_line(vec![
                     Segment::new("in ", separator_style.clone()),
                     Segment::new(frame.name.clone(), func_style.clone()),
                     Segment::new(":", separator_style.clone()),
                     Segment::new(frame.line.to_string(), lineno_style.clone()),
-                ]);
+                ])?;
             }
 
-            if let Some((source, first_line)) = self.get_frame_source(frame) {
-                content_lines.push(vec![Segment::new(String::new(), None)]);
+            if let Some((source, first_line)) = source_for(frame) {
+                output.push_line(vec![Segment::new(String::new(), None)])?;
 
                 // Render source context with line numbers
-                let line_count = source.lines().count();
+                let requested_end = frame.line.saturating_add(self.extra_lines);
+                let needed = requested_end.saturating_sub(first_line).saturating_add(1);
+                let line_count = source.lines().take(needed).count();
                 let last_line = first_line.saturating_add(line_count.saturating_sub(1));
 
                 // Calculate which lines to show based on extra_lines
                 let start = frame.line.saturating_sub(self.extra_lines).max(first_line);
-                let end = frame.line.saturating_add(self.extra_lines).min(last_line);
+                let end = requested_end.min(last_line);
 
                 if line_count != 0 && start <= end && (first_line..=last_line).contains(&frame.line)
                 {
-                    let rows = self.source_rows(frame, &source, first_line, start, end);
+                    // Keep the original number gutter even when only its first rows fit.
+                    let visible_end = end.min(start.saturating_add(output.remaining - 1));
+                    let rows = self.source_rows(frame, &source, first_line, start, visible_end);
                     let line_number_width = end.to_string().len() + 5;
                     for (line_no, code) in (start..=end).zip(rows) {
                         let is_error_line = line_no == frame.line;
@@ -826,7 +838,7 @@ impl Traceback {
                             ),
                         ];
                         line.extend(code);
-                        content_lines.push(line);
+                        output.push_line(line)?;
                     }
                 }
             }
@@ -837,32 +849,81 @@ impl Traceback {
             {
                 let locals_key_style = Style::parse("dim").ok();
                 let locals_value_style = Style::parse("cyan").ok();
-                content_lines.push(vec![Segment::new(String::new(), None)]);
-                content_lines.push(vec![Segment::new("locals:", dim_style.clone())]);
+                output.push_line(vec![Segment::new(String::new(), None)])?;
+                output.push_line(vec![Segment::new("locals:", dim_style.clone())])?;
                 for (k, v) in locals {
-                    content_lines.push(vec![
+                    output.push_line(vec![
                         Segment::new("  ", None),
                         Segment::new(format!("{k}="), locals_key_style.clone()),
                         Segment::new(v.clone(), locals_value_style.clone()),
-                    ]);
+                    ])?;
                 }
             }
         }
 
-        content_lines
+        ControlFlow::Continue(())
     }
 }
 
 /// Render frame text only after the enclosing panel allocates its inner width.
-struct FrameContent<'a>(&'a Traceback);
+struct FrameContent<'a> {
+    report: &'a Traceback,
+    max_rows: usize,
+}
 
 impl Renderable for FrameContent<'_> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.0
-            .frame_lines()
-            .into_iter()
-            .flat_map(|line| wrap_diagnostic_line(line, console, options.max_width))
-            .collect()
+        let mut rows = DiagnosticRows::new(console, options.max_width, self.max_rows);
+        let _ = self
+            .report
+            .write_frames(&mut rows, Traceback::get_frame_source);
+        rows.segments
+    }
+}
+
+/// Physical terminal rows remaining in the report or in its stack panel.
+struct DiagnosticRows<'a> {
+    console: &'a Console,
+    width: usize,
+    remaining: usize,
+    segments: Vec<Segment<'static>>,
+}
+
+impl<'a> DiagnosticRows<'a> {
+    fn new(console: &'a Console, width: usize, remaining: usize) -> Self {
+        Self {
+            console,
+            width,
+            remaining,
+            segments: Vec::new(),
+        }
+    }
+
+    fn push_line(&mut self, line: Vec<Segment<'static>>) -> ControlFlow<()> {
+        let segments = wrap_diagnostic_line(line, self.console, self.width, self.remaining);
+        self.append(segments)
+    }
+
+    // Panels and wrapped diagnostic lines both include a final line terminator.
+    fn append(&mut self, segments: Vec<Segment<'static>>) -> ControlFlow<()> {
+        if self.remaining == usize::MAX {
+            self.segments.extend(segments);
+            return ControlFlow::Continue(());
+        }
+        let mut lines = split_lines(segments.into_iter());
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        for line in lines.into_iter().take(self.remaining) {
+            self.segments.extend(line);
+            self.segments.push(Segment::line());
+            self.remaining -= 1;
+        }
+        if self.remaining == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 }
 
@@ -871,8 +932,9 @@ fn wrap_diagnostic_line(
     mut line: Vec<Segment<'static>>,
     console: &Console,
     width: usize,
+    height: usize,
 ) -> Vec<Segment<'static>> {
-    if width == 0 {
+    if width == 0 || height == 0 {
         return Vec::new();
     }
 
@@ -896,8 +958,12 @@ fn wrap_diagnostic_line(
         }
     }
 
-    text.wrap(width)
-        .into_iter()
+    let rows = if height == usize::MAX {
+        text.wrap(width)
+    } else {
+        text.wrap_visible(width, height, text.justify, text.overflow, text.no_wrap)
+    };
+    rows.into_iter()
         .flat_map(|line| {
             let segments = line
                 .render("")
@@ -919,43 +985,67 @@ impl Renderable for Traceback {
             return Vec::new();
         }
 
-        let mut segments: Vec<Segment<'static>> = Vec::new();
+        let mut rows = DiagnosticRows::new(console, width, height.unwrap_or(usize::MAX));
         if self.show_empty_stack || !self.frames.is_empty() {
             let panel = Panel::default()
                 .title(self.title.clone())
                 .border_style(Style::parse("red").unwrap_or_default())
-                .width(width)
-                .with_renderable(FrameContent(self));
+                .width(width);
+            let max_rows = height.map_or(usize::MAX, |height| {
+                // Most titles occupy a single border row. A custom multiline
+                // title may wrap the border across rows even before the body.
+                let title_rows = if self.title.plain().contains('\n') {
+                    Renderable::render(&panel, console, &options.update_height(1))
+                        .iter()
+                        .map(|s| s.text.bytes().filter(|&b| b == b'\n').count())
+                        .sum()
+                } else {
+                    1
+                };
+                height.saturating_sub(title_rows)
+            });
+            let panel = panel.with_renderable(FrameContent {
+                report: self,
+                max_rows,
+            });
             let mut panel_options = options.clone();
             // Height belongs to the complete report, including the error chain.
             panel_options.height = None;
-            segments.extend(
-                Renderable::render(&panel, console, &panel_options)
-                    .into_iter()
-                    .map(Segment::into_owned),
-            );
+            if rows
+                .append(
+                    Renderable::render(&panel, console, &panel_options)
+                        .into_iter()
+                        .map(Segment::into_owned)
+                        .collect(),
+                )
+                .is_break()
+            {
+                return rows.segments;
+            }
         }
 
-        segments.extend(wrap_diagnostic_line(
-            vec![
+        if rows
+            .push_line(vec![
                 Segment::new(
                     format!("{}: ", self.exception_type),
                     Style::parse("bold bright_red").ok(),
                 ),
                 Segment::new(self.exception_message.clone(), None),
-            ],
-            console,
-            width,
-        ));
+            ])
+            .is_break()
+        {
+            return rows.segments;
+        }
         for source in &self.sources {
-            segments.extend(wrap_diagnostic_line(
-                vec![
+            if rows
+                .push_line(vec![
                     Segment::new("Caused by: ", Style::parse("bold").ok()),
                     Segment::new(source.clone(), None),
-                ],
-                console,
-                width,
-            ));
+                ])
+                .is_break()
+            {
+                return rows.segments;
+            }
         }
         if let Some(end) = self.source_chain_end {
             let message = match end {
@@ -964,28 +1054,10 @@ impl Renderable for Traceback {
                     format!("[error source chain truncated after {MAX_ERROR_SOURCES} sources]")
                 }
             };
-            segments.extend(wrap_diagnostic_line(
-                vec![Segment::new(message, Style::parse("dim").ok())],
-                console,
-                width,
-            ));
+            let _ = rows.push_line(vec![Segment::new(message, Style::parse("dim").ok())]);
         }
 
-        if let Some(height) = height {
-            let mut lines = split_lines(segments.into_iter());
-            if lines.last().is_some_and(Vec::is_empty) {
-                lines.pop();
-            }
-            return lines
-                .into_iter()
-                .take(height)
-                .flat_map(|mut line| {
-                    line.push(Segment::line());
-                    line
-                })
-                .collect();
-        }
-        segments
+        rows.segments
     }
 }
 
@@ -1355,6 +1427,72 @@ mod tests {
     }
 
     #[test]
+    fn viewport_stops_source_lookup_as_soon_as_a_frame_fills_it() {
+        let report = Traceback::new(
+            vec![
+                TracebackFrame::new("first", 1),
+                TracebackFrame::new("hidden", 2),
+            ],
+            "Error",
+            "failed",
+        );
+        let console = Console::new();
+        let mut rows = DiagnosticRows::new(&console, 40, 1);
+        let result = report.write_frames(&mut rows, |_| panic!("offscreen source read"));
+        assert!(result.is_break());
+        assert_eq!(
+            rows.segments
+                .iter()
+                .map(|s| s.text.as_ref())
+                .collect::<String>(),
+            "in first:1\n"
+        );
+
+        let mut rows = DiagnosticRows::new(&console, 40, 2);
+        let mut reads = Vec::new();
+        let result = report.write_frames(&mut rows, |frame| {
+            reads.push(frame.name.as_str());
+            Some((Cow::Borrowed("code"), 1))
+        });
+        assert!(result.is_break());
+        assert_eq!(reads, ["first"]);
+    }
+
+    #[test]
+    fn bounded_tracebacks_match_the_styled_scrolling_prefix() {
+        let source = (90..=102)
+            .map(|line| format!("call_界({line});"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut report = Traceback::from_error(&ContextError {
+            message: "outer context",
+            source: Box::new(std::io::Error::other("root cause")),
+        })
+        .extra_lines(5)
+        .show_locals(true);
+        report.push_frame(
+            TracebackFrame::new("long_function_name", 98)
+                .filename("embedded.rs")
+                .source_context(source, 90)
+                .locals(vec![("wide".to_owned(), "a\tb\nc".to_owned())]),
+        );
+        report.push_frame(TracebackFrame::new("last", 2));
+        let report = report.title("First title row\nsecond title row");
+        let console = Console::builder().width(80).tab_size(4).build();
+        for width in [1, 2, 5, 11, 24, 80] {
+            let options = console.options().update_width(width);
+            let mut full = split_lines(report.render(&console, &options).into_iter());
+            full.pop(); // The final line terminator ends the preceding row.
+            for height in 0..=full.len() + 1 {
+                let visible = report.render(&console, &options.update_dimensions(width, height));
+                let mut lines = split_lines(visible.into_iter());
+                lines.pop();
+                assert_eq!(lines, full[..height.min(full.len())], "{width} x {height}");
+            }
+        }
+    }
+
+    #[test]
     fn diagnostic_height_limits_clip_only_when_explicitly_requested() {
         let error = ContextError {
             message: "outer context",
@@ -1440,7 +1578,10 @@ mod tests {
             .source_context("let x = r#\"open\n  still inside\n\"#; 42;", 51);
         let report =
             Traceback::new(vec![frame], "Error", "message").source_theme("python-rich-default");
-        let rows = report.frame_lines();
+        let console = Console::new();
+        let mut output = DiagnosticRows::new(&console, 80, usize::MAX);
+        let _ = report.write_frames(&mut output, Traceback::get_frame_source);
+        let rows = split_lines(output.segments.into_iter());
         let row = rows
             .iter()
             .find(|row| row.iter().any(|s| s.text.contains("still inside")))
