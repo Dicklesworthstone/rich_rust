@@ -222,6 +222,30 @@ console.print_renderable(&columns);
 The existing `with_renderable` constructor continues to accept children without a
 measurement; use the measured variant when fitting an expanding child.
 
+Domain objects can implement `RichCast` to return a reusable presentation. Resolve
+the cast once with `rich_cast(&value)`, then place the owned result in any container
+or Live display. `RichCastOutput::measurable` retains the child's natural width:
+
+```rust
+use rich_rust::prelude::*;
+
+struct BuildReport;
+impl RichCast for BuildReport {
+    fn rich_cast(&self) -> RichCastOutput {
+        RichCastOutput::measurable(Text::new("Build complete"))
+    }
+}
+
+let report = rich_cast(&BuildReport);
+let panel = Panel::default().expand(false).with_measurable(report);
+Console::new().print_renderable(&panel);
+```
+
+Rendering or measuring the resolved result does not run the casting hook again.
+String results follow the active Console's markup, theme and highlighting policy.
+Unmeasured results reserve the available width without speculative rendering;
+`RichRenderable` combines the rendering and measurement traits for erased values.
+
 ### 4. Automatic Terminal Detection
 
 rich_rust detects terminal capabilities at runtime:

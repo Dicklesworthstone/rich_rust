@@ -31,6 +31,13 @@ ownership and trait composition: borrowed or erased Box/Rc/Arc contents, natural
 measurement, scoped themes, and worker updates to a shared Layout inside Live.
 They do not add Python fixtures or claim new Python output parity.
 
+The `resolved_rich_casts` cases in the same file verify reusable resolved domain
+presentations: active markup/themes/highlighters, preserved measurements in
+Panel/Table/Group composition, borrowed segments, print options, direct rendering
+after a cast-cycle break, and owned Live use. An inline protocol regression checks
+that unknown measurements do not render the child. These extend Rust composition
+without altering the existing `protocol/rich_cast` fixture.
+
 Four bounded Text regressions in `tests/e2e_text.rs` compare explicit-height output
 with styled prefixes of full renders and check extreme hidden/visible tab stops,
 long paragraphs, later words, Unicode, overlapping spans, hyperlinks and full

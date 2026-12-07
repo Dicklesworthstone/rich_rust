@@ -602,6 +602,255 @@ fn e2e_styled_text_ansi_roundtrip() {
     tracing::info!("E2E styled text ANSI roundtrip test PASSED");
 }
 
+mod resolved_rich_casts {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rich_rust::r#box::ASCII;
+    use rich_rust::measure::{Measurement, RichMeasure};
+    use rich_rust::prelude::*;
+    use rich_rust::renderables::{Group, Renderable};
+
+    fn plain(segments: &[Segment<'_>]) -> String {
+        segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect()
+    }
+
+    struct MeasuredContent {
+        text: String,
+        renders: Arc<AtomicUsize>,
+    }
+
+    impl Renderable for MeasuredContent {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            self.renders.fetch_add(1, Ordering::Relaxed);
+            vec![Segment::new(
+                self.text.as_str(),
+                Some(Style::new().bold().link("https://example.org/cast")),
+            )]
+        }
+    }
+
+    impl RichMeasure for MeasuredContent {
+        fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+            Measurement::exact(3)
+        }
+    }
+
+    struct Document {
+        casts: Arc<AtomicUsize>,
+        content: Arc<dyn RichRenderable + Send + Sync>,
+    }
+
+    impl RichCast for Document {
+        fn rich_cast(&self) -> RichCastOutput {
+            self.casts.fetch_add(1, Ordering::Relaxed);
+            RichCastOutput::measurable(Arc::clone(&self.content))
+        }
+    }
+
+    #[test]
+    fn measured_snapshots_compose_without_recasting_or_speculative_rendering() {
+        let console = Console::builder().width(20).highlight(false).build();
+        let casts = Arc::new(AtomicUsize::new(0));
+        let renders = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(MeasuredContent {
+            text: String::from("界x"),
+            renders: Arc::clone(&renders),
+        });
+        let document = Document {
+            casts: Arc::clone(&casts),
+            content: source.clone(),
+        };
+        let resolved = rich_cast(&document);
+        assert_eq!(casts.load(Ordering::Relaxed), 1);
+        assert_eq!(console.measure(&resolved, None), Measurement::exact(3));
+        assert_eq!(renders.load(Ordering::Relaxed), 0);
+        let segments = resolved.render(&console, &console.options());
+        assert!(matches!(segments[0].text, Cow::Borrowed(_)));
+        assert_eq!(segments[0].text.as_ptr(), source.text.as_ptr());
+        drop(segments);
+
+        let table = Table::grid().with_row_cells([TableEntry::measurable(resolved)]);
+        let panel = Panel::default()
+            .box_style(&ASCII)
+            .padding(0)
+            .expand(false)
+            .with_measurable(table);
+        let report = Group::new()
+            .push_measurable(panel)
+            .push_measurable(Text::new("end"));
+        assert_eq!(console.measure(&report, None), Measurement::exact(5));
+        assert_eq!(renders.load(Ordering::Relaxed), 1);
+        for width in [20, 5, 20] {
+            let segments = report.render(&console, &console.options().update_width(width));
+            assert_eq!(plain(&segments), "+---+\n|界x|\n+---+\nend");
+            let linked = segments
+                .iter()
+                .find(|segment| segment.text == "界x")
+                .unwrap();
+            let style = linked.style.as_ref().unwrap();
+            assert!(style.attributes.contains(Attributes::BOLD));
+            assert_eq!(style.link.as_deref(), Some("https://example.org/cast"));
+        }
+        assert_eq!(renders.load(Ordering::Relaxed), 4);
+        assert_eq!(casts.load(Ordering::Relaxed), 1);
+    }
+
+    struct CountHighlight(Arc<AtomicUsize>);
+
+    impl Highlighter for CountHighlight {
+        fn highlight(&self, _: &Console, text: &mut Text) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            text.stylize_all(Style::new().underline());
+        }
+    }
+
+    struct StringCast(&'static str);
+
+    impl RichCast for StringCast {
+        fn rich_cast(&self) -> RichCastOutput {
+            self.0.into()
+        }
+    }
+
+    #[test]
+    fn resolved_markup_uses_current_theme_and_highlighter_only_when_rendered() {
+        let highlights = Arc::new(AtomicUsize::new(0));
+        let console = Console::builder()
+            .width(80)
+            .highlighter(CountHighlight(Arc::clone(&highlights)))
+            .build();
+        let resolved = rich_cast(&StringCast(
+            "[accent][link=https://example.org/cast]界x[/][/]",
+        ));
+        for definition in ["bold red", "italic green"] {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions([("accent", definition)], true).unwrap(),
+                true,
+            );
+            let panel = Panel::default()
+                .box_style(&ASCII)
+                .padding(0)
+                .expand(false)
+                .with_measurable(&resolved);
+            let before = highlights.load(Ordering::Relaxed);
+            assert_eq!(console.measure(&panel, None), Measurement::exact(5));
+            assert_eq!(highlights.load(Ordering::Relaxed), before);
+            let segments = panel.render(&console, &console.options());
+            assert_eq!(plain(&segments), "+---+\n|界x|\n+---+\n");
+            let style = segments
+                .iter()
+                .find(|segment| segment.text == "界x")
+                .unwrap()
+                .style
+                .as_ref()
+                .unwrap();
+            let expected = Style::parse(definition).unwrap();
+            assert_eq!(style.color, expected.color);
+            assert!(style.attributes.contains(expected.attributes));
+            assert!(style.attributes.contains(Attributes::UNDERLINE));
+            assert_eq!(style.link.as_deref(), Some("https://example.org/cast"));
+            assert_eq!(highlights.load(Ordering::Relaxed), before + 1);
+        }
+        let mut literal_options = console.options();
+        literal_options.markup = Some(false);
+        literal_options.highlight = Some(false);
+        let segments = resolved.render(&console, &literal_options);
+        assert_eq!(
+            plain(&segments),
+            "[accent][link=https://example.org/cast]界x[/][/]"
+        );
+        assert_eq!(highlights.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn cast_printing_retains_string_and_block_print_options() {
+        struct MeasuredCast;
+        impl RichCast for MeasuredCast {
+            fn rich_cast(&self) -> RichCastOutput {
+                RichCastOutput::measurable(Text::new("x"))
+            }
+        }
+        let highlights = Arc::new(AtomicUsize::new(0));
+        let console = Console::builder().width(40).highlight(false).build();
+        let options = PrintOptions::new()
+            .with_width(3)
+            .with_end("!")
+            .with_crop(false)
+            .with_highlight(true)
+            .with_highlighter(CountHighlight(Arc::clone(&highlights)));
+        let segments = console.capture_segments(|console| {
+            console.print_cast_with_options(&StringCast("one two"), &options);
+        });
+        assert_eq!(plain(&segments), "one\ntwo!");
+        assert_eq!(highlights.load(Ordering::Relaxed), 1);
+        assert!(segments.iter().any(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.attributes.contains(Attributes::UNDERLINE))
+        }));
+
+        let options = PrintOptions::new()
+            .with_width(5)
+            .with_justify(JustifyMethod::Right)
+            .with_style(Style::new().italic())
+            .with_end("!");
+        let segments = console.capture_segments(|console| {
+            console.print_cast_with_options(&MeasuredCast, &options);
+        });
+        // A block keeps its own terminator, just like PrintItem::Renderable.
+        assert_eq!(plain(&segments), "    x");
+        assert!(segments.iter().all(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.attributes.contains(Attributes::ITALIC))
+        }));
+    }
+
+    #[test]
+    fn cycle_break_results_render_directly_and_can_be_owned_by_live() {
+        struct Loop(Arc<AtomicUsize>);
+        impl RichCast for Loop {
+            fn rich_cast(&self) -> RichCastOutput {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                RichCastOutput::Castable(Box::new(Self(Arc::clone(&self.0))))
+            }
+        }
+        impl Renderable for Loop {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                vec![Segment::plain("loop")]
+            }
+        }
+        let casts = Arc::new(AtomicUsize::new(0));
+        let resolved = rich_cast(&Loop(Arc::clone(&casts)));
+        assert_eq!(casts.load(Ordering::Relaxed), 2);
+        let console = Arc::new(
+            Console::builder()
+                .width(12)
+                .force_terminal(false)
+                .record(true)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        assert_eq!(console.measure(&resolved, None), Measurement::new(0, 12));
+        assert_eq!(
+            plain(&resolved.render(&console, &console.options())),
+            "loop"
+        );
+        let live = Live::new(Arc::clone(&console)).renderable(resolved);
+        live.start(true).unwrap();
+        live.stop().unwrap();
+        assert_eq!(console.export_recorded_text(false, false), "loop");
+        assert_eq!(casts.load(Ordering::Relaxed), 2);
+    }
+}
+
 mod smart_pointer_renderables {
     use std::borrow::Cow;
     use std::rc::Rc;

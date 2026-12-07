@@ -214,7 +214,7 @@ pub mod prelude {
     #[cfg(feature = "tracing")]
     pub use crate::logging::RichTracingLayer;
     pub use crate::measure::Measurement;
-    pub use crate::protocol::{RichCast, RichCastOutput, rich_cast};
+    pub use crate::protocol::{RichCast, RichCastOutput, RichRenderable, rich_cast};
     pub use crate::renderables::{
         Align, AlignLines, AlignMethod, BarColumn, BarStyle, Cell, Column, Columns,
         ConfiguredColumn, Constrain, Control, DescriptionColumn, DownloadColumn, Emoji,

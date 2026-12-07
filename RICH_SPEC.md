@@ -5505,6 +5505,9 @@ trait RichMeasure {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement;
 }
 
+/// Both protocols retained by dynamically selected measured content.
+trait RichRenderable: Renderable + RichMeasure {}
+
 /// Casting trait (equivalent to Python Rich `__rich__`).
 trait RichCast {
     fn rich_cast(&self) -> RichCastOutput;
@@ -5513,6 +5516,16 @@ trait RichCast {
 /// Helper that mirrors Python Rich `rich.protocol.rich_cast` recursion.
 fn rich_cast(value: &dyn RichCast) -> RichCastOutput;
 ```
+
+`RichCastOutput` is an owned, reusable renderable and measurement snapshot of
+the casting chain. `rich_cast` retains its type-cycle breaker; a remaining
+Castable result renders directly without restarting the chain. String results
+use the active Console/options, including markup, theme and highlighting.
+`RichCastOutput::measurable` preserves both protocols through an owned erased
+child; unmeasured results return conservative `(0, max_width)` bounds without
+rendering. Repeated container measurement and drawing do not invoke the original
+cast again. Direct `Console::print_cast` retains its string PrintOptions behavior,
+including custom highlighters, styles and terminators.
 
 ---
 

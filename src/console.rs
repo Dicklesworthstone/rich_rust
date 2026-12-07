@@ -1463,11 +1463,8 @@ impl Console {
     ) -> Vec<Segment<'static>> {
         match crate::protocol::rich_cast(value) {
             RichCastOutput::Str(text) => self.render_str_segments(&text, options),
-            RichCastOutput::Renderable(renderable) => {
-                self.render_items_segments(&[PrintItem::Renderable(renderable.as_ref())], options)
-            }
-            RichCastOutput::Castable(renderable) => {
-                self.render_items_segments(&[PrintItem::Renderable(renderable.as_ref())], options)
+            renderable => {
+                self.render_items_segments(&[PrintItem::Renderable(&renderable)], options)
             }
         }
     }

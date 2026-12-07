@@ -45,6 +45,14 @@ segments, one callback per operation, nested measured reports, scoped themes,
 and worker updates to a shared Layout owned by Live. These specify Rust
 ownership and composition behavior without changing Python fixtures.
 
+Resolved `RichCastOutput` values implement Renderable and RichMeasure, so domain
+presentations can be reused in Panels, Tables, Groups, Columns and Live.
+`RichCastOutput::measurable` retains an erased child's natural width through the
+combined RichRenderable trait. Unmeasured outputs reserve available width without
+rendering; resolved snapshots do not repeat casting. Four public
+`resolved_rich_casts` regressions cover scoped string behavior, measured composition,
+borrowed segments, print options, cycle-break results and Live ownership.
+
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Console | Console print/render pipeline | Implemented | `src/console.rs` | `print_items` joins adjacent strings and styled Text before wrapping, forwards per-call layout options to block renderables, and runs output hooks once per call. String and prepared Text printing share width-aware rendering. Default wrapping, narrower per-print widths, tab settings, terminators, soft-wrap overrides, final cropping, and hooks/capture have regression cases in `tests/e2e_text.rs` and inline Console tests. |
