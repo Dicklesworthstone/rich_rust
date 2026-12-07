@@ -4368,3 +4368,54 @@ fn active_live_frames_ignore_one_final_terminator_and_preserve_blank_rows() {
         live.stop().unwrap();
     }
 }
+
+#[test]
+fn nested_live_children_share_group_row_boundaries_without_hiding_visible_rows() {
+    use rich_rust::renderables::{Group, Renderable};
+
+    struct Raw(&'static str);
+    impl Renderable for Raw {
+        fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+            vec![
+                Segment::plain(self.0),
+                Segment::control(vec![ControlCode::new(ControlType::Bell)]),
+            ]
+        }
+    }
+
+    for (first, second, height, expected) in [
+        ("", "leaf", 1, "\x07leaf\x07"),
+        ("root", "", 1, "root\x07\x07"),
+        ("one", "two", 2, "one\x07\ntwo\x07"),
+        ("one\n", "two\n", 2, "one\n\x07two\x07"),
+        ("one\n\n", "two", 3, "one\n\n\x07two\x07"),
+    ] {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(true)
+            .width(10)
+            .height(height)
+            .no_color()
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let grouped = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Group::new().push(Raw(first)).push(Raw(second)));
+        grouped.start(false).unwrap();
+        buffer.clear();
+        grouped.refresh().unwrap();
+        let reference = buffer.contents();
+        assert_eq!(reference, expected);
+        grouped.stop().unwrap();
+
+        let parent = Live::with_options(console.clone(), lifecycle_options()).renderable(Raw(first));
+        let child = Live::with_options(console, lifecycle_options()).renderable(Raw(second));
+        parent.start(false).unwrap();
+        child.start(false).unwrap();
+        buffer.clear();
+        parent.refresh().unwrap();
+        assert_eq!(buffer.contents(), reference);
+        child.stop().unwrap();
+        parent.stop().unwrap();
+    }
+}

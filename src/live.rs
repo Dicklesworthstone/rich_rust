@@ -930,10 +930,19 @@ impl LiveInner {
         options: &ConsoleOptions,
     ) -> Vec<Segment<'static>> {
         let mut output = Vec::new();
-        for (idx, live) in lives.iter().enumerate() {
+        let mut needs_separator = false;
+        for live in lives {
             let segments = live.current_renderable(console, options);
-            if idx > 0 && !segments.is_empty() {
-                output.push(Segment::line());
+            // Like Group, join only unterminated visible children. A control
+            // may follow the final newline, or occupy a whole child on its own.
+            if let Some(last) = segments
+                .iter()
+                .rfind(|segment| !segment.is_control() && !segment.text.is_empty())
+            {
+                if needs_separator {
+                    output.push(Segment::line());
+                }
+                needs_separator = !last.text.ends_with('\n');
             }
             output.extend(segments);
         }
