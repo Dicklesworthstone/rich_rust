@@ -38,9 +38,9 @@ pub enum OverflowMethod {
     /// Fold onto next line (default).
     #[default]
     Fold,
-    /// Crop at boundary.
+    /// Wrap at word boundaries and crop words that exceed the line width.
     Crop,
-    /// Show "..." at truncation point.
+    /// Wrap at word boundaries and show "..." when a word must be truncated.
     Ellipsis,
     /// No overflow handling.
     Ignore,
@@ -1289,14 +1289,13 @@ impl Text {
             return line.fold_literal_line(width);
         }
         let mut result = Vec::new();
-        let chars: Vec<char> = line.plain.chars().collect();
-
-        if chars.is_empty() {
+        if line.is_empty() {
             return vec![Self::new("")];
         }
 
         match line.overflow {
             OverflowMethod::Fold => {
+                let chars: Vec<_> = line.plain.chars().collect();
                 // Wrap at word boundaries when possible
                 let mut ranges = Vec::new();
                 let mut current_line_start = 0;
@@ -1363,17 +1362,8 @@ impl Text {
                 }
                 result = line.slice_rows(ranges);
             }
-            OverflowMethod::Crop => {
-                result.push(line.slice(0, self.char_pos_for_width(line, width)));
-            }
-            OverflowMethod::Ellipsis => {
-                if width >= 3 {
-                    let mut truncated = line.slice(0, self.char_pos_for_width(line, width - 3));
-                    truncated.append("...");
-                    result.push(truncated);
-                } else {
-                    result.push(line.slice(0, self.char_pos_for_width(line, width)));
-                }
+            OverflowMethod::Crop | OverflowMethod::Ellipsis => {
+                return line.wrap_without_folding_words(width);
             }
             OverflowMethod::Ignore => {
                 result.push(line.clone());
@@ -1387,17 +1377,36 @@ impl Text {
         result
     }
 
-    /// Find character position for a target cell width.
-    fn char_pos_for_width(&self, text: &Text, target_width: usize) -> usize {
-        let mut width = 0;
-        for (i, c) in text.plain.chars().enumerate() {
-            let char_width = crate::cells::get_character_cell_size(c);
-            if width + char_width > target_width {
-                return i;
+    /// Keep an oversized word on its own row. Its hidden suffix must not
+    /// consume the following words, even when both occur on one logical line.
+    fn wrap_without_folding_words(&self, width: usize) -> Vec<Self> {
+        static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\s*\S+\s*").expect("valid word pattern")
+        });
+        let mut breaks = Vec::new();
+        let mut offset = 0;
+        let mut used = 0usize;
+        for token in WORDS.find_iter(&self.plain) {
+            let word = token.as_str();
+            // Trailing whitespace is kept if possible, but never forces its
+            // own row or causes an ellipsis after an otherwise complete word.
+            if offset > 0 && cell_len(word.trim_end()) > width.saturating_sub(used) {
+                breaks.push(offset);
+                used = 0;
             }
-            width += char_width;
+            used = used.saturating_add(cell_len(word));
+            offset += word.chars().count();
         }
-        text.length
+        let mut rows = self.divide(&breaks);
+        for row in &mut rows {
+            let overflow = if cell_len(row.plain.trim_end()) <= width {
+                OverflowMethod::Crop
+            } else {
+                self.overflow
+            };
+            row.truncate(width, overflow, false);
+        }
+        rows
     }
 }
 
@@ -2373,22 +2382,42 @@ mod tests {
     }
 
     #[test]
-    fn test_wrap_overflow_crop() {
-        let mut text = Text::new("hello world this is too long");
-        text.overflow = OverflowMethod::Crop;
-        let lines = text.wrap(10);
-        // Should crop, not wrap
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].cell_len() <= 10);
-    }
-
-    #[test]
-    fn test_wrap_overflow_ellipsis() {
-        let mut text = Text::new("hello world this is too long");
-        text.overflow = OverflowMethod::Ellipsis;
-        let lines = text.wrap(10);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].plain().ends_with("..."));
+    fn crop_and_ellipsis_wrap_fitting_words_and_keep_later_words() {
+        for overflow in [OverflowMethod::Crop, OverflowMethod::Ellipsis] {
+            for (source, width, expected) in [
+                (
+                    "hello world this is too long",
+                    10,
+                    vec!["hello ", "world this", "is too ", "long"],
+                ),
+                ("a       bc", 5, vec!["a    ", "bc"]),
+                ("     ", 3, vec!["   "]),
+                ("one\n\n界界 z", 4, vec!["one", "", "界界", "z"]),
+                ("ab e\u{301} cd", 4, vec!["ab e\u{301}", "cd"]),
+            ] {
+                let mut text = Text::new(source);
+                text.overflow = overflow;
+                let rows = text.wrap(width);
+                assert_eq!(rows.iter().map(Text::plain).collect::<Vec<_>>(), expected);
+            }
+            let mut text = Text::new("one abcdefghijkl two");
+            text.overflow = overflow;
+            text.stylize(17, 20, Style::new().bold().link("https://example.com"));
+            let rows = text.wrap(5);
+            let middle = if overflow == OverflowMethod::Crop {
+                "abcde"
+            } else {
+                "ab..."
+            };
+            assert_eq!(
+                rows.iter().map(Text::plain).collect::<Vec<_>>(),
+                ["one ", middle, "two"]
+            );
+            assert_eq!(
+                rows[2].spans()[0],
+                Span::new(0, 3, text.spans()[0].style.clone())
+            );
+        }
     }
 
     #[test]

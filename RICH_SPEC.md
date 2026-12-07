@@ -972,13 +972,10 @@ fn wrap(
                 OverflowMethod::Fold => {
                     lines.extend(wrap_fold(&line, width));
                 }
-                OverflowMethod::Crop => {
-                    lines.push(line.slice(0, width));
-                }
-                OverflowMethod::Ellipsis => {
-                    let mut truncated = line.slice(0, width.saturating_sub(1));
-                    truncated.append("...");
-                    lines.push(truncated);
+                OverflowMethod::Crop | OverflowMethod::Ellipsis => {
+                    // Keep fitting words and move each oversized word onto
+                    // its own row before applying the overflow policy.
+                    lines.extend(line.wrap_without_folding_words(width));
                 }
                 OverflowMethod::Ignore => {
                     lines.push(line);

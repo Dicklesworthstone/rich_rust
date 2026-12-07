@@ -766,51 +766,29 @@ fn e2e_wrap_mixed_width() {
 // =============================================================================
 
 #[test]
-fn e2e_overflow_crop() {
-    init_test_logging();
-    tracing::info!("Starting E2E overflow crop test");
+fn e2e_overflow_wraps_prose_around_an_oversized_word() {
+    let console = Console::builder().width(6).highlight(false).build();
+    for (overflow, expected) in [
+        (OverflowMethod::Crop, "Hello \nabcdef\nWorld!\n"),
+        (OverflowMethod::Ellipsis, "Hello \nabc...\nWorld!\n"),
+    ] {
+        let options = PrintOptions::new().with_overflow(overflow);
+        assert_eq!(
+            console.export_text_with_options("Hello abcdefghi World!", &options),
+            expected
+        );
 
-    let mut text = Text::new("Hello World");
-    text.overflow = OverflowMethod::Crop;
-
-    let lines = text.wrap(5);
-
-    tracing::debug!(
-        line_count = lines.len(),
-        first = %lines.first().map(|l| l.plain()).unwrap_or_default(),
-        "Cropped text"
-    );
-
-    // Crop should truncate to fit width
-    assert_eq!(lines.len(), 1, "Crop should produce single line");
-    assert!(lines[0].cell_len() <= 5, "Should be cropped to width 5");
-
-    tracing::info!("E2E overflow crop test PASSED");
-}
-
-#[test]
-fn e2e_overflow_ellipsis() {
-    init_test_logging();
-    tracing::info!("Starting E2E overflow ellipsis test");
-
-    let mut text = Text::new("Hello World");
-    text.overflow = OverflowMethod::Ellipsis;
-
-    let lines = text.wrap(8);
-
-    tracing::debug!(
-        line_count = lines.len(),
-        first = %lines.first().map(|l| l.plain()).unwrap_or_default(),
-        "Ellipsis text"
-    );
-
-    // Ellipsis should end with "..."
-    assert_eq!(lines.len(), 1, "Ellipsis should produce single line");
-    let first_line = lines[0].plain();
-    assert!(first_line.ends_with("..."), "Should end with ellipsis");
-    assert!(lines[0].cell_len() <= 8, "Should fit within width");
-
-    tracing::info!("E2E overflow ellipsis test PASSED");
+        let nowrap = options.with_no_wrap(true);
+        let expected = if overflow == OverflowMethod::Crop {
+            "Hello \n"
+        } else {
+            "Hel...\n"
+        };
+        assert_eq!(
+            console.export_text_with_options("Hello abcdefghi World!", &nowrap),
+            expected
+        );
+    }
 }
 
 #[test]

@@ -356,7 +356,8 @@ width. A per-print width may narrow that allocation. String tabs use the
 console's tab size; prepared `Text` keeps its own formatting, tab size, and
 terminator. `PrintOptions::with_soft_wrap(true)` lets the terminal wrap instead;
 explicit overflow and no-wrap options still take precedence. Capture and exports
-retain the formatted output.
+retain the formatted output. Crop and ellipsis wrap between words. To limit
+each logical line to one row, also select `with_no_wrap(true)`.
 
 Use `print_items` to wrap adjacent strings and prepared text together. A
 renderable such as a panel or table can appear between text runs.

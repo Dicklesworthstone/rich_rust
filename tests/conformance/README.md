@@ -22,6 +22,10 @@ reference cases use [Python Rich 13.9.4, commit `43d3b047`](https://github.com/T
   count for side-by-side placement; `equal_width(true).expand(true)` spacing
   retains the established Rust behavior.
 
+Text overflow cases in `src/text.rs` and `tests/e2e_text.rs` check wrapping
+around oversized words, trailing whitespace, styled continuations and explicit
+no-wrap printing. The ellipsis uses this crate's existing three-dot spelling.
+
 Layout runtime-mutation regressions in `src/renderables/layout.rs` exercise named
 panes, hide/show reflow, fixed/flexible sizing, minimums, ratios, nested subtrees,
 styles, links, and skipped hidden callbacks. These specify the public Rust API;
