@@ -26,6 +26,14 @@ Text overflow cases in `src/text.rs` and `tests/e2e_text.rs` check wrapping
 around oversized words, trailing whitespace, styled continuations and explicit
 no-wrap printing. The ellipsis uses this crate's existing three-dot spelling.
 
+Four bounded Text regressions in `tests/e2e_text.rs` compare explicit-height output
+with styled prefixes of full renders and check extreme hidden/visible tab stops,
+long paragraphs, later words, Unicode, overlapping spans, hyperlinks and full
+justification. Folding retains visible rows plus lookahead; whole-word Crop and
+Ellipsis may scan a complete visible or lookahead word while keeping its needed
+prefix. Ignore preserves complete visible logical lines. These are public Rust
+rendering regressions; the Python fixture corpus and expectations are unchanged.
+
 Layout runtime-mutation regressions in `src/renderables/layout.rs` exercise named
 panes, hide/show reflow, fixed/flexible sizing, minimums, ratios, nested subtrees,
 styles, links, and skipped hidden callbacks. These specify the public Rust API;

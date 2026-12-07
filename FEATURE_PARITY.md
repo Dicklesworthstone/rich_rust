@@ -84,6 +84,17 @@ words, multiple spaces, CJK and combining marks. Public `tests/e2e_text.rs`
 regressions also cover expanded tabs, explicit blank lines, repeated resizing,
 hyperlinks and style overrides under a two-row height limit.
 
+With an explicit finite height, Text's `Renderable` path expands tabs lazily and
+materializes only visible folded rows plus required lookahead. Crop and ellipsis
+preserve whole-word wrapping and later words after oversized tokens; they may
+scan a complete visible or lookahead word while retaining only its needed prefix.
+`Ignore` retains the full visible logical line. A viewport's `max_height` alone
+does not clip scrolling output, and public `Text::wrap` remains unchanged.
+Four public regressions in `tests/e2e_text.rs` compare styled prefixes across
+overflow/justification modes and cover extreme tab stops, long paragraphs,
+Unicode, overlapping spans and hyperlinks. These establish Rust rendering
+behavior without changing Python fixtures.
+
 | Renderable | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Table | Auto-sizing tables and borderless grids | Implemented | `src/renderables/table.rs` | Grid and row tests cover implicit columns, ragged rows, styled cells, collapsed gutters, expansion, multiline alignment, and no-wrap overflow. Nested renderables receive the column width and the active console. Infeasible fixed/minimum widths and padding are bounded before rendering. `RichMeasure` and `TableEntry::measurable` retain natural widths without speculative child rendering, including fitting Panel/Group/Columns composition. Expanded or explicitly sized tables allocate the whole positive-ratio budget, reserving nonratio columns and feasible explicit floors. Minimum-width-only expansion remains content weighted; zero-ratio columns retain Rust's content-sized behavior. All 73 Table unit tests, 107 table E2E tests, 71 width-algorithm tests, and 51 unchanged Python fixtures pass. |

@@ -511,6 +511,14 @@ Spaces discarded at a line break do not reduce the width of the next line.
 This also applies to expanded tabs, so following words and styled Unicode text
 can use the full available width inside bounded layouts.
 
+When `Text` receives an explicit finite height through `Renderable`, folding
+builds only the visible rows and required lookahead. Hidden tabs are not expanded
+into strings, including very large tab stops; visible spans, links, paragraph
+boundaries and justification are preserved. Crop and ellipsis retain whole-word
+wrapping and may scan a complete visible or lookahead word, keeping only its
+needed prefix. `Ignore` retains each complete visible logical line. Ordinary
+scrolling output and the public `Text::wrap` method retain their full output.
+
 ### Themes (Named Styles)
 
 Python Rich defines many named styles (e.g. `rule.line`, `table.header`). `rich_rust`

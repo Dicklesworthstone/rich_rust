@@ -165,6 +165,363 @@ pub struct Text {
     pub tab_size: usize,
 }
 
+/// Expand tabs on demand while retaining the original character coordinates.
+/// A tab's remaining spaces may be discarded together after a word-wrap break.
+struct RenderCharacters<'a> {
+    remaining: &'a str,
+    source_index: usize,
+    tab_size: usize,
+    column: usize,
+    tab_remaining: usize,
+    tab_index: usize,
+}
+
+impl<'a> RenderCharacters<'a> {
+    fn new(text: &'a Text) -> Self {
+        Self {
+            remaining: &text.plain,
+            source_index: 0,
+            tab_size: text.tab_size,
+            column: 0,
+            tab_remaining: 0,
+            tab_index: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        if self.tab_remaining > 0 {
+            Some(' ')
+        } else {
+            self.remaining.chars().next().map(|ch| {
+                if ch == '\t' && self.tab_size > 0 {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+        }
+    }
+
+    fn next(&mut self) -> Option<(char, usize)> {
+        if self.tab_remaining > 0 {
+            self.tab_remaining -= 1;
+            return Some((' ', self.tab_index));
+        }
+        let ch = self.remaining.chars().next()?;
+        self.remaining = &self.remaining[ch.len_utf8()..];
+        let index = self.source_index;
+        self.source_index += 1;
+        if ch == '\t' && self.tab_size > 0 {
+            let spaces = self.tab_size - self.column % self.tab_size;
+            self.column = self.column.saturating_add(spaces);
+            self.tab_remaining = spaces - 1;
+            self.tab_index = index;
+            Some((' ', index))
+        } else {
+            self.column = if ch == '\n' {
+                0
+            } else {
+                self.column
+                    .saturating_add(crate::cells::get_character_cell_size(ch))
+            };
+            Some((ch, index))
+        }
+    }
+
+    fn skip_break_whitespace(&mut self) {
+        self.tab_remaining = 0;
+        while self
+            .peek()
+            .is_some_and(|ch| ch != '\n' && ch.is_whitespace())
+        {
+            self.next();
+            self.tab_remaining = 0;
+        }
+    }
+
+    /// Skip a cropped line without expanding its hidden tabs. Returns whether
+    /// a newline introduced another logical line, including a trailing blank.
+    fn skip_line(&mut self) -> bool {
+        self.tab_remaining = 0;
+        let Some(end) = self.remaining.find('\n') else {
+            self.remaining = "";
+            return false;
+        };
+        self.source_index += self.remaining[..=end].chars().count();
+        self.remaining = &self.remaining[end + 1..];
+        self.column = 0;
+        true
+    }
+
+    /// A tab is a single run even when its stop is far beyond the viewport.
+    fn next_run(&mut self) -> Option<(char, usize, usize)> {
+        let (ch, index) = self.next()?;
+        let count = 1 + std::mem::take(&mut self.tab_remaining);
+        Some((ch, index, count))
+    }
+}
+
+/// One whole word and its surrounding whitespace, retaining only the prefix
+/// needed for cropping. Width accounting still includes discarded characters.
+struct RenderWord {
+    characters: Vec<(char, usize)>,
+    width: usize,
+    significant_width: usize,
+    has_word: bool,
+}
+
+impl RenderWord {
+    fn next(characters: &mut RenderCharacters<'_>, width: usize) -> Option<Self> {
+        characters.peek().filter(|&ch| ch != '\n')?;
+        let mut word = Self {
+            characters: Vec::new(),
+            width: 0,
+            significant_width: 0,
+            has_word: false,
+        };
+        let mut trailing_space = false;
+        while let Some(ch) = characters.peek().filter(|&ch| ch != '\n') {
+            if trailing_space && !ch.is_whitespace() {
+                break;
+            }
+            let (ch, source, count) = characters.next_run().expect("peeked character");
+            let size = crate::cells::get_character_cell_size(ch);
+            let keep = if word.width > width {
+                0
+            } else {
+                (width - word.width)
+                    .checked_div(size)
+                    .map_or(count, |fitting| count.min(fitting.saturating_add(1)))
+            };
+            word.characters
+                .extend(std::iter::repeat_n((ch, source), keep));
+            word.width = word.width.saturating_add(size.saturating_mul(count));
+            if ch.is_whitespace() {
+                trailing_space = word.has_word;
+            } else {
+                word.has_word = true;
+                word.significant_width = word.width;
+            }
+        }
+        Some(word)
+    }
+}
+
+/// Produce only the rows requested by an explicit viewport. Buffered characters
+/// belong to the current visual row; source coordinates survive tabs and folds.
+struct RenderLines<'a> {
+    characters: RenderCharacters<'a>,
+    pending: Vec<(char, usize)>,
+    width: usize,
+    fold: bool,
+    wrap_words: bool,
+    pending_word: Option<RenderWord>,
+    crop_trailing_space: bool,
+    preserve_whitespace: bool,
+    ignore_width: bool,
+    skip_line: bool,
+    finished: bool,
+}
+
+impl<'a> RenderLines<'a> {
+    fn new(text: &'a Text, width: usize, overflow: OverflowMethod, no_wrap: bool) -> Self {
+        Self {
+            characters: RenderCharacters::new(text),
+            pending: Vec::new(),
+            width,
+            fold: !no_wrap && overflow == OverflowMethod::Fold,
+            wrap_words: !no_wrap
+                && matches!(overflow, OverflowMethod::Crop | OverflowMethod::Ellipsis),
+            pending_word: None,
+            crop_trailing_space: false,
+            preserve_whitespace: text.preserve_whitespace,
+            ignore_width: overflow == OverflowMethod::Ignore,
+            skip_line: false,
+            finished: false,
+        }
+    }
+
+    fn finish_paragraph(&mut self) {
+        if self.characters.peek() == Some('\n') {
+            self.characters.next();
+        } else {
+            self.finished = true;
+        }
+    }
+
+    fn take_row(&mut self, end: usize) -> (Vec<(char, usize)>, bool) {
+        let row = self.pending.drain(..end).collect();
+        let final_line =
+            self.pending.is_empty() && matches!(self.characters.peek(), None | Some('\n'));
+        if final_line {
+            self.finish_paragraph();
+        }
+        (row, final_line)
+    }
+
+    fn next_words(&mut self) -> (Vec<(char, usize)>, bool) {
+        let mut used = 0usize;
+        let mut significant_width = 0usize;
+        let mut has_word = false;
+        loop {
+            let Some(word) = self
+                .pending_word
+                .take()
+                .or_else(|| RenderWord::next(&mut self.characters, self.width))
+            else {
+                self.crop_trailing_space = significant_width <= self.width;
+                return self.take_row(self.pending.len());
+            };
+            if has_word && word.significant_width > self.width.saturating_sub(used) {
+                self.pending_word = Some(word);
+                self.crop_trailing_space = significant_width <= self.width;
+                return (std::mem::take(&mut self.pending), false);
+            }
+            let mut retained_width = used;
+            for character @ (ch, _) in word.characters {
+                if retained_width > self.width {
+                    break;
+                }
+                self.pending.push(character);
+                retained_width =
+                    retained_width.saturating_add(crate::cells::get_character_cell_size(ch));
+            }
+            if word.has_word {
+                significant_width = used.saturating_add(word.significant_width);
+            }
+            used = used.saturating_add(word.width);
+            has_word = true;
+        }
+    }
+
+    fn next(&mut self) -> Option<(Vec<(char, usize)>, bool)> {
+        if self.finished {
+            return None;
+        }
+        if self.wrap_words {
+            return Some(self.next_words());
+        }
+        if self.skip_line {
+            self.skip_line = false;
+            if !self.characters.skip_line() {
+                self.finished = true;
+                return None;
+            }
+        }
+        let mut cells: usize = self
+            .pending
+            .iter()
+            .map(|&(ch, _)| crate::cells::get_character_cell_size(ch))
+            .sum();
+        let mut last_space = None;
+        if self.preserve_whitespace {
+            for (index, &(ch, _)) in self.pending.iter().enumerate() {
+                if ch.is_whitespace()
+                    || (crate::cells::get_character_cell_size(ch) == 0
+                        && last_space == Some(index.saturating_sub(1)))
+                {
+                    last_space = Some(index);
+                }
+            }
+        }
+
+        loop {
+            let Some(ch) = self.characters.peek().filter(|&ch| ch != '\n') else {
+                let row = self.take_row(self.pending.len());
+                return Some(row);
+            };
+            let size = crate::cells::get_character_cell_size(ch);
+            let overflows = cells.saturating_add(size) > self.width;
+
+            if !self.fold {
+                self.pending
+                    .push(self.characters.next().expect("peeked character"));
+                cells = cells.saturating_add(size);
+                if overflows && !self.ignore_width {
+                    // Keep the first overflowing character for truncate() to
+                    // distinguish a fitting row from one requiring an ellipsis.
+                    self.skip_line = true;
+                    return Some((std::mem::take(&mut self.pending), true));
+                }
+                continue;
+            }
+
+            if self.preserve_whitespace {
+                if overflows {
+                    if self.pending.is_empty() {
+                        let (_, source) = self.characters.next().expect("peeked character");
+                        self.pending.push((' ', source));
+                        while self.characters.peek().is_some_and(|next| {
+                            next != '\n' && crate::cells::get_character_cell_size(next) == 0
+                        }) {
+                            self.pending
+                                .push(self.characters.next().expect("peeked character"));
+                        }
+                        return Some(self.take_row(self.pending.len()));
+                    }
+                    let end = if ch.is_whitespace() {
+                        self.pending.len()
+                    } else {
+                        last_space.map_or(self.pending.len(), |index| index + 1)
+                    };
+                    return Some(self.take_row(end));
+                }
+                if ch.is_whitespace()
+                    || (size == 0
+                        && self
+                            .pending
+                            .len()
+                            .checked_sub(1)
+                            .is_some_and(|index| last_space == Some(index)))
+                {
+                    last_space = Some(self.pending.len());
+                }
+                self.pending
+                    .push(self.characters.next().expect("peeked character"));
+                cells += size;
+                continue;
+            }
+
+            // Ordinary folding retains its first break-space but discards the
+            // continuation's whitespace, matching Text::wrap_line.
+            if ch.is_whitespace() {
+                last_space = Some(self.pending.len());
+            }
+            if overflows {
+                let end = last_space
+                    .filter(|&index| index > 0 && index < self.pending.len())
+                    .map_or(self.pending.len(), |index| index + 1);
+                let row: Vec<_> = self.pending.drain(..end).collect();
+                if self.pending.is_empty() {
+                    self.characters.skip_break_whitespace();
+                }
+                if !ch.is_whitespace() {
+                    self.pending
+                        .push(self.characters.next().expect("peeked character"));
+                }
+                cells = self
+                    .pending
+                    .iter()
+                    .map(|&(ch, _)| crate::cells::get_character_cell_size(ch))
+                    .sum();
+                last_space = None;
+                if !row.is_empty() {
+                    let final_line = self.pending.is_empty()
+                        && matches!(self.characters.peek(), None | Some('\n'));
+                    if final_line {
+                        self.finish_paragraph();
+                    }
+                    return Some((row, final_line));
+                }
+            } else {
+                self.pending
+                    .push(self.characters.next().expect("peeked character"));
+                cells += size;
+            }
+        }
+    }
+}
+
 /// Options for [`Text::from_ansi_with_options`].
 #[derive(Debug, Clone)]
 pub struct FromAnsiOptions {
@@ -1171,6 +1528,55 @@ impl Text {
         lines
     }
 
+    /// Lay out the visible prefix without expanding hidden tabs, cloning the
+    /// whole source, or materializing all of a long paragraph's wrapped rows.
+    fn wrap_visible(
+        &self,
+        width: usize,
+        height: usize,
+        justify: JustifyMethod,
+        overflow: OverflowMethod,
+        no_wrap: bool,
+    ) -> Vec<Self> {
+        let mut cursor = RenderLines::new(self, width, overflow, no_wrap);
+        let mut rows = Vec::new();
+        for _ in 0..height {
+            let Some((characters, final_line)) = cursor.next() else {
+                break;
+            };
+            let mut row = self.blank_copy();
+            row.justify = justify;
+            row.overflow = overflow;
+            row.no_wrap = no_wrap;
+            row.length = characters.len();
+            row.plain = characters.iter().map(|&(ch, _)| ch).collect();
+            // Tab spaces map to the same source character. Partitioning this
+            // monotonic map preserves overlaps and insertion-order precedence.
+            for span in &self.spans {
+                let start = characters.partition_point(|&(_, index)| index < span.start);
+                let end = characters.partition_point(|&(_, index)| index < span.end);
+                if start < end {
+                    row.spans.push(Span::new(start, end, span.style.clone()));
+                }
+            }
+            if cursor.wrap_words {
+                // Whole-word layout crops insignificant trailing whitespace
+                // before justification, matching wrap_without_folding_words.
+                let row_overflow = if cursor.crop_trailing_space {
+                    OverflowMethod::Crop
+                } else {
+                    overflow
+                };
+                row.truncate(width, row_overflow, false);
+            }
+            if justify == JustifyMethod::Full && !final_line && (cursor.fold || cursor.wrap_words) {
+                row.justify_full(width);
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
     /// Expand inter-word spaces on a nonfinal wrapped line.
     fn justify_full(&mut self, width: usize) {
         let mut ranges = Vec::new();
@@ -1423,25 +1829,29 @@ impl Renderable for Text {
         }
 
         let justify = options.justify.unwrap_or(self.justify);
-        if !self.plain.contains(['\n', '\t'])
-            && self.cell_len() <= width
-            && matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
-        {
-            return self.render("");
-        }
-
-        let mut text = self.clone();
-        text.justify = justify;
-        text.overflow = options.overflow.unwrap_or(self.overflow);
-        text.no_wrap = options.no_wrap.unwrap_or(self.no_wrap);
-        let mut lines = text.wrap(width);
-        lines.truncate(height);
+        let overflow = options.overflow.unwrap_or(self.overflow);
+        let no_wrap = options.no_wrap.unwrap_or(self.no_wrap);
+        let lines = if height == usize::MAX {
+            if !self.plain.contains(['\n', '\t'])
+                && self.cell_len() <= width
+                && matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
+            {
+                return self.render("");
+            }
+            let mut text = self.clone();
+            text.justify = justify;
+            text.overflow = overflow;
+            text.no_wrap = no_wrap;
+            text.wrap(width)
+        } else {
+            self.wrap_visible(width, height, justify, overflow, no_wrap)
+        };
 
         let mut segments = Vec::new();
         for (index, mut line) in lines.into_iter().enumerate() {
             // no_wrap still crops/ellipsizes when requested. A wide character
             // that cannot fit a single-cell line is also handled here.
-            line.truncate(width, text.overflow, false);
+            line.truncate(width, overflow, false);
             if matches!(justify, JustifyMethod::Center | JustifyMethod::Right) {
                 line.pad(width, justify);
             }

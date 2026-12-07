@@ -1005,6 +1005,19 @@ Table columns forward their justification before wrapping. Markdown's
 `justify` setting applies to paragraphs and prose inside lists and blockquotes,
 while headings, code blocks, and table cells retain their separate layout rules.
 
+The Rust `Renderable` adapter bounds Text layout when `ConsoleOptions::height`
+and `max_height` yield a finite explicit height. It expands source characters and
+tabs on demand, preserving source span coordinates, overlapping style precedence,
+hyperlinks and paragraph-aware justification. Ordinary and whitespace-preserving
+folding retain only visible rows and required lookahead; discarded tab runs do
+not require allocating their spaces. Crop and ellipsis keep whole-word wrapping,
+crop insignificant trailing whitespace before justification, and preserve later
+words after a truncated token. They may scan a complete visible or lookahead word
+while retaining only its needed prefix. `Ignore` emits complete visible logical
+lines. `max_height` without an explicit height leaves output scrollable, and
+public `Text::wrap` retains its full-input behavior. The public bounded Text
+regressions in `tests/e2e_text.rs` exercise these contracts.
+
 ## 7. Console
 
 > Source: `rich/console.py` (2680 lines)

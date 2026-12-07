@@ -3338,7 +3338,7 @@ mod tests {
                 .unwrap(),
             Region::new(5, 0, 0, 1)
         );
-        assert!(console.end_capture().is_empty());
+        assert_eq!(console.end_capture(), Vec::<Segment<'static>>::new());
         console.begin_capture();
         assert_eq!(
             console.update_screen(&Text::new("x"), None).unwrap(),

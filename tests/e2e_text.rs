@@ -15,6 +15,186 @@ mod common;
 use common::init_test_logging;
 use rich_rust::console::PrintOptions;
 use rich_rust::prelude::*;
+use rich_rust::renderables::Renderable;
+
+#[test]
+fn bounded_text_matches_styled_full_render_prefixes() {
+    let console = Console::builder().width(20).build();
+    let source_cases = [
+        "",
+        "\n",
+        "one two three\nlast\n",
+        "  one  two   three    \n\nx",
+        "one abcdefghijkl two",
+        "a       bc",
+        "     ",
+        "a\tb c\td\ne\tf",
+        "界e\u{301} x 界 y",
+        "界\u{301}\0\u{301} \t😀",
+        "abc     \0",
+    ];
+    let rendered_rows = |segments: Vec<Segment<'_>>| {
+        rich_rust::segment::split_lines(segments.into_iter())
+            .into_iter()
+            .map(|line| {
+                line.into_iter()
+                    .flat_map(|segment| {
+                        segment
+                            .text
+                            .chars()
+                            .map(|ch| (ch, segment.style.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    for source in source_cases {
+        let mut text = Text::styled(source, Style::new().underline());
+        text.stylize(0, 9, Style::new().bold().link("https://example.org/first"));
+        text.stylize(3, 17, Style::new().italic());
+        text.stylize(1, 4, Style::parse("not bold red").unwrap());
+        for tab_size in [0, 4] {
+            text.tab_size = tab_size;
+            for preserve_whitespace in [false, true] {
+                text.preserve_whitespace = preserve_whitespace;
+                for no_wrap in [false, true] {
+                    for overflow in [
+                        OverflowMethod::Fold,
+                        OverflowMethod::Crop,
+                        OverflowMethod::Ellipsis,
+                        OverflowMethod::Ignore,
+                    ] {
+                        for justify in [
+                            JustifyMethod::Default,
+                            JustifyMethod::Center,
+                            JustifyMethod::Right,
+                            JustifyMethod::Full,
+                        ] {
+                            for width in [1, 4, 8, 12] {
+                                let options = ConsoleOptions {
+                                    overflow: Some(overflow),
+                                    justify: Some(justify),
+                                    no_wrap: Some(no_wrap),
+                                    ..console.options().update_width(width)
+                                };
+                                let full =
+                                    rendered_rows(Renderable::render(&text, &console, &options));
+                                for height in [1, 2, 4] {
+                                    let actual = rendered_rows(Renderable::render(
+                                        &text,
+                                        &console,
+                                        &options.update_height(height),
+                                    ));
+                                    assert_eq!(
+                                        actual,
+                                        full[..height.min(full.len())],
+                                        "{source:?}, {width}x{height}, {justify:?}, {overflow:?}, no_wrap={no_wrap}, preserve={preserve_whitespace}, tabs={tab_size}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(text.plain(), source);
+    }
+}
+
+#[test]
+fn bounded_text_never_expands_offscreen_tabs() {
+    let console = Console::builder().width(12).build();
+    for source in ["visible\n\t", "visible\n\n\t"] {
+        let mut text = Text::styled(source, Style::new().bold());
+        text.tab_size = usize::MAX;
+        let output = Renderable::render(&text, &console, &console.options().update_height(1));
+        assert_eq!(
+            output,
+            vec![Segment::styled("visible", Style::new().bold())]
+        );
+    }
+
+    // The tab lies in the same enormous logical paragraph. Limiting only
+    // the number of explicit source lines cannot bound this rendering.
+    let source = format!("{}\t", "one two three four ".repeat(100_000));
+    let mut text = Text::new(source);
+    text.tab_size = usize::MAX;
+    let link = Style::new().link("https://example.org/paragraph");
+    text.stylize(0, text.len(), link.clone());
+    let options = ConsoleOptions {
+        justify: Some(JustifyMethod::Full),
+        ..console.options().update_height(2)
+    };
+    let output = Renderable::render(&text, &console, &options);
+    let plain: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+    assert_eq!(plain, "one      two\nthree   four");
+    assert!(
+        output
+            .iter()
+            .filter(|s| s.text != "\n")
+            .all(|s| s.style == Some(link.clone()))
+    );
+}
+
+#[test]
+fn bounded_text_limits_visible_tab_runs_and_preserves_their_styles() {
+    let console = Console::builder().width(4).build();
+    let mut text = Text::new("x\ttail");
+    text.tab_size = usize::MAX;
+    text.stylize(1, 2, Style::new().italic().link("https://example.org/tab"));
+    let options = console.options().update_height(2);
+    for (preserve, expected) in [(false, "x   \ntail"), (true, "x   \n    ")] {
+        text.preserve_whitespace = preserve;
+        let output = Renderable::render(&text, &console, &options);
+        let plain: String = output.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, expected);
+        let spaces = output.iter().find(|s| s.text == "   ").unwrap();
+        assert_eq!(
+            spaces.style.as_ref().unwrap().link.as_deref(),
+            Some("https://example.org/tab")
+        );
+    }
+
+    let cropped = ConsoleOptions {
+        no_wrap: Some(true),
+        overflow: Some(OverflowMethod::Ellipsis),
+        ..options.update_height(1)
+    };
+    let output = Renderable::render(&text, &console, &cropped);
+    let plain: String = output.iter().map(|s| s.text.as_ref()).collect();
+    assert_eq!(plain, "x...");
+}
+
+#[test]
+fn bounded_crop_and_ellipsis_keep_words_after_oversized_words_and_tabs() {
+    let console = Console::builder().width(5).build();
+    for overflow in [OverflowMethod::Crop, OverflowMethod::Ellipsis] {
+        let mut text = Text::new("one abcdefghijkl two\n\t");
+        text.tab_size = usize::MAX;
+        let link = Style::new().bold().link("https://example.org/later-word");
+        text.stylize(17, 20, link.clone());
+        let options = ConsoleOptions {
+            overflow: Some(overflow),
+            ..console.options().update_height(3)
+        };
+        let output = Renderable::render(&text, &console, &options);
+        let plain: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+        let middle = if overflow == OverflowMethod::Crop {
+            "abcde"
+        } else {
+            "ab..."
+        };
+        assert_eq!(plain, format!("one \n{middle}\ntwo"));
+        assert_eq!(output.last().unwrap().style, Some(link));
+
+        let mut text = Text::new("a\tbc");
+        text.tab_size = usize::MAX;
+        let output = Renderable::render(&text, &console, &options.update_height(2));
+        let plain: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+        assert_eq!(plain, "a    \nbc");
+    }
+}
 
 // =============================================================================
 // Console text rendering
