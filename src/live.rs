@@ -309,7 +309,7 @@ fn incomplete_utf8_tail(mut bytes: &[u8]) -> bool {
 type RenderableFactory = Arc<dyn Fn() -> Box<dyn Renderable + Send + Sync> + Send + Sync>;
 
 struct RefreshWorker {
-    handle: JoinHandle<()>,
+    handle: JoinHandle<io::Result<()>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -509,7 +509,10 @@ impl Live {
     ///
     /// Returns errors from the final frame, terminal cleanup, captured stream
     /// flushing, captured output delivery, or Unix stdio restoration. Cleanup is
-    /// attempted even if writing the frame fails, and the registration is
+    /// attempted even if writing the frame fails. A stop that joins the automatic
+    /// refresh worker reports its first I/O error, even if later refreshes succeed.
+    /// A callback stopping its own worker cannot join it or return that deferred
+    /// error. A restarted display starts with a fresh worker. The registration is
     /// removed so that a later start can establish a fresh session.
     /// With panic unwinding enabled, a final renderer's panic resumes after
     /// cleanup has been attempted. An aborting panic cannot run cleanup.
@@ -537,15 +540,25 @@ impl Live {
     /// existing snapshot. The next render uses the replacement. With `refresh`
     /// enabled, older prepared frames are invalidated before the new content is
     /// rendered. A configured `get_renderable` callback still takes precedence
-    /// over static content.
+    /// over static content. Use [`Self::try_update`] to handle immediate I/O errors.
     pub fn update<R>(&self, renderable: R, refresh: bool)
     where
         R: Renderable + Send + Sync + 'static,
     {
+        let _ = self.try_update(renderable, refresh);
+    }
+
+    /// Replace the static content and return any error from an immediate refresh.
+    ///
+    /// With `refresh = false` this just installs the replacement. A failed
+    /// immediate refresh leaves the new content available for a later redraw.
+    /// A configured render callback retains its usual precedence.
+    pub fn try_update<R>(&self, renderable: R, refresh: bool) -> io::Result<()>
+    where
+        R: Renderable + Send + Sync + 'static,
+    {
         self.inner.replace_renderable(Arc::new(renderable), refresh);
-        if refresh {
-            let _ = self.refresh();
-        }
+        if refresh { self.refresh() } else { Ok(()) }
     }
 
     /// Refresh the live display.
@@ -732,7 +745,7 @@ impl LiveInner {
     }
 
     fn stop_root(self: &Arc<Self>, final_live: &Self, render_final: bool) -> io::Result<()> {
-        self.stop_refresh_thread();
+        let refreshed = self.stop_refresh_thread();
         let options = self.options();
         let alt_screen = self.alt_screen_active.load(Ordering::SeqCst);
         let console_options = self.console.options();
@@ -828,7 +841,7 @@ impl LiveInner {
             panic::resume_unwind(payload);
         }
         match finished {
-            Ok(result) => result.map(|_| ()).and(flushed).and(restored),
+            Ok(result) => refreshed.and(result.map(|_| ())).and(flushed).and(restored),
             Err(payload) => panic::resume_unwind(payload),
         }
     }
@@ -1031,28 +1044,36 @@ impl LiveInner {
         let worker_stop = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
+            let mut result = Ok(());
             while !worker_stop.load(Ordering::Relaxed) {
                 // An unpark token is retained if stop runs immediately before
                 // this wait, so shutdown cannot lose its wakeup.
                 thread::park_timeout(interval);
                 if !worker_stop.load(Ordering::Relaxed) {
-                    let _ = inner.refresh_display();
+                    // Keep drawing after a transient error and retain the first
+                    // failed tick for whoever joins this particular worker.
+                    result = result.and(inner.refresh_display());
                 }
             }
+            result
         });
 
         *refresh_thread = Some(RefreshWorker { handle, stop });
     }
 
-    fn stop_refresh_thread(&self) {
+    fn stop_refresh_thread(&self) -> io::Result<()> {
         let worker = lock_recover(&self.refresh_thread).take();
         if let Some(worker) = worker {
             worker.stop.store(true, Ordering::Relaxed);
             worker.handle.thread().unpark();
             if worker.handle.thread().id() != thread::current().id() {
-                let _ = worker.handle.join();
+                return worker
+                    .handle
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("Live refresh worker panicked")));
             }
         }
+        Ok(())
     }
 
     fn refresh_display(&self) -> io::Result<()> {

@@ -4408,7 +4408,8 @@ fn nested_live_children_share_group_row_boundaries_without_hiding_visible_rows()
         assert_eq!(reference, expected);
         grouped.stop().unwrap();
 
-        let parent = Live::with_options(console.clone(), lifecycle_options()).renderable(Raw(first));
+        let parent =
+            Live::with_options(console.clone(), lifecycle_options()).renderable(Raw(first));
         let child = Live::with_options(console, lifecycle_options()).renderable(Raw(second));
         parent.start(false).unwrap();
         child.start(false).unwrap();
@@ -4418,4 +4419,67 @@ fn nested_live_children_share_group_row_boundaries_without_hiding_visible_rows()
         child.stop().unwrap();
         parent.stop().unwrap();
     }
+}
+
+#[test]
+fn try_update_reports_delivery_failure_and_keeps_the_replacement() {
+    let buffer = SharedBuffer::new();
+    let failure = Arc::new(Mutex::new(None));
+    let console = failing_live_console(&buffer, &failure);
+    let live = Live::with_options(console, lifecycle_options());
+    live.start(false).unwrap();
+    buffer.clear();
+
+    *failure.lock().unwrap() = Some(LiveWriteFailure::Text("replacement"));
+    live.try_update(Text::new("deferred"), false).unwrap();
+    assert!(buffer.contents().is_empty());
+    let error = live.try_update(Text::new("replacement"), true).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(error.to_string(), "injected Live write failure");
+    live.refresh().unwrap();
+    assert!(buffer.contents().contains("replacement"));
+    live.stop().unwrap();
+}
+
+#[test]
+fn automatic_refresh_reports_first_failure_after_recovery_and_resets_on_restart() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let buffer = SharedBuffer::new();
+    let failure = Arc::new(Mutex::new(None));
+    let console = failing_live_console(&buffer, &failure);
+    let ticks = AtomicUsize::new(0);
+    let (recovered, observed) = mpsc::channel();
+    let live = Live::with_options(
+        console,
+        LiveOptions {
+            auto_refresh: true,
+            refresh_per_second: 120.0,
+            ..lifecycle_options()
+        },
+    )
+    .get_renderable(move || {
+        let tick = ticks.fetch_add(1, Ordering::SeqCst);
+        match tick {
+            0 => *failure.lock().unwrap() = Some(LiveWriteFailure::Text("tick 0")),
+            1 => *failure.lock().unwrap() = Some(LiveWriteFailure::Flush),
+            // The previous tick completed, including its write and flush.
+            3 => recovered.send(()).unwrap(),
+            _ => {}
+        }
+        Box::new(Text::new(format!("tick {tick}")))
+    });
+    live.start(false).unwrap();
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(buffer.contents().contains("tick 2"));
+
+    let error = live.stop().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(error.to_string(), "injected Live write failure");
+    assert!(buffer.contents().ends_with("\x1b[?25h"));
+    assert!(!live.is_started());
+
+    live.start(true).unwrap();
+    live.stop().unwrap();
 }
