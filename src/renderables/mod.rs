@@ -210,7 +210,7 @@ impl Renderable for Markdown {
             return Vec::new();
         }
         truncate_rendered_height(
-            self.render_with_theme(options.max_width, Some(console)),
+            self.render_with_theme(options.max_width, Some(console), height),
             height,
         )
     }

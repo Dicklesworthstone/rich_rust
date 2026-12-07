@@ -55,6 +55,27 @@ This document is the source of truth. If code or docs change, update this file, 
 
 ## Renderables (Structured Output)
 
+`Text::split_with_options` supports literal separators, retained delimiters,
+and trailing empty fields. Its regressions cover Unicode character offsets,
+overlapping style spans, and hyperlinks. `split_lines` retains its trailing
+empty line behavior.
+
+For tasks with an unknown total, a configured `BarColumn` animates across its
+allocated width and freezes when the task clock stops. A failed Progress
+startup can be retried after a custom column panics. Dropping the last Progress
+handle during an unwind skips the final user-rendered snapshot.
+
+Markdown block-spacing regressions cover rules, paragraphs, headings, code
+fences, lists, and blockquotes. When a height is specified, rendering stops
+at completed block or item boundaries and limits fenced code to the remaining
+rows. A visible paragraph or table can still require full layout.
+
+JSON rendering into a fixed-height region stops traversing once its tokens
+cover the visible prefix and wrapping lookahead. Unsorted objects retain
+insertion order through a lazy iterator. Sorted objects still collect their
+keys. Regression cases compare styled output with rows from a full render
+across narrow widths, Unicode text, escapes, and custom indentation.
+
 The shared Text folding path excludes discarded break whitespace from the next
 line's width. Six independent Python Rich 13.9.4 expectations cover following
 words, multiple spaces, CJK and combining marks. Public `tests/e2e_text.rs`

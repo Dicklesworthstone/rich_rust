@@ -790,8 +790,12 @@ impl Text {
     /// Pad text to width
     fn pad(&mut self, width: usize, align: JustifyMethod);
 
-    /// Split into lines at newlines
-    fn split_lines(&self, split_on_space: bool) -> Vec<Text>;
+    /// Split styled text at nonoverlapping literal separators
+    fn split(&self, separator: &str) -> Vec<Text>;
+    fn split_with_options(&self, separator: &str, options: SplitOptions) -> Vec<Text>;
+
+    /// Split at newlines and retain a final empty line
+    fn split_lines(&self) -> Vec<Text>;
 
     /// Get substring as new Text (preserves styles)
     fn slice(&self, start: usize, end: usize) -> Text;

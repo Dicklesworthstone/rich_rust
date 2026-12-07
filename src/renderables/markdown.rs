@@ -494,7 +494,7 @@ impl Markdown {
     /// its active theme. Explicit style builders take precedence in both cases.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'_>> {
-        self.render_with_theme(max_width, None)
+        self.render_with_theme(max_width, None, usize::MAX)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -502,6 +502,7 @@ impl Markdown {
         &self,
         max_width: usize,
         console: Option<&Console>,
+        max_height: usize,
     ) -> Vec<Segment<'_>> {
         let resolve = |name: &str, explicit: Option<&Style>, fallback: &str| {
             explicit
@@ -540,6 +541,8 @@ impl Markdown {
         let mut prose_start = None;
         let mut heading_start = None;
         let mut separate_next_block = false;
+        let mut remaining_rows = max_height;
+        let mut counted_segments = 0;
 
         // Table state
         let mut table: Option<Table> = None;
@@ -589,7 +592,7 @@ impl Markdown {
             // Let their parent own the space between blocks. A document inserts
             // a blank row except after a rule; nested blocks share a gutter and
             // simply begin on the next physical line.
-            if matches!(
+            let starts_block = matches!(
                 event,
                 Event::Rule
                     | Event::Start(
@@ -601,9 +604,12 @@ impl Markdown {
                             | Tag::Table(_)
                             | Tag::FootnoteDefinition(_)
                     )
-            ) {
+            );
+            if starts_block {
                 if matches!(event, Event::Start(Tag::List(_)))
-                    && containers.last().is_some_and(MarkdownContainer::marker_pending)
+                    && containers
+                        .last()
+                        .is_some_and(MarkdownContainer::marker_pending)
                 {
                     ensure_prefix!(segments);
                 }
@@ -614,6 +620,24 @@ impl Markdown {
                     }
                     separate_next_block = !matches!(event, Event::Rule);
                 }
+            }
+            if max_height != usize::MAX
+                && (starts_block || matches!(event, Event::Start(Tag::Item)))
+            {
+                // Up to this boundary all rows have their final geometry.
+                // Inline runs and table cells may still resize or remove their
+                // temporary segments during other events.
+                for segment in &segments[counted_segments..] {
+                    remaining_rows =
+                        remaining_rows.saturating_sub(segment.text.matches('\n').count());
+                    if remaining_rows == 0 {
+                        break;
+                    }
+                }
+                if remaining_rows == 0 {
+                    break;
+                }
+                counted_segments = segments.len();
             }
             match event {
                 Event::Start(tag) => {
@@ -854,8 +878,11 @@ impl Markdown {
 
                                     // Console rendering resolves an unknown lexer to plain text
                                     // and an unknown theme to the built-in palette independently.
-                                    let mut syntax_segments =
-                                        syntax.render_for_console(content_width);
+                                    let mut syntax_segments = syntax
+                                        .render_for_console_with_height(
+                                            content_width,
+                                            remaining_rows,
+                                        );
                                     if let Some(style) = &self.code_block_style {
                                         for segment in &mut syntax_segments {
                                             if !segment.is_control() {
@@ -888,6 +915,7 @@ impl Markdown {
                                         &code_block_text,
                                         current_style,
                                         content_width,
+                                        remaining_rows,
                                     ),
                                     &mut containers,
                                     &quote_style,
@@ -1308,6 +1336,7 @@ fn render_plain_code_block(
     code: &str,
     style: Option<Style>,
     width: usize,
+    max_height: usize,
 ) -> Vec<Segment<'static>> {
     let horizontal_padding = code_block_horizontal_padding(width);
     let content_width = width.saturating_sub(horizontal_padding * 2);
@@ -1315,6 +1344,10 @@ fn render_plain_code_block(
         Segment::new(" ".repeat(width), style.clone()),
         Segment::line(),
     ];
+    let mut rows_left = max_height - 1;
+    if rows_left == 0 {
+        return result;
+    }
 
     for source_line in code.lines().chain(code.is_empty().then_some("")) {
         // Code uses four-cell tab stops, matching Syntax and Python Rich.
@@ -1354,6 +1387,10 @@ fn render_plain_code_block(
             }
             result.push(Segment::new(" ".repeat(horizontal_padding), style.clone()));
             result.push(Segment::line());
+            rows_left -= 1;
+            if rows_left == 0 {
+                return result;
+            }
             if remaining.is_empty() {
                 break;
             }
@@ -1547,9 +1584,18 @@ mod tests {
         for (source, expected) in [
             ("---", vec!["────────────"]),
             ("---\n\n---", vec!["────────────", "────────────"]),
-            ("first\n\n---\n\nsecond", vec!["first", "", "────────────", "second"]),
-            ("first\n\n### h\n\nafter", vec!["first", "", "     h", "", "after"]),
-            ("before\n\n```\nx\n```\n\nafter", vec!["before", "", "", " x", "", "", "after"]),
+            (
+                "first\n\n---\n\nsecond",
+                vec!["first", "", "────────────", "second"],
+            ),
+            (
+                "first\n\n### h\n\nafter",
+                vec!["first", "", "     h", "", "after"],
+            ),
+            (
+                "before\n\n```\nx\n```\n\nafter",
+                vec!["before", "", "", " x", "", "", "after"],
+            ),
         ] {
             let md = Markdown::new(source);
             let output: String = md.render(12).iter().map(|s| s.text.as_ref()).collect();
@@ -1568,11 +1614,70 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "before", "", "│ first", "│ ────────────", "│ last", "",
-                "  • item", "    continued", "  • next", "", "after"
+                "before",
+                "",
+                "│ first",
+                "│ ────────────",
+                "│ last",
+                "",
+                "  • item",
+                "    continued",
+                "  • next",
+                "",
+                "after"
             ]
         );
         assert!(output.lines().all(|row| cells::cell_len(row) == 14));
+    }
+
+    #[test]
+    fn bounded_markdown_reflow_is_the_same_styled_prefix_at_every_height() {
+        use crate::renderables::{Renderable, truncate_rendered_height};
+
+        let console = Console::builder().build();
+        let md = Markdown::new(
+            "# Heading\n\n> - [linked words](page)\n>\n>   ```rust\n>   let code = 1;\n>   let more = 2;\n>   ```\n>\n> - another item\n\n| x | y |\n| - | - |\n| a | b |\n\n---\n\nafter",
+        );
+        for width in [3, 8, 24] {
+            let options = console.options().update_width(width);
+            let full = Renderable::render(&md, &console, &options);
+            let rows = full
+                .iter()
+                .map(|s| s.text.matches('\n').count())
+                .sum::<usize>();
+            for height in 1..=rows + 1 {
+                let visible = Renderable::render(&md, &console, &options.update_height(height));
+                assert_eq!(
+                    visible,
+                    truncate_rendered_height(full.clone(), height),
+                    "width {width}, height {height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn height_budget_stops_offscreen_items_and_wrapped_fence_rows_before_padding() {
+        // Inspect the layout directly, before Renderable crops its last row.
+        let list = Markdown::new("- one\n- two\n\n> offscreen");
+        let segments = list.render_with_theme(12, None, 1);
+        let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(
+            text.lines().map(str::trim_end).collect::<Vec<_>>(),
+            ["  • one"]
+        );
+
+        for language in ["", "rust"] {
+            let source = format!("> ```{language}\n> abcdefghijklmnop\n> x\n> ```\n\nafter");
+            let fence = Markdown::new(source);
+            let segments = fence.render_with_theme(6, None, 3);
+            let text: String = segments.iter().map(|s| s.text.as_ref()).collect();
+            // A following block may have queued its own separator. The fence
+            // itself builds exactly the two visible code rows and top padding.
+            assert!(text.lines().filter(|row| row.starts_with('│')).count() == 3);
+            assert!(!text.contains("after"));
+            assert!(!text.contains('x'));
+        }
     }
 
     #[test]
