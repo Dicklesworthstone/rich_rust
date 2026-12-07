@@ -176,7 +176,8 @@ impl ProgressColumn for TaskFieldColumn {
 }
 
 /// A progress bar that uses the width allocated by the enclosing table.
-/// Unknown totals show an animated spinner, driven by the task's active clock.
+/// Unknown totals show a moving pulse across the same column. Its position uses
+/// the task's active clock, so paused tasks retain their last frame.
 #[derive(Debug, Clone)]
 pub struct BarColumn {
     bar: ProgressBar,
@@ -215,27 +216,75 @@ impl BarColumn {
         self.bar = self.bar.remaining_style(style);
         self
     }
+
+    /// Style of the moving pulse and the leading edge of determinate progress.
+    #[must_use]
+    pub fn pulse_style(mut self, style: Style) -> Self {
+        self.bar = self.bar.pulse_style(style);
+        self
+    }
 }
 
-struct TaskBar(ProgressBar);
+struct TaskBar {
+    bar: ProgressBar,
+    pulse_time: Option<Duration>,
+}
 
 impl Renderable for TaskBar {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        self.0
-            .clone()
-            .width(options.max_width)
-            .render(options.max_width)
+        let width = options.max_width;
+        let Some(elapsed) = self.pulse_time else {
+            return self.bar.clone().width(width).render(width);
+        };
+        if width == 0 {
+            return Vec::new();
+        }
+
+        // Keep the pulse visible at both ends, including in a one-cell pane.
+        let pulse_width = width.div_ceil(4);
+        let travel = width - pulse_width;
+        let offset = if travel == 0 {
+            0
+        } else {
+            let period = 2 * travel as u128;
+            let tick = elapsed.as_millis() / 80 % period;
+            usize::try_from(tick.min(period - tick)).expect("pulse offset fits its column")
+        };
+        let bar_style = self.bar.bar_style;
+        let mut segments = Vec::with_capacity(4);
+        for (length, glyph, style) in [
+            (
+                offset,
+                bar_style.remaining_char(),
+                &self.bar.remaining_style,
+            ),
+            (pulse_width, bar_style.pulse_char(), &self.bar.pulse_style),
+            (
+                travel - offset,
+                bar_style.remaining_char(),
+                &self.bar.remaining_style,
+            ),
+        ] {
+            if length > 0 {
+                segments.push(Segment::new(glyph.repeat(length), Some(style.clone())));
+            }
+        }
+        segments.push(Segment::line());
+        segments
     }
 }
 
 impl ProgressColumn for BarColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
-        if task.total.is_none() {
-            return SpinnerColumn::default().render(task);
-        }
         let mut bar = self.bar.clone();
         bar.set_progress(task.percentage() / 100.0);
-        TableEntry::renderable(TaskBar(bar))
+        TableEntry::renderable(TaskBar {
+            bar,
+            pulse_time: task
+                .total
+                .is_none()
+                .then(|| task.elapsed.unwrap_or_default()),
+        })
     }
 
     fn table_column(&self) -> Column {
@@ -759,5 +808,52 @@ mod tests {
             .plain(),
             " "
         );
+    }
+
+    #[test]
+    fn unknown_total_bar_pulses_at_allocated_width_then_becomes_determinate() {
+        let console = Console::new();
+        let now = Instant::now();
+        let mut task = ProgressTask::new(
+            TaskId(0),
+            Text::new("stream"),
+            TaskOptions {
+                total: None,
+                ..TaskOptions::default()
+            },
+            now,
+        );
+        let pulse = Style::new().bold().link("https://example.com/transfer");
+        let track = Style::new().dim();
+        let column = BarColumn::new()
+            .bar_style(BarStyle::Ascii)
+            .pulse_style(pulse.clone())
+            .remaining_style(track.clone());
+        let render = |snapshot: TaskSnapshot, width: usize| {
+            let TableEntry::Renderable(child) = column.render(&snapshot) else {
+                panic!("bar must reflow inside its allocated column");
+            };
+            child
+                .render(&console, &console.options().update_width(width))
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(render(task.snapshot_at(now), 0).is_empty());
+        assert_eq!(plain(&render(task.snapshot_at(now), 1)), ">\n");
+        assert_eq!(plain(&render(task.snapshot_at(now), 8)), ">>------\n");
+        let moved = now + Duration::from_millis(480);
+        let frame = render(task.snapshot_at(moved), 8);
+        assert_eq!(plain(&frame), "------>>\n");
+        assert_eq!(frame[0].style.as_ref(), Some(&track));
+        assert_eq!(frame[1].style.as_ref(), Some(&pulse));
+        task.paused = true;
+        task.reconcile_clock(moved);
+        assert_eq!(
+            render(task.snapshot_at(moved + Duration::from_secs(9)), 8),
+            frame
+        );
+        task.set_counts(Some(8), 2, moved);
+        assert_eq!(plain(&render(task.snapshot_at(moved), 8)), "##>-----\n");
     }
 }
