@@ -137,6 +137,13 @@ inheriting body stripes. Independent Python Rich 13.9.4 expectations cover
 negative attributes, explicit text spans, role isolation, and whitespace column
 dividers that inherit row backgrounds while respecting border overrides.
 
+Table header, footer, title, and caption defaults now resolve their `table.*`
+styles from the active Console on every render. Explicit styles, including empty
+ones, replace those defaults while column/cell/Text overrides remain effective.
+Standalone rendering retains its palette. Three E2E regressions cover scoped
+and replacement themes, negative attributes, hyperlinks, nested Layout/Panel/Table
+composition, repeated resizing, and recursive padding clamping.
+
 Progress columns render immutable `TaskSnapshot`s outside the task lock. Fields
 are a `BTreeMap<String, Text>` and retain literal text, spans, and hyperlinks;
 resetting a task preserves them. Built-in columns cover descriptions, bars,

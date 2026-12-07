@@ -514,20 +514,37 @@ pub struct Table {
     style: Style,
     /// Alternating row styles.
     row_styles: Vec<Style>,
-    /// Header style.
-    header_style: Style,
-    /// Footer style.
-    footer_style: Style,
+    /// Explicit header style; otherwise resolved from the active console theme.
+    header_style: Option<Style>,
+    /// Explicit footer style; otherwise resolved from the active console theme.
+    footer_style: Option<Style>,
     /// Border style.
     border_style: Style,
-    /// Title style.
-    title_style: Style,
-    /// Caption style.
-    caption_style: Style,
+    /// Explicit title style; otherwise resolved from the active console theme.
+    title_style: Option<Style>,
+    /// Explicit caption style; otherwise resolved from the active console theme.
+    caption_style: Option<Style>,
     /// Title justification.
     title_justify: JustifyMethod,
     /// Caption justification.
     caption_justify: JustifyMethod,
+}
+
+/// Geometry and hidden-row width hints shared by all table rendering paths.
+#[derive(Clone, Copy)]
+struct TableRenderOptions<'a> {
+    max_width: usize,
+    safe_box: bool,
+    height: Option<usize>,
+    omitted_row_widths: &'a [usize],
+}
+
+/// Resolve semantic defaults once per render without cloning the table's rows.
+struct TableRoleStyles {
+    header: Style,
+    footer: Style,
+    title: Style,
+    caption: Style,
 }
 
 /// Collect complete table rows without generating output below an explicit height.
@@ -612,11 +629,11 @@ impl Default for Table {
             leading: 0,
             style: Style::new(),
             row_styles: Vec::new(),
-            header_style: Style::new().bold(),
-            footer_style: Style::new(),
+            header_style: None,
+            footer_style: None,
             border_style: Style::new(),
-            title_style: Style::new().italic(),
-            caption_style: Style::new(),
+            title_style: None,
+            caption_style: None,
             title_justify: JustifyMethod::Center,
             caption_justify: JustifyMethod::Center,
         }
@@ -896,17 +913,17 @@ impl Table {
         self
     }
 
-    /// Set title style.
+    /// Override the console's `table.title` style. Text spans still take precedence.
     #[must_use]
     pub fn title_style(mut self, style: Style) -> Self {
-        self.title_style = style;
+        self.title_style = Some(style);
         self
     }
 
-    /// Set caption style.
+    /// Override the console's `table.caption` style. Text spans still take precedence.
     #[must_use]
     pub fn caption_style(mut self, style: Style) -> Self {
-        self.caption_style = style;
+        self.caption_style = Some(style);
         self
     }
 
@@ -924,17 +941,17 @@ impl Table {
         self
     }
 
-    /// Set header style.
+    /// Override the console's `table.header` style, beneath column and cell styles.
     #[must_use]
     pub fn header_style(mut self, style: Style) -> Self {
-        self.header_style = style;
+        self.header_style = Some(style);
         self
     }
 
-    /// Set the footer style, with column footer and cell styles taking precedence.
+    /// Override the console's `table.footer` style, beneath column and cell styles.
     #[must_use]
     pub fn footer_style(mut self, style: Style) -> Self {
-        self.footer_style = style;
+        self.footer_style = Some(style);
         self
     }
 
@@ -1306,7 +1323,26 @@ impl Table {
         }
     }
 
-    /// Render the table to segments.
+    fn role_styles(&self, console: Option<&Console>) -> TableRoleStyles {
+        let resolve = |explicit: &Option<Style>, name: &str, fallback: Style| {
+            explicit
+                .clone()
+                .unwrap_or_else(|| console.map_or(fallback, |console| console.get_style(name)))
+        };
+        TableRoleStyles {
+            header: resolve(&self.header_style, "table.header", Style::new().bold()),
+            footer: resolve(&self.footer_style, "table.footer", Style::new()),
+            title: resolve(&self.title_style, "table.title", Style::new().italic()),
+            caption: resolve(&self.caption_style, "table.caption", Style::new()),
+        }
+    }
+
+    /// Render the table to segments using its standalone palette.
+    ///
+    /// Printing through [`Renderable`] resolves the active console's
+    /// `table.header`, `table.footer`, `table.title`, and `table.caption` styles
+    /// on every render. Explicit style builders override those defaults,
+    /// including when the explicit style is empty.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'static>> {
         self.render_prefix(None, max_width, None, &[])
@@ -1325,11 +1361,15 @@ impl Table {
         let resolve_console =
             || active_console.unwrap_or_else(|| fallback.get_or_init(Console::new));
         self.render_with(
-            max_width,
-            self.safe_box
-                .unwrap_or_else(|| active_console.is_some_and(Console::safe_box)),
-            height,
-            omitted_row_widths,
+            TableRenderOptions {
+                max_width,
+                safe_box: self
+                    .safe_box
+                    .unwrap_or_else(|| active_console.is_some_and(Console::safe_box)),
+                height,
+                omitted_row_widths,
+            },
+            &self.role_styles(active_console),
             &|child, width| {
                 let console = resolve_console();
                 Self::measure_child(child, console, &console.options(), width)
@@ -1412,13 +1452,17 @@ impl Table {
 
     fn render_with(
         &self,
-        max_width: usize,
-        safe_box: bool,
-        height: Option<usize>,
-        omitted_row_widths: &[usize],
+        options: TableRenderOptions<'_>,
+        styles: &TableRoleStyles,
         measure_child: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
         render_child: impl Fn(&dyn Renderable, usize) -> Text,
     ) -> Vec<Segment<'static>> {
+        let TableRenderOptions {
+            max_width,
+            safe_box,
+            height,
+            omitted_row_widths,
+        } = options;
         let render_width = self.width.unwrap_or(max_width).min(max_width);
         if render_width == 0 || height == Some(0) {
             return Vec::new();
@@ -1434,14 +1478,7 @@ impl Table {
             // Feasible layouts use the original configuration unchanged.
             let mut bounded = self.clone();
             bounded.padding.0 = padding_limit;
-            return bounded.render_with(
-                max_width,
-                safe_box,
-                height,
-                omitted_row_widths,
-                measure_child,
-                render_child,
-            );
+            return bounded.render_with(options, styles, measure_child, render_child);
         }
         let box_chars = self.effective_box(safe_box);
         let border_style = self.style.combine(&self.border_style);
@@ -1461,7 +1498,7 @@ impl Table {
             segments.extend(Self::render_title_or_caption(
                 title,
                 total_width,
-                &self.title_style,
+                &styles.title,
                 self.title_justify,
                 segments.remaining_height(),
             ));
@@ -1490,7 +1527,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    &self.header_style,
+                    &styles.header,
                     &header_styles,
                     &header_overrides,
                     self.padding.1.min(segments.remaining_height()),
@@ -1508,7 +1545,7 @@ impl Table {
                     &widths,
                     &header_cells,
                     &header_styles,
-                    &self.header_style,
+                    &styles.header,
                     &header_overrides,
                     RowLevel::HeadRow,
                     segments.remaining_height(),
@@ -1519,7 +1556,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    &self.header_style,
+                    &styles.header,
                     &header_styles,
                     &header_overrides,
                     self.padding.1.min(segments.remaining_height()),
@@ -1531,7 +1568,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    &self.header_style,
+                    &styles.header,
                     &header_styles,
                     &header_overrides,
                     self.leading.min(segments.remaining_height()),
@@ -1655,7 +1692,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    &self.footer_style,
+                    &styles.footer,
                     &footer_styles,
                     &footer_overrides,
                     self.padding.1.min(segments.remaining_height()),
@@ -1673,7 +1710,7 @@ impl Table {
                     &widths,
                     &footer_cells,
                     &footer_styles,
-                    &self.footer_style,
+                    &styles.footer,
                     &footer_overrides,
                     RowLevel::FootRow,
                     segments.remaining_height(),
@@ -1684,7 +1721,7 @@ impl Table {
                 segments.extend(self.render_leading_lines(
                     box_chars,
                     &widths,
-                    &self.footer_style,
+                    &styles.footer,
                     &footer_styles,
                     &footer_overrides,
                     self.padding.1.min(segments.remaining_height()),
@@ -1711,7 +1748,7 @@ impl Table {
             segments.extend(Self::render_title_or_caption(
                 caption,
                 total_width,
-                &self.caption_style,
+                &styles.caption,
                 self.caption_justify,
                 segments.remaining_height(),
             ));
@@ -2101,10 +2138,13 @@ impl RichMeasure for Table {
 impl Renderable for Table {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         self.render_with(
-            options.max_width,
-            self.safe_box.unwrap_or_else(|| console.safe_box()),
-            options.height.map(|height| height.min(options.max_height)),
-            &[],
+            TableRenderOptions {
+                max_width: options.max_width,
+                safe_box: self.safe_box.unwrap_or_else(|| console.safe_box()),
+                height: options.height.map(|height| height.min(options.max_height)),
+                omitted_row_widths: &[],
+            },
+            &self.role_styles(Some(console)),
             &|child, width| Self::measure_child(child, console, options, width),
             |child, width| Self::render_child(child, console, options, width),
         )

@@ -285,9 +285,8 @@ impl ViewportBudget {
     }
 
     fn take(&mut self, text: &str) -> Option<usize> {
-        text.char_indices().find_map(|(offset, ch)| {
-            self.consumed(ch).then_some(offset + ch.len_utf8())
-        })
+        text.char_indices()
+            .find_map(|(offset, ch)| self.consumed(ch).then_some(offset + ch.len_utf8()))
     }
 }
 
@@ -464,7 +463,11 @@ impl Json {
         enum Frame<'a> {
             Value(&'a Value, usize),
             Array(std::slice::Iter<'a, Value>, usize, bool),
-            Object(Box<dyn Iterator<Item = (&'a String, &'a Value)> + 'a>, usize, bool),
+            Object(
+                Box<dyn Iterator<Item = (&'a String, &'a Value)> + 'a>,
+                usize,
+                bool,
+            ),
         }
 
         let mut segments = Vec::new();
@@ -489,7 +492,12 @@ impl Json {
                         segments.push(Segment::new(value.to_string(), self.style(&theme.number)));
                     }
                     Value::String(value) => {
-                        let escaped = escape_json_string(value, self.ensure_ascii, layout.width, budget.as_ref());
+                        let escaped = escape_json_string(
+                            value,
+                            self.ensure_ascii,
+                            layout.width,
+                            budget.as_ref(),
+                        );
                         segments.push(Segment::new(
                             format!("\"{escaped}\""),
                             self.style(&theme.string),
@@ -531,7 +539,12 @@ impl Json {
                 Frame::Object(mut items, depth, first) => {
                     if let Some((key, value)) = items.next() {
                         self.render_item_prefix(&mut segments, depth, first, layout, theme);
-                        let escaped_key = escape_json_string(key, self.ensure_ascii, layout.width, budget.as_ref());
+                        let escaped_key = escape_json_string(
+                            key,
+                            self.ensure_ascii,
+                            layout.width,
+                            budget.as_ref(),
+                        );
                         segments.push(Segment::new(
                             format!("\"{escaped_key}\""),
                             self.style(&theme.key),
@@ -617,7 +630,12 @@ impl Json {
 }
 
 /// Escape special characters in a JSON string.
-fn escape_json_string(s: &str, ensure_ascii: bool, width: usize, budget: Option<&ViewportBudget>) -> String {
+fn escape_json_string(
+    s: &str,
+    ensure_ascii: bool,
+    width: usize,
+    budget: Option<&ViewportBudget>,
+) -> String {
     // A JSON escape is at least as wide as its source character. A prefix
     // wider than the entire remaining viewport suffices even before escaping.
     let s = if let Some(budget) = budget {
@@ -689,7 +707,10 @@ fn expand_indent(unit: &str, depth: usize, layout: JsonLayout) -> String {
     for ch in (0..depth).flat_map(|_| unit.chars()) {
         if ch == '\t' && layout.tab_size > 0 {
             let spaces = layout.tab_size - column % layout.tab_size;
-            out.extend(std::iter::repeat_n(' ', spaces.min(budget.cells.saturating_add(1))));
+            out.extend(std::iter::repeat_n(
+                ' ',
+                spaces.min(budget.cells.saturating_add(1)),
+            ));
             if spaces > budget.cells {
                 break;
             }
@@ -854,12 +875,17 @@ mod tests {
             for width in 1..=12 {
                 let options = console.options().update_width(width);
                 let rows = |options: &crate::console::ConsoleOptions| {
-                    crate::segment::split_lines(Renderable::render(&json, &console, options).into_iter())
+                    crate::segment::split_lines(
+                        Renderable::render(&json, &console, options).into_iter(),
+                    )
                 };
                 let full = rows(&options);
                 for height in 1..=full.len() {
-                    assert_eq!(rows(&options.update_dimensions(width, height)), full[..height],
-                        "JSON viewport {width} x {height}");
+                    assert_eq!(
+                        rows(&options.update_dimensions(width, height)),
+                        full[..height],
+                        "JSON viewport {width} x {height}"
+                    );
                 }
             }
         }
@@ -1050,12 +1076,18 @@ mod tests {
             ("e\u{301}\te\u{301}\t", "e\u{301}   e\u{301}   "),
             (" \t\n界\t", "    \n界  "),
         ] {
-            let expand = |tab_size| expand_indent(source, 1, JsonLayout {
-                tab_size,
-                width: usize::MAX,
-                height: usize::MAX,
-                max_indent_spaces: usize::MAX,
-            });
+            let expand = |tab_size| {
+                expand_indent(
+                    source,
+                    1,
+                    JsonLayout {
+                        tab_size,
+                        width: usize::MAX,
+                        height: usize::MAX,
+                        max_indent_spaces: usize::MAX,
+                    },
+                )
+            };
             assert_eq!(expand(4), expected);
             assert_eq!(expand(0), source);
         }

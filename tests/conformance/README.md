@@ -257,6 +257,10 @@ Table style regressions record independently executed Python Rich 13.9.4
 expectations for column/stripe/explicit-row/cell precedence, negative attributes,
 text spans, filler, header/footer role isolation, and whitespace-divider
 backgrounds with explicit border overrides. They leave existing fixtures intact.
+The `table_semantic_styles_*` regressions in `tests/e2e_table.rs` check active and
+scoped Console themes, explicit empty styles, role precedence, hyperlink retention,
+and nested/clamped rendering. They specify the theme integration without
+regenerating Python references or changing standalone Table output.
 `logger_columns_match_python_rich_13_9_4` in `src/logging.rs` records independent
 log-grid output at widths 28, 32, and 40. Logger tests also exercise themes,
 highlighters, links, capture/hooks, and narrow console behavior. These behavioral

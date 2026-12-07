@@ -440,6 +440,12 @@ as `not dim`. Multiline filler and padding follow the same precedence. Global
 column's header/footer style taking precedence. Whitespace column dividers retain
 the row background unless the border style supplies its own background.
 
+When printed through a Console, table headers, footers, titles, and captions
+resolve `table.header`, `table.footer`, `table.title`, and `table.caption` from
+the active theme on each render. Explicit style builders replace those defaults,
+including an empty style; column, cell, and Text styles retain their precedence.
+The standalone `table.render(width)` API keeps its own palette.
+
 ### 4. Create a Panel
 
 ```rust

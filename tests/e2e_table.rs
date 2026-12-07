@@ -1360,3 +1360,232 @@ fn e2e_table_in_layout_renders_only_visible_rows_on_resize() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 6);
 }
+
+#[test]
+fn table_semantic_styles_follow_scoped_console_themes() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::theme::Theme;
+
+    let table = Table::grid()
+        .min_width(8)
+        .title("Title")
+        .caption("Caption")
+        .show_header(true)
+        .show_footer(true)
+        .with_column(Column::new("Head").footer("Foot"))
+        .with_row_cells(["Body"]);
+    let console = Console::builder()
+        .theme(
+            Theme::from_style_definitions(
+                [
+                    ("table.title", "bold red"),
+                    ("table.caption", "underline green"),
+                    ("table.header", "italic blue on yellow"),
+                    ("table.footer", "dim magenta"),
+                ],
+                true,
+            )
+            .unwrap(),
+        )
+        .build();
+    let check = |title_style: &str| {
+        let rendered = Renderable::render(&table, &console, &console.options());
+        for (label, expected) in [
+            ("Title", title_style),
+            ("Caption", "underline green"),
+            ("Head", "italic blue on yellow"),
+            ("Foot", "dim magenta"),
+            ("Body", ""),
+        ] {
+            let segment = rendered
+                .iter()
+                .find(|segment| segment.text.contains(label))
+                .unwrap();
+            let expected = if expected.is_empty() {
+                Style::new()
+            } else {
+                Style::parse(expected).unwrap()
+            };
+            assert_eq!(segment.style, Some(expected), "{label}");
+        }
+    };
+    check("bold red");
+    {
+        let _theme = console.use_theme(
+            Theme::from_style_definitions([("table.title", "cyan")], false).unwrap(),
+            true,
+        );
+        check("cyan");
+    }
+    check("bold red");
+
+    {
+        // A replacement theme does not implicitly recover default styles
+        // for roles it deliberately leaves undefined.
+        let _theme = console.use_theme(Theme::new(None, false), false);
+        let rendered = Renderable::render(&table, &console, &console.options());
+        for label in ["Title", "Caption", "Head", "Foot"] {
+            let segment = rendered
+                .iter()
+                .find(|segment| segment.text.contains(label))
+                .unwrap();
+            assert_eq!(segment.style, Some(Style::new()), "{label}");
+        }
+    }
+
+    // Direct rendering has no active console and retains its own palette.
+    let standalone = table.render(80);
+    for (label, expected) in [
+        ("Title", "italic"),
+        ("Caption", ""),
+        ("Head", "bold"),
+        ("Foot", ""),
+    ] {
+        let segment = standalone
+            .iter()
+            .find(|segment| segment.text.contains(label))
+            .unwrap();
+        let expected = if expected.is_empty() {
+            Style::new()
+        } else {
+            Style::parse(expected).unwrap()
+        };
+        assert_eq!(segment.style, Some(expected));
+    }
+}
+
+#[test]
+fn table_semantic_styles_preserve_explicit_column_cell_and_text_overrides() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::theme::Theme;
+
+    let console = Console::builder()
+        .theme(
+            Theme::from_style_definitions(
+                [
+                    ("table.header", "bold red on blue"),
+                    ("table.footer", "bold magenta on black"),
+                    ("table.title", "bold red on yellow"),
+                    ("table.caption", "bold green on white"),
+                ],
+                true,
+            )
+            .unwrap(),
+        )
+        .build();
+    let table = Table::grid()
+        .title(Text::styled("T", Style::new().italic()))
+        .title_style(Style::new())
+        .caption(Text::styled(
+            "C",
+            Style::new().link("https://example.com/caption"),
+        ))
+        .caption_style(Style::parse("underline cyan").unwrap())
+        .show_header(true)
+        .show_footer(true)
+        .row_styles(vec![Style::parse("italic yellow on white").unwrap()])
+        .with_column_entries(
+            Column::from_entries(
+                Cell::new("H").style(Style::new().underline()),
+                Cell::new(Text::styled("F", Style::new().underline()))
+                    .style(Style::parse("yellow").unwrap()),
+            )
+            .header_style(Style::parse("not bold green").unwrap())
+            .footer_style(Style::parse("not bold cyan link https://example.com/footer").unwrap())
+            .style(Style::new().dim()),
+        )
+        .with_row_cells(["B"]);
+    let segments = Renderable::render(&table, &console, &console.options());
+    for (text, expected) in [
+        ("T", "italic"),
+        ("C", "underline cyan link https://example.com/caption"),
+        ("H", "not bold underline green on blue"),
+        ("B", "dim italic yellow on white"),
+        (
+            "F",
+            "not bold underline yellow on black link https://example.com/footer",
+        ),
+    ] {
+        let segment = segments
+            .iter()
+            .find(|segment| segment.text == text)
+            .unwrap();
+        assert_eq!(
+            segment.style,
+            Some(Style::parse(expected).unwrap()),
+            "{text}"
+        );
+    }
+
+    let explicit = Table::grid()
+        .show_header(true)
+        .show_footer(true)
+        .header_style(Style::new())
+        .footer_style(Style::parse("underline cyan").unwrap())
+        .with_column(Column::new("H").footer("F"));
+    let segments = Renderable::render(&explicit, &console, &console.options());
+    for (text, expected) in [("H", ""), ("F", "underline cyan")] {
+        let segment = segments
+            .iter()
+            .find(|segment| segment.text == text)
+            .unwrap();
+        let expected = if expected.is_empty() {
+            Style::new()
+        } else {
+            Style::parse(expected).unwrap()
+        };
+        assert_eq!(segment.style, Some(expected));
+    }
+}
+
+#[test]
+fn table_semantic_styles_survive_nested_layout_and_bounded_padding() {
+    use rich_rust::renderables::{Layout, Panel, Renderable};
+    use rich_rust::theme::Theme;
+
+    let console = Console::builder()
+        .width(32)
+        .theme(
+            Theme::from_style_definitions(
+                [(
+                    "table.header",
+                    "not bold cyan link https://example.com/header",
+                )],
+                true,
+            )
+            .unwrap(),
+        )
+        .build();
+    let inner = Table::new()
+        .with_column(Column::new("界"))
+        .with_row_cells(["body"]);
+    let outer = Table::grid().with_row_cells([TableEntry::renderable(inner)]);
+    let layout = Layout::from_renderable(Panel::default().with_renderable(outer));
+    for width in [16, 24, 32] {
+        let options = console.options().update_dimensions(width, 8);
+        let segments = Renderable::render(&layout, &console, &options);
+        let header = segments
+            .iter()
+            .find(|segment| segment.text.contains('界'))
+            .expect("nested header remains visible after resizing");
+        assert_eq!(
+            header.style,
+            Some(Style::parse("not bold cyan link https://example.com/header").unwrap())
+        );
+        assert!(
+            rich_rust::segment::split_lines(segments.into_iter())
+                .iter()
+                .all(|line| rich_rust::segment::line_length(line) <= width)
+        );
+    }
+
+    // The padding clamp recursively renders a copy, retaining resolved
+    // semantic styles for both the remaining content and padded cells.
+    let table = Table::new()
+        .padding(usize::MAX, 0)
+        .with_column(Column::new("H"));
+    let options = console.options().update_width(9);
+    let segments = Renderable::render(&table, &console, &options);
+    let header = segments.iter().find(|segment| segment.text == "H").unwrap();
+    assert_eq!(header.style, Some(console.get_style("table.header")));
+}

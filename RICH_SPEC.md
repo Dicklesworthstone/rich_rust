@@ -1645,6 +1645,14 @@ role style with the corresponding column role style instead of body stripes;
 dividers inherit only the resolved row background, then apply border style.
 Glyph dividers and outer edges retain border styling.
 
+The Console adapter resolves unset global header, footer, title, and caption
+styles from `table.header`, `table.footer`, `table.title`, and `table.caption`
+once per render. Explicit builders replace the corresponding theme style, even
+when supplied an empty style. Column, cell, and Text overrides still apply above
+it. Scoped changes affect existing Table values; a replacement theme's missing
+entries follow Console's empty-style fallback. Standalone `Table::render(width)`
+keeps its historical palette, and sizing does not depend on semantic styles.
+
 ### 9.1 Table Data Structures
 
 ```rust
