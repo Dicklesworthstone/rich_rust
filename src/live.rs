@@ -815,10 +815,23 @@ impl LiveInner {
             return Ok(());
         }
 
+        // Windows restores the process handle when its override guard drops.
+        // Give Console an independent handle to the original destination so
+        // the guard can drop before Console resumes using process stdio.
+        #[cfg(windows)]
+        let bypass = if self.console.writes_to_stderr() {
+            lease.stderr.then(os_pipe::dup_stderr)
+        } else {
+            lease.stdout.then(os_pipe::dup_stdout)
+        }
+        .transpose()?
+        .map(|writer| Box::new(writer) as Box<dyn Write + Send>);
+
         let mut redirect = StdioRedirect::start(&self.console, lease)?;
 
         // The pump waits for this startup transition, so captured output
         // cannot be replayed until its bypass writer and Live hook are ready.
+        #[cfg(unix)]
         let bypass = if self.console.writes_to_stderr() {
             redirect.stderr_override.clone().map(OverrideWriter::boxed)
         } else {
@@ -834,16 +847,12 @@ impl LiveInner {
     fn detach_stdio_redirect(&self) -> Option<(StdioRedirect, io::Result<()>)> {
         let mut redirect = lock_recover(&self.stdio_redirect).take()?;
 
-        // On Unix, restore process descriptors while Console still writes
-        // through the saved File. Swapping Console first would let a concurrent
-        // pump write feed its own captured pipe. Each override mutex is
-        // released before acquiring Console's writer lock below.
-        #[cfg(unix)]
+        // Keep using the bypass until both process streams are restored.
+        // Switching Console first could feed a concurrent pump write back
+        // into the retiring capture pipe.
         let restored = redirect.restore_stdio();
         redirect.restore_console_writer(&self.console);
 
-        #[cfg(not(unix))]
-        let restored = redirect.restore_stdio();
         Some((redirect, restored))
     }
 
@@ -1004,17 +1013,20 @@ impl LiveInner {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone)]
 struct OverrideWriter<T> {
     inner: Arc<Mutex<T>>,
 }
 
+#[cfg(unix)]
 impl<T: Write + Send + 'static> OverrideWriter<T> {
     fn boxed(inner: Arc<Mutex<T>>) -> Box<dyn Write + Send> {
         Box::new(Self { inner })
     }
 }
 
+#[cfg(unix)]
 impl<T: Write> Write for OverrideWriter<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         lock_recover(&*self.inner).write(buf)
@@ -2662,6 +2674,96 @@ mod tests {
             buffer.text(),
             "queued one\nqueued error\npartial tail\nlast late tail\n"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_restores_both_handles_while_console_still_uses_bypass() {
+        use std::os::windows::io::AsRawHandle;
+        use std::process::Command;
+
+        const CHILD: &str = "RICH_RUST_TEST_WINDOWS_RESTORE_DESTINATION";
+        if let Ok(destination) = std::env::var(CHILD) {
+            // A blocking EOF wait must fail the isolated child even while the
+            // parent is draining its stdout and stderr.
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let watchdog = thread::spawn(move || {
+                if matches!(
+                    wait.recv_timeout(Duration::from_secs(15)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    std::process::exit(124);
+                }
+            });
+            let stdout = io::stdout().as_raw_handle();
+            let stderr = io::stderr().as_raw_handle();
+            let console = Console::builder()
+                .stderr(destination == "stderr")
+                .force_terminal(false)
+                .build()
+                .shared();
+            let live = Live::new(Arc::clone(&console));
+            // Exercise the real capture installation with subprocess pipes as
+            // the original destinations. This avoids requiring an attached
+            // console on the Windows test runner.
+            {
+                let _transition = console.live_transition();
+                live.inner
+                    .maybe_start_stdio_redirect(Some(Arc::new(StdioRedirectLease {
+                        stdout: true,
+                        stderr: true,
+                    })))
+                    .unwrap();
+            }
+            let mut out = os_pipe::dup_stdout().unwrap();
+            let mut err = os_pipe::dup_stderr().unwrap();
+            out.write_all(b"windows captured stdout").unwrap();
+            err.write_all(b"windows captured stderr").unwrap();
+
+            let mut redirect = lock_recover(&live.inner.stdio_redirect).take().unwrap();
+            redirect.restore_stdio().unwrap();
+            let restored = (io::stdout().as_raw_handle(), io::stderr().as_raw_handle());
+            console.print_plain("windows bypass marker");
+            redirect.restore_console_writer(&console);
+            redirect.join_threads().unwrap();
+            assert_eq!(restored, (stdout, stderr));
+            // Keeping duplicate writers open cannot extend shutdown.
+            assert!(out.write_all(b"late").is_err());
+            assert!(err.write_all(b"late").is_err());
+            console.print_plain("windows restored marker");
+            drop(done);
+            watchdog.join().unwrap();
+            return;
+        }
+
+        for destination in ["stdout", "stderr"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "live::tests::windows_capture_restores_both_handles_while_console_still_uses_bypass",
+                    "--nocapture",
+                ])
+                .env(CHILD, destination)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{destination}: {stdout} {stderr}");
+            let (selected, other) = if destination == "stderr" {
+                (&stderr, &stdout)
+            } else {
+                (&stdout, &stderr)
+            };
+            for marker in [
+                "windows captured stdout",
+                "windows captured stderr",
+                "windows bypass marker",
+                "windows restored marker",
+            ] {
+                assert_eq!(selected.matches(marker).count(), 1, "{selected}");
+                assert!(!other.contains(marker), "{other}");
+            }
+        }
     }
 
     #[test]
