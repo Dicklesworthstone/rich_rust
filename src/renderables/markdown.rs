@@ -668,18 +668,23 @@ impl Markdown {
                 && heading_start.is_none()
                 && table.is_none()
                 && is_prose_event(event);
-            if inline && prose_start.is_none() {
+            let starts_inline_run = inline && prose_start.is_none();
+            if starts_inline_run {
                 ensure_prefix!(segments);
                 prose_start = Some(segments.len());
-            } else if !inline && let Some(start) = prose_start.take() {
-                wrap_prose(
+            } else if !inline
+                && let Some(start) = prose_start.take()
+                && wrap_prose(
                     &mut segments,
                     start,
                     max_width,
                     &container_prefix(&containers, &quote_style, false),
                     self.justify,
                     tab_size,
-                );
+                    remaining_rows,
+                )
+            {
+                break;
             }
             // Paragraphs, lists, tables, and fences each terminate differently.
             // Let their parent own the space between blocks. A document inserts
@@ -715,11 +720,12 @@ impl Markdown {
                 }
             }
             if max_height != usize::MAX
-                && (starts_block || matches!(event, Event::Start(Tag::Item)))
+                && (starts_block || starts_inline_run || matches!(event, Event::Start(Tag::Item)))
             {
                 // Up to this boundary all rows have their final geometry.
                 // Inline runs and table cells may still resize or remove their
-                // temporary segments during other events.
+                // temporary segments during other events. Starting another
+                // inline run also accounts for hard breaks inside a paragraph.
                 for segment in &segments[counted_segments..] {
                     remaining_rows =
                         remaining_rows.saturating_sub(segment.text.matches('\n').count());
@@ -924,7 +930,7 @@ impl Markdown {
                                 let width = container_content_width(max_width, &containers);
                                 append_container_block(
                                     &mut segments,
-                                    render_heading(heading, *level, width, console),
+                                    render_heading(heading, *level, width, console, remaining_rows),
                                     &mut containers,
                                     &quote_style,
                                     max_width,
@@ -1409,9 +1415,12 @@ fn render_heading<'a>(
     level: HeadingLevel,
     width: usize,
     console: Option<&Console>,
+    max_height: usize,
 ) -> Vec<Segment<'a>> {
     let tab_size = markdown_tab_size(console);
-    expand_prose_tabs(&mut heading, 0, tab_size);
+    if max_height == usize::MAX {
+        expand_prose_tabs(&mut heading, 0, tab_size);
+    }
     // A frame needs two borders, two padding cells, and room for a wide
     // character. On smaller viewports keep the heading text readable.
     let framed = level == HeadingLevel::H1 && (width == 0 || width >= 6);
@@ -1421,6 +1430,13 @@ fn render_heading<'a>(
     } else {
         width - frame_width
     };
+    let content_height = if max_height == usize::MAX {
+        usize::MAX
+    } else {
+        // The top frame row and H2's leading blank precede the heading text.
+        // A clipped H1 must not reserve a bottom frame within the visible body.
+        max_height.saturating_sub(usize::from(framed || level == HeadingLevel::H2))
+    };
     wrap_prose(
         &mut heading,
         0,
@@ -1428,8 +1444,9 @@ fn render_heading<'a>(
         &[],
         JustifyMethod::Center,
         tab_size,
+        content_height,
     );
-    if framed {
+    let mut block = if framed {
         let mut panel = Panel::new(split_lines(heading.into_iter()))
             .box_style(&HEAVY)
             .safe_box(console.is_some_and(Console::safe_box));
@@ -1447,7 +1464,24 @@ fn render_heading<'a>(
             heading.insert(0, Segment::line());
         }
         heading
+    };
+    if max_height != usize::MAX {
+        let clipped_at_newline = block
+            .iter()
+            .map(|segment| segment.text.matches('\n').count())
+            .sum::<usize>()
+            >= max_height;
+        block = super::truncate_rendered_height(block, max_height);
+        // Keep the row terminator until Markdown accounts for this block's
+        // height, including an H2's empty leading row. The Renderable adapter
+        // removes the final visible newline after that row has been padded.
+        if clipped_at_newline {
+            block.push(Segment::line());
+        } else {
+            finish_line(&mut block);
+        }
     }
+    block
 }
 
 fn code_block_horizontal_padding(width: usize) -> usize {
@@ -1593,6 +1627,34 @@ fn expand_prose_tabs(segments: &mut Vec<Segment<'_>>, start: usize, tab_size: us
     segments.extend(expanded);
 }
 
+/// Check the short-line path without allocating a tab's expanded spaces or
+/// measuring the rest of a paragraph after it already exceeds the allocation.
+fn prose_fits_width(segments: &[Segment<'_>], width: usize, tab_size: usize) -> bool {
+    let mut total_width = 0usize;
+    let mut column = 0usize;
+    for segment in segments.iter().filter(|segment| !segment.is_control()) {
+        for character in segment.text.chars() {
+            // Character references can insert literal newlines into one text
+            // event without a HardBreak. Let Text layout count them.
+            if character == '\n' {
+                return false;
+            }
+            let size = if character == '\t' && tab_size > 0 {
+                tab_size - column % tab_size
+            } else {
+                cells::get_character_cell_size(character)
+            };
+            total_width = total_width.saturating_add(size);
+            if total_width > width {
+                return false;
+            }
+            column = column.saturating_add(size);
+        }
+    }
+    true
+}
+
+/// Reflow one inline run, returning whether it continues below the viewport.
 fn wrap_prose(
     segments: &mut Vec<Segment<'_>>,
     start: usize,
@@ -1600,26 +1662,56 @@ fn wrap_prose(
     prefix: &[Segment<'_>],
     justify: JustifyMethod,
     tab_size: usize,
-) {
+    max_height: usize,
+) -> bool {
+    if max_height == 0 {
+        segments.truncate(start);
+        return true;
+    }
     // Measuring a raw tab as a zero-width control can incorrectly take the
     // short-line path and emit padding beyond the actual terminal allocation.
-    expand_prose_tabs(segments, start, tab_size);
+    // Bounded layout instead expands only the visible rows through Text.
+    if max_height == usize::MAX {
+        expand_prose_tabs(segments, start, tab_size);
+    }
     if width == 0 {
-        return;
+        return false;
     }
     let gutter_width = line_length(prefix);
     let content_width = width.saturating_sub(gutter_width).max(1);
     if matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
         && gutter_width < width
-        && line_length(&segments[start..]) <= content_width
+        && prose_fits_width(&segments[start..], content_width, tab_size)
     {
-        return;
+        if max_height != usize::MAX {
+            // The complete expanded run fits one visible row, so this keeps
+            // the existing short-line segment boundaries without hidden work.
+            expand_prose_tabs(segments, start, tab_size);
+        }
+        return false;
     }
 
     let mut text = take_styled_text(segments, start);
     text.justify = justify;
+    text.tab_size = tab_size;
+    let mut lines = if max_height == usize::MAX {
+        text.wrap(content_width)
+    } else {
+        // Text keeps logical-final-line information for full justification.
+        // One extra row tells the event loop when the viewport ends inside a
+        // paragraph, without rendering that paragraph's hidden suffix.
+        text.wrap_visible(
+            content_width,
+            max_height.saturating_add(1),
+            justify,
+            text.overflow,
+            text.no_wrap,
+        )
+    };
+    let truncated = lines.len() > max_height;
+    lines.truncate(max_height);
     let gutter_limit = width - content_width;
-    for (index, mut line) in text.wrap(content_width).into_iter().enumerate() {
+    for (index, mut line) in lines.into_iter().enumerate() {
         if index > 0 {
             segments.push(Segment::line());
             segments.extend(adjust_line_length(
@@ -1643,6 +1735,12 @@ fn wrap_prose(
             .collect();
         segments.extend(adjust_line_length(rendered, content_width, None, false));
     }
+    if truncated {
+        // A visible empty final row still needs a terminator so padding does
+        // not mistake it for the cursor position after the preceding row.
+        segments.push(Segment::line());
+    }
+    truncated
 }
 
 fn pad_segments_to_width(segments: Vec<Segment<'_>>, width: usize) -> Vec<Segment<'_>> {
@@ -1805,6 +1903,66 @@ mod tests {
             assert_eq!(text.lines().filter(|row| row.starts_with('│')).count(), 3);
             assert!(!text.contains("after"));
             assert!(!text.contains('x'));
+        }
+    }
+
+    #[test]
+    fn height_budget_stops_within_wrapped_prose_before_padding() {
+        for source in [
+            format!(
+                "> - {}hidden end\n\nAfter",
+                "alpha **beta** [gamma delta](page) ".repeat(2_000)
+            ),
+            format!("> - **a{}hidden**\n\nAfter", "&#10;".repeat(2_000)),
+            format!("**a{}hidden**\n\nAfter", "&#10;".repeat(2_000)),
+        ] {
+            let markdown = Markdown::new(source);
+            for height in [1, 2, 5] {
+                // Inspect layout before the Renderable adapter can hide excess rows.
+                let segments = markdown.render_with_theme(18, None, height);
+                let plain: String = segments
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect();
+                assert_eq!(plain.lines().count(), height);
+                assert!(plain.lines().all(|line| cells::cell_len(line) == 18));
+                assert!(!plain.contains("hidden"));
+                assert!(!plain.contains("After"));
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_newlines_keep_empty_rows_and_container_prefixes() {
+        use crate::renderables::{Renderable, truncate_rendered_height};
+
+        let console = Console::builder().width(18).build();
+        for source in [
+            "**a&#10;&#10;b**",
+            "**a&#10;&#10;**",
+            "&#10;&#10;",
+            "> - **a&#10;&#10;b**",
+            "> [a&#10;&#10;](page)",
+        ] {
+            for justify in [
+                JustifyMethod::Default,
+                JustifyMethod::Center,
+                JustifyMethod::Right,
+                JustifyMethod::Full,
+            ] {
+                let markdown = Markdown::new(source).justify(justify);
+                let options = console.options();
+                let full = Renderable::render(&markdown, &console, &options);
+                for height in 1..=5 {
+                    let visible =
+                        Renderable::render(&markdown, &console, &options.update_height(height));
+                    assert_eq!(
+                        visible,
+                        truncate_rendered_height(full.clone(), height),
+                        "source={source:?}, height={height}, justify={justify:?}"
+                    );
+                }
+            }
         }
     }
 

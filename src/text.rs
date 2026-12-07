@@ -1530,7 +1530,7 @@ impl Text {
 
     /// Lay out the visible prefix without expanding hidden tabs, cloning the
     /// whole source, or materializing all of a long paragraph's wrapped rows.
-    fn wrap_visible(
+    pub(crate) fn wrap_visible(
         &self,
         width: usize,
         height: usize,

@@ -69,6 +69,14 @@ and ordinary inline code without requiring Syntax. Python Rich 13.9.4 Text
 rendering independently established the tab-stop expectations; fixture files
 are unchanged.
 
+Bounded Markdown regressions in `tests/e2e_markdown.rs` compare exact styled
+rows with the prefix of full output across paragraph alignments, nested lists,
+quotes, footnotes, all heading levels, themes, Unicode tabs and links. Oversized
+visible/hidden tabs, hard breaks and decoded empty rows exercise bounded expansion.
+An inline test verifies that prose layout stops before the final clipping
+adapter. These establish the Rust viewport contract without regenerating
+Python fixtures or claiming bounded parsing and table measurement.
+
 ThemeGuard regressions in `src/console.rs` exercise out-of-order destruction,
 manual pop followed by replacement, inherited layers and replacement barriers,
 cross-thread guard movement, normal nesting, and unwind cleanup. They verify

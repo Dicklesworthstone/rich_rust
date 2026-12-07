@@ -75,11 +75,13 @@ startup can be retried after a custom column panics. Dropping the last Progress
 handle during an unwind skips the final user-rendered snapshot.
 
 Markdown block-spacing regressions cover rules, paragraphs, headings, code
-fences, lists, and blockquotes. When a height is specified, rendering stops
-at completed block or item boundaries and limits fenced code to the remaining
-rows. A visible paragraph can still require full layout. Tables measure later
-rows to preserve natural column widths, retain at most one body row per
-available display row, and limit drawing to the visible region.
+fences, lists, and blockquotes. Explicit heights bound prose and heading layout
+through Text's visible-row path, including tabs, decoded line breaks, nested gutters,
+footnotes and justification. Code fences also receive the remaining row budget.
+Styled-prefix and oversized-tab regressions cover both public rendering and
+layout before final clipping. Parsing/source storage remain document-wide.
+Tables measure later rows to preserve natural column widths, retain at most
+one body row per available display row, and limit drawing to the visible region.
 
 JSON rendering into a fixed-height region stops traversing once its tokens
 cover the visible prefix and wrapping lookahead. Unsorted objects retain

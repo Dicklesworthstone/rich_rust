@@ -1415,6 +1415,13 @@ Through `Renderable`, Markdown honors explicit height limits while retaining
 styles and hyperlinks in visible rows. Zero-width or zero-height allocations
 produce no output. For both Markdown and Syntax, terminal `max_height` alone
 allows ordinary scrolling output; an explicit `height` is capped by `max_height`.
+Paragraphs and heading bodies use the bounded Text layout path, including
+nested lists, blockquotes, and footnotes. Hidden rows do not expand their tabs
+or materialize their wrapped output. Alignment, full justification, and heading
+frames retain the same visible rows as a complete render. Parsing and source
+storage still cover the document, and tables still measure offscreen cells to
+allocate stable column widths.
+Decoded line breaks preserve empty rows and repeat nested container prefixes.
 
 ### Pretty / Inspect
 

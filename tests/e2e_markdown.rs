@@ -2835,3 +2835,149 @@ fn test_md_zero_console_tab_size_uses_rich_default_stops() {
         );
     }
 }
+
+#[test]
+fn bounded_markdown_prose_retains_the_complete_styled_prefix() {
+    fn rows(segments: Vec<Segment<'_>>) -> Vec<Vec<Segment<'_>>> {
+        let mut rows = rich_rust::segment::split_lines(segments.into_iter());
+        if rows.last().is_some_and(Vec::is_empty) {
+            rows.pop();
+        }
+        rows
+    }
+
+    let sources = [
+        "alpha **beta gamma** [delta e\u{301} 界 zeta](https://example.com)\ttail",
+        "first **styled words**  \n[second line words](page)  \nthird\tline words",
+        "**a&#10;&#10;b** [linked&#10;words](page)&#10;&#10;",
+        "> - alpha **beta gamma** [delta zeta](page)\n>   continued words  \n>   next line\n>\n>   another paragraph\n\nOutside",
+        "9. alpha beta gamma delta\n\n   more [linked words](page)\n\n10. final words",
+        "Text[^note] with more words.\n\n[^note]: alpha **beta gamma** [delta](page)\ttail",
+        "## alpha **beta gamma** [delta](page)\ttail\n\nAfter",
+        "> # alpha **beta** [gamma delta](page)\tepsilon\n>\n> ## next heading with many words\n>\n> ### final heading text",
+        "# Heading\n\n| left | right |\n| --- | ---: |\n| [a](page)\tb | `c d` |\n\n![icon](image.png) alpha beta gamma delta",
+    ];
+    for tab_size in [0, 4] {
+        let console = Console::builder()
+            .width(40)
+            .height(2)
+            .tab_size(tab_size)
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("markdown.paragraph", "cyan"),
+                        ("markdown.strong", "bold yellow"),
+                        ("markdown.link_url", "underline green"),
+                        ("markdown.block_quote", "italic blue"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        for source in sources {
+            for justify in [
+                JustifyMethod::Default,
+                JustifyMethod::Center,
+                JustifyMethod::Right,
+                JustifyMethod::Full,
+            ] {
+                for hyperlinks in [true, false] {
+                    let markdown = Markdown::new(source)
+                        .justify(justify)
+                        .hyperlinks(hyperlinks);
+                    for width in [2, 9, 20] {
+                        let options = console.options().update_width(width);
+                        let complete = rows(Renderable::render(&markdown, &console, &options));
+                        for height in [
+                            0,
+                            1,
+                            2,
+                            3,
+                            complete.len() / 2,
+                            complete.len(),
+                            complete.len() + 1,
+                        ] {
+                            let visible = rows(Renderable::render(
+                                &markdown,
+                                &console,
+                                &options.update_dimensions(width, height),
+                            ));
+                            assert_eq!(
+                                visible,
+                                complete[..height.min(complete.len())],
+                                "source={source:?}, width={width}, height={height}, tab={tab_size}, justify={justify:?}, hyperlinks={hyperlinks}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_markdown_prose_skips_hidden_tab_expansion() {
+    let console = Console::builder().width(18).tab_size(usize::MAX).build();
+    let reference = Console::builder().width(18).tab_size(64).build();
+    let long_paragraph = format!("{}\thidden", "visible words ".repeat(50_000));
+    for source in [
+        "[alpha\tomega](page)",
+        "> - [alpha\tomega](page)",
+        "first  \n**hidden\ttail**",
+        long_paragraph.as_str(),
+    ] {
+        let markdown = Markdown::new(source);
+        for justify in [
+            JustifyMethod::Default,
+            JustifyMethod::Center,
+            JustifyMethod::Right,
+            JustifyMethod::Full,
+        ] {
+            let markdown = markdown.clone().justify(justify);
+            let actual = Renderable::render(
+                &markdown,
+                &console,
+                &console.options().update_dimensions(18, 1),
+            );
+            let expected = Renderable::render(
+                &markdown,
+                &reference,
+                &reference.options().update_dimensions(18, 1),
+            );
+            assert_eq!(actual, expected, "justify={justify:?}");
+            let plain: String = actual.iter().map(|segment| segment.text.as_ref()).collect();
+            assert_eq!(plain.lines().count(), 1);
+            assert_eq!(rich_rust::cells::cell_len(&plain), 18);
+            assert!(!plain.contains("hidden"));
+        }
+    }
+}
+
+#[test]
+fn bounded_markdown_headings_keep_frame_prefixes_without_hidden_tabs() {
+    let console = Console::builder().width(18).tab_size(usize::MAX).build();
+    let reference = Console::builder().width(18).tab_size(64).build();
+    for marker in ["#", "##", "###", "####", "#####", "######"] {
+        for prefix in ["", "> ", "> - "] {
+            let source = format!("{prefix}{marker} [alpha\tomega](page)");
+            let markdown = Markdown::new(source.clone());
+            for height in [1, 2, 3, 5] {
+                let actual = Renderable::render(
+                    &markdown,
+                    &console,
+                    &console.options().update_dimensions(18, height),
+                );
+                let expected = Renderable::render(
+                    &markdown,
+                    &reference,
+                    &reference.options().update_dimensions(18, height),
+                );
+                assert_eq!(actual, expected, "source={source:?}, height={height}");
+                let plain: String = actual.iter().map(|segment| segment.text.as_ref()).collect();
+                assert!(plain.lines().count() <= height);
+                assert!(!plain.contains('\t'));
+            }
+        }
+    }
+}

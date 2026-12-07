@@ -3064,6 +3064,17 @@ precedence over matching built-ins without hiding other built-in themes.
 document shares its parsed source and registries. Unknown grammars and themes
 retain the established independent, source-preserving fallbacks.
 
+With an explicit height, Markdown prose and heading bodies reuse bounded Text
+layout instead of expanding every tab and wrapping all hidden rows. Remaining
+rows account for container gutters, hard/decoded line breaks, the H1 top border and the H2
+leading blank row. Clipped heading frames do not move their bottom border into
+the visible body. Center/right alignment, paragraph-final full justification,
+styles and hyperlinks preserve the complete render's visible prefix. This
+bounds layout and tab expansion; parsing/source storage and table width
+measurement retain their existing whole-document behavior.
+Decoded line breaks retain empty rows and repeat nested container prefixes in
+both full and bounded output.
+
 The default non-Rust `python-rich-default` Syntax theme maps lexical scopes to
 its compatibility palette. Strings, comments, escapes, interpolation expressions,
 imports and declarations keep their semantic styles through excerpts, wrapping,
