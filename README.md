@@ -1298,10 +1298,17 @@ indentation and physical source line numbers. `plain_text()` retains the
 original input. Custom syntax sets should be loaded with newline support;
 `load_syntaxes_from_folder` now does this automatically.
 
+Custom syntax registries control tokenization even when a replacement grammar
+uses the name `Rust` or the `.rs` extension. Its rules and multiline state apply
+with the default palette, explicit themes, and the Console's theme fallback.
+
 `stylize_range` overlays a source range using one-based physical line numbers
 and zero-based Unicode character columns after dedenting and tab expansion.
 Ranges retain their alignment through excerpts, wrapping, and cropping;
 `stylize_range_before` places a range style beneath existing styles.
+`highlight_range` preserves the visible part of a marked range that continues
+past the returned excerpt, including hyperlinks and overlapping style layers.
+Endpoints must still refer to lines that exist in the original source.
 
 In layouts and other containers, Syntax respects allocated width and explicit
 height, including empty viewports. Tab expansion and padding are bounded by the

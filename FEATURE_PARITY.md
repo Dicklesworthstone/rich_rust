@@ -148,6 +148,14 @@ changing the original source or discarding definition bodies. Public regressions
 exercise Unicode aliases, distinct labels, repeated resizing, exact row widths,
 source retention, and styles/hyperlinks across expanded spaces.
 
+Syntax's default palette honors scoped custom grammars named `Rust`, including
+selection through `.rs` filenames and multiline parser state. Source styles in
+`highlight_range` clip to the returned prefix when their endpoints exist in the
+original source; hidden or nonexistent ranges do not leak into the excerpt.
+Four E2E regressions cover custom rules, theme fallback, CRLF/tab normalization,
+Unicode, source links, style precedence, wrapping and explicit height. The
+bundled grammar's existing Python compatibility behavior remains unchanged.
+
 Tables also honor explicit height across titles, borders, headers, body rows,
 padding, leading, footers, and captions. Zero dimensions avoid child callbacks;
 fully offscreen cells skip rendering while all rows still contribute width

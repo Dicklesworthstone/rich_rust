@@ -49,6 +49,133 @@ fn syntax_style_at(text: &Text, needle: &str) -> Style {
         .unwrap_or_default()
 }
 
+fn custom_rust_grammar() -> std::sync::Arc<syntect::parsing::SyntaxSet> {
+    let definition = syntect::parsing::SyntaxDefinition::load_from_str(
+        r"%YAML 1.2
+---
+name: Rust
+file_extensions: [rs]
+scope: source.rust
+contexts:
+  main:
+    - match: 'BEGIN'
+      push:
+        - meta_scope: string.quoted.other.custom-rust
+        - match: 'END'
+          pop: true
+    - match: '\blet\b'
+      scope: comment.line.custom-rust
+    - match: '\bwidget\b'
+      scope: entity.name.function.custom-rust
+    - match: '^\t(RUN)'
+      captures:
+        1: keyword.control.custom-rust
+...
+",
+        true,
+        None,
+    )
+    .expect("custom Rust grammar");
+    let mut builder = syntect::parsing::SyntaxSetBuilder::new();
+    builder.add(definition);
+    std::sync::Arc::new(builder.build())
+}
+
+#[test]
+fn custom_rust_grammars_keep_their_rules_with_the_default_palette() {
+    let registry = custom_rust_grammar();
+    let source = "BEGIN\r\n界\tinside\r\nEND\r\nlet widget\r\n\tRUN";
+    let expected = "BEGIN\n界  inside\nEND\nlet widget\n    RUN";
+    let string_color = Color::from_rgb(230, 219, 116);
+    for syntax in [
+        Syntax::new(source, "rust"),
+        Syntax::new(source, "rs"),
+        Syntax::from_source_path(source, "example.rs"),
+    ] {
+        let syntax = syntax.syntax_set(std::sync::Arc::clone(&registry));
+        assert_eq!(syntax.plain_text(), source);
+        let rendered = syntax.render(None).expect("custom Rust rendering");
+        let plain: String = rendered
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, expected);
+
+        for theme in ["python-rich-default", "unknown-test-theme"] {
+            let highlighted = syntax.clone().theme(theme).highlight(source);
+            assert_eq!(highlighted.plain(), format!("{expected}\n"));
+            for (token, color) in [
+                ("inside", string_color.clone()),
+                ("let", Color::from_rgb(149, 144, 119)),
+                ("widget", Color::from_rgb(166, 226, 46)),
+                ("RUN", Color::from_rgb(102, 217, 239)),
+            ] {
+                assert_eq!(
+                    syntax_style_at(&highlighted, token).color,
+                    Some(color),
+                    "{theme}: {token}"
+                );
+            }
+        }
+
+        let excerpt = syntax.highlight_range(source, 2..=2);
+        assert_eq!(excerpt.plain(), "BEGIN\n界  inside\n");
+        assert_eq!(
+            syntax_style_at(&excerpt, "inside").color,
+            Some(string_color.clone())
+        );
+    }
+}
+
+#[test]
+fn custom_rust_grammar_excerpts_keep_scopes_and_links_through_bounded_wrapping() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::style::Attributes;
+
+    let link = "https://example.com/source/2";
+    let syntax = Syntax::from_source_path("BEGIN\r\n界\tinside\r\nEND\r\nlet widget", "example.rs")
+        .syntax_set(custom_rust_grammar())
+        .line_range(2..=2)
+        .line_numbers(true)
+        .highlight_lines([2])
+        .word_wrap(Some(4))
+        .stylize_range(Style::new().underline().link(link), (2, 0)..(2, 9));
+    let console = Console::builder().width(8).build();
+    let full = Renderable::render(&syntax, &console, &console.options());
+    let plain: String = full.iter().map(|segment| segment.text.as_ref()).collect();
+    assert_eq!(plain, "❱ 2 界  \n    insi\n    de  \n");
+    let linked: String = full
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some(link))
+        })
+        .map(|segment| {
+            let style = segment.style.as_ref().unwrap();
+            assert_eq!(style.color, Some(Color::from_rgb(230, 219, 116)));
+            assert!(style.attributes.contains(Attributes::UNDERLINE));
+            segment.text.as_ref()
+        })
+        .collect();
+    assert_eq!(linked, "界  inside");
+
+    for height in 1..=3 {
+        let limited =
+            Renderable::render(&syntax, &console, &console.options().update_height(height));
+        let expected: Vec<_> = rich_rust::segment::split_lines(full.iter().cloned())
+            .into_iter()
+            .take(height)
+            .collect();
+        let mut actual = rich_rust::segment::split_lines(limited.into_iter());
+        if actual.last().is_some_and(Vec::is_empty) {
+            let _ = actual.pop();
+        }
+        assert_eq!(actual, expected, "height {height}");
+    }
+}
+
 #[test]
 fn indent_guides_follow_the_next_statement_across_blank_lines() {
     // Rich 13.9.4, tab_size=4. A partial indent level contributes only spaces.
@@ -766,6 +893,136 @@ fn highlight_range_retains_plain_prefix_and_multiline_lexer_context() {
     let fallback = Syntax::new("", "no-such-lexer").theme("no-such-theme");
     assert_eq!(fallback.highlight("").plain(), "\n");
     assert_eq!(fallback.highlight("a\tb\n\n").plain(), "a   b\n\n");
+}
+
+#[test]
+fn highlight_range_clips_source_styles_without_losing_links_or_precedence() {
+    use rich_rust::style::Attributes;
+
+    let source = "\u{feff}\tlet 界 = 1;\r\n    e\u{301}\t= 2;\r\n    hidden\r\n    tail";
+    let link = "https://example.com/diagnostic";
+    let underlay = Style::new().bold().color(Color::from_ansi(1));
+    let diagnostic = Style::new().underline().link(link);
+    let green = Style::new().color(Color::from_ansi(2));
+    let blue = Style::new().color(Color::from_ansi(4));
+    let syntax = Syntax::new("", "rust")
+        .dedent(true)
+        .stylize_range_before(underlay.clone(), (1, 2)..(4, usize::MAX))
+        .stylize_range(diagnostic.clone(), (1, 5)..(4, 2))
+        .stylize_range(green.clone(), (2, 4)..(4, 1))
+        .stylize_range(blue.clone(), (2, 6)..(4, 1));
+    let excerpt = syntax.highlight_range(source, ..=2);
+    // Highlighting receives source directly; dedent belongs to the framed
+    // render path. Coordinates here follow normalized, expanded-tab text.
+    assert_eq!(excerpt.plain(), "    let 界 = 1;\n    e\u{301}   = 2;\n");
+    assert_eq!(excerpt.len(), 29);
+    for (style, start) in [(underlay, 2), (diagnostic, 5), (green, 19), (blue, 21)] {
+        let spans: Vec<_> = excerpt
+            .spans()
+            .iter()
+            .filter(|span| span.style == style)
+            .map(|span| (span.start, span.end))
+            .collect();
+        assert_eq!(spans, [(start, 29)]);
+    }
+    let keyword = syntax_style_at(&excerpt, "let");
+    assert_eq!(keyword.color, Some(Color::from_rgb(102, 217, 239)));
+    assert!(keyword.attributes.contains(Attributes::BOLD));
+    assert!(!keyword.attributes.contains(Attributes::UNDERLINE));
+    assert_eq!(
+        syntax_style_at(&excerpt, "e\u{301}").color,
+        Some(Color::from_ansi(2))
+    );
+    assert_eq!(
+        syntax_style_at(&excerpt, "   = 2;").color,
+        Some(Color::from_ansi(4))
+    );
+    let linked: String = excerpt
+        .render("")
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some(link))
+        })
+        .map(|segment| {
+            let style = segment.style.as_ref().unwrap();
+            assert!(
+                style
+                    .attributes
+                    .contains(Attributes::BOLD | Attributes::UNDERLINE)
+            );
+            segment.text.as_ref()
+        })
+        .collect();
+    assert_eq!(linked, "et 界 = 1;\n    e\u{301}   = 2;\n");
+
+    let full = syntax.highlight(source);
+    for last_line in 1..=4 {
+        let excerpt = syntax.highlight_range(source, ..=last_line);
+        assert_eq!(
+            excerpt.render(""),
+            full.slice(0, excerpt.len()).render(""),
+            "line {last_line}"
+        );
+    }
+}
+
+#[test]
+fn highlight_range_rejects_missing_endpoints_and_keeps_real_eof_coordinates() {
+    let source = "let x = 1;\nend";
+    let plain = Syntax::new("", "rust");
+    let mark = Style::new()
+        .underline()
+        .link("https://example.com/diagnostic");
+    let invalid = plain
+        .clone()
+        .stylize_range(mark.clone(), (0, 0)..(1, 2))
+        .stylize_range(mark.clone(), (1, 0)..(3, 0))
+        .stylize_range(mark.clone(), (1, 3)..(1, 3))
+        .stylize_range(mark.clone(), (2, 1)..(1, 8))
+        .stylize_range(mark.clone(), (1, usize::MAX)..(1, usize::MAX))
+        .stylize_range(mark.clone(), (3, 0)..(usize::MAX, 0));
+    for last_line in 0..=3 {
+        assert_eq!(
+            invalid.highlight_range(source, ..=last_line).render(""),
+            plain.highlight_range(source, ..=last_line).render(""),
+            "line {last_line}"
+        );
+    }
+    let hidden = plain.clone().stylize_range(mark.clone(), (2, 0)..(2, 3));
+    assert_eq!(
+        hidden.highlight_range(source, ..=1).render(""),
+        plain.highlight_range(source, ..=1).render("")
+    );
+
+    let to_eof = plain.stylize_range(mark, (1, 0)..(3, usize::MAX));
+    let terminated = "let x = 1;\nend\n";
+    for last_line in 1..=3 {
+        let excerpt = to_eof.highlight_range(terminated, ..=last_line);
+        let linked: String = excerpt
+            .render("")
+            .iter()
+            .filter(|segment| {
+                segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.link.is_some())
+            })
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(linked, excerpt.plain());
+    }
+    let empty = Syntax::new("", "text");
+    assert_eq!(
+        empty
+            .clone()
+            .stylize_range(Style::new().underline(), (1, 0)..(2, 0))
+            .highlight("")
+            .render(""),
+        empty.highlight("").render("")
+    );
 }
 
 #[test]

@@ -925,6 +925,7 @@ impl Syntax {
             text = text.expand_tabs(self.tab_size);
         }
         if !self.stylized_ranges.is_empty() {
+            let source_line_count = code.split('\n').count();
             let mut starts = vec![0];
             starts.extend(
                 text.plain()
@@ -934,11 +935,23 @@ impl Syntax {
             );
             let end = text.len();
             let position = |(line, column): (usize, usize)| -> Option<usize> {
-                let start = *starts.get(line.checked_sub(1)?)?;
+                let index = line.checked_sub(1)?;
+                if index >= source_line_count {
+                    return None;
+                }
+                // Validate coordinates against the original source. A valid
+                // endpoint beyond the returned prefix clips to its end; the
+                // final newline added above does not create a source line.
+                let Some(&start) = starts.get(index) else {
+                    return Some(end);
+                };
                 let limit = starts.get(line).map_or(end, |next| next - 1);
                 Some(start.saturating_add(column).min(limit))
             };
             for mark in &self.stylized_ranges {
+                if mark.range.is_empty() {
+                    continue;
+                }
                 if let (Some(start), Some(end)) =
                     (position(mark.range.start), position(mark.range.end))
                 {
@@ -1300,7 +1313,12 @@ impl Syntax {
         background: &'a Color,
         keep_newlines: bool,
     ) -> impl FnMut(&str, Option<&mut Text>) + 'a {
-        let use_python_rich_rust = use_python_rich_theme && Self::is_rust_language(&syntax.name);
+        // The compatibility scanner describes the bundled Rust grammar only.
+        // A scoped registry may replace Rust's rules while retaining its name;
+        // honor that parser just as we do for every other custom language.
+        let use_python_rich_rust = use_python_rich_theme
+            && std::ptr::eq(ps, &raw const *SYNTAX_SET)
+            && Self::is_rust_language(&syntax.name);
         let mut highlighter = HighlightLines::new(syntax, theme);
         let ansi_theme = self.ansi_theme();
         let scope_theme = ansi_theme.or_else(|| {

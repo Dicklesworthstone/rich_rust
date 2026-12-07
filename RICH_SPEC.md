@@ -3006,6 +3006,17 @@ or cropping. `stylize_range` overlays existing styles; `stylize_range_before`
 applies underneath them. Excerpts retain source coordinates, and visible range
 styles and links survive wrapping and viewport clipping.
 
+`Syntax::highlight_range` clips valid source-coordinate styles to the returned
+text when the marked range continues beyond the requested excerpt. Coordinates
+are validated against the original normalized source, so a synthesized final
+newline does not make a missing endpoint valid. Unicode columns, expanded tabs,
+underlay/overlay ordering and hyperlinks retain their usual meaning.
+
+Scoped syntax registries remain authoritative under the default palette. A
+custom grammar named Rust uses its own parser and lexical scopes, including
+multiline state and filename detection. The Rust compatibility scanner applies
+only to the bundled registry.
+
 When Syntax wrapping is enabled, the effective code width is the smaller of
 the requested wrap limit and the allocated frame minus actual horizontal
 padding and the line-number gutter. Reserving that space before wrapping keeps

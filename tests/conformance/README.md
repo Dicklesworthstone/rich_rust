@@ -274,6 +274,13 @@ token colors, theme precedence and fallback, nested/table reflow, emphasis,
 hyperlinks and literal unknown-language source. Existing Python fixtures remain
 unchanged; these tests specify the Rust registry composition API.
 
+Four further Syntax E2E regressions check custom Rust grammar selection and
+source-range styling in clipped highlights. They assert independent custom
+scope colors, exact visible span bounds, Unicode/tab coordinates, hyperlink and
+style precedence, and bounded wrapped rows. Missing source endpoints remain
+invalid even when highlighting adds a final newline. These tests specify Rust
+registry and composition behavior; no Python fixtures were regenerated.
+
 Padded Syntax regressions in `tests/e2e_syntax.rs` reserve padding and gutters
 before wrapping, then reconstruct styled Unicode source across panel resizes.
 Exact output cases cover automatic/fixed columns, line numbering, height limits,
