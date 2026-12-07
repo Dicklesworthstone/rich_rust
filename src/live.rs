@@ -404,6 +404,13 @@ impl Live {
         self
     }
 
+    /// Whether this handle currently has an active display registration.
+    /// Clones share this state; an enclosing Live may continue after this one stops.
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        self.inner.started.load(Ordering::Acquire)
+    }
+
     /// Start the Live display.
     ///
     /// Failed initialization releases this registration and attempts terminal

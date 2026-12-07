@@ -1660,6 +1660,451 @@ fn test_status_drop_safety() {
     // No panic or resource leak
 }
 
+mod status_runtime {
+    use super::*;
+    use rich_rust::renderables::Renderable;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Barrier, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    #[derive(Clone, Default)]
+    struct Sink {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl Sink {
+        fn output(&self) -> String {
+            String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+        }
+
+        fn clear(&self) {
+            self.bytes.lock().unwrap().clear();
+        }
+
+        fn check(&self) -> io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "status sink failed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.check()?;
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.check()
+        }
+    }
+
+    fn options(frame: &'static str) -> StatusOptions {
+        StatusOptions {
+            spinner: Spinner::custom(vec![frame]).speed(0.0),
+            live_options: LiveOptions {
+                auto_refresh: false,
+                transient: true,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        }
+    }
+
+    fn snapshot(status: &Status, console: &Console) -> Vec<Segment<'static>> {
+        status
+            .render(console, &console.options())
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect()
+    }
+
+    fn plain(segments: &[Segment<'_>]) -> String {
+        segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn messages_preserve_styles_links_and_active_spinner_theme() {
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .width(40)
+                .theme(
+                    Theme::from_style_definitions([("status.spinner", "underline yellow")], true)
+                        .unwrap(),
+                )
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        let message_style = Style::new().bold().link("https://example.test/status");
+        let status = Status::with_options(
+            &console,
+            Text::styled("Loading 界", message_style.clone()),
+            options("A"),
+        )
+        .unwrap();
+        assert!(status.is_started());
+        assert!(Arc::ptr_eq(status.console(), &console));
+        assert_eq!(sink.output(), "Loading 界\n");
+
+        let rendered = snapshot(&status, &console);
+        assert_eq!(plain(&rendered), "A Loading 界");
+        assert_eq!(rendered[0].style, Some(console.get_style("status.spinner")));
+        assert_eq!(
+            rendered
+                .iter()
+                .find(|segment| segment.text == "Loading 界")
+                .unwrap()
+                .style,
+            Some(message_style.clone())
+        );
+        {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions([("status.spinner", "magenta")], true).unwrap(),
+                true,
+            );
+            assert_eq!(
+                snapshot(&status, &console)[0].style,
+                Some(Style::parse("magenta").unwrap())
+            );
+        }
+        assert_eq!(
+            snapshot(&status, &console)[0].style,
+            Some(Style::parse("underline yellow").unwrap())
+        );
+
+        status.set_spinner(Spinner::custom(vec!["B"]).style(Style::new()));
+        let rendered = snapshot(&status, &console);
+        assert_eq!(plain(&rendered), "B Loading 界");
+        assert_eq!(rendered[0].style.clone().unwrap_or_default(), Style::new());
+        assert_eq!(
+            rendered
+                .iter()
+                .find(|segment| segment.text == "Loading 界")
+                .unwrap()
+                .style,
+            Some(message_style)
+        );
+
+        status.update("[bold]literal[/]");
+        assert_eq!(plain(&snapshot(&status, &console)), "B [bold]literal[/]");
+        status.update_with_spinner(
+            Text::styled("Finished", Style::parse("bold blue").unwrap()),
+            Spinner::custom(vec!["✓"]).style(Style::parse("green").unwrap()),
+        );
+        let rendered = snapshot(&status, &console);
+        assert_eq!(plain(&rendered), "✓ Finished");
+        assert_eq!(rendered[0].style, Some(Style::parse("green").unwrap()));
+        assert_eq!(
+            rendered.last().unwrap().style,
+            Some(Style::parse("bold blue").unwrap())
+        );
+        status.update("");
+        assert_eq!(plain(&snapshot(&status, &console)), "✓");
+        assert_eq!(
+            sink.output(),
+            "Loading 界\n",
+            "updates must not print in fallback mode"
+        );
+    }
+
+    #[test]
+    fn fallback_starts_once_per_cycle_and_retries_failed_output() {
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        let status = Status::with_options(&console, "first", options("A")).unwrap();
+        status.start().unwrap();
+        status.update("second");
+        status.refresh().unwrap();
+        assert_eq!(sink.output(), "first\n");
+
+        status.stop().unwrap();
+        status.stop().unwrap();
+        assert!(!status.is_started());
+        status.refresh().unwrap();
+        sink.fail.store(true, Ordering::SeqCst);
+        assert_eq!(
+            status.start().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!status.is_started(), "a failed start must remain retriable");
+        sink.fail.store(false, Ordering::SeqCst);
+        status.start().unwrap();
+        status.start().unwrap();
+        assert!(status.is_started());
+        assert_eq!(sink.output(), "first\nsecond\n");
+        status.stop().unwrap();
+        drop(status);
+        assert_eq!(sink.output(), "first\nsecond\n");
+
+        sink.fail.store(true, Ordering::SeqCst);
+        let error = Status::with_options(&console, "startup failure", options("A"))
+            .err()
+            .expect("the constructor must return its startup write error");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn invalid_refresh_rates_return_input_errors_without_output() {
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        for rate in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+        ] {
+            let mut settings = options("A");
+            settings.live_options.refresh_per_second = rate;
+            let error = Status::with_options(&console, "invalid", settings)
+                .err()
+                .expect("invalid refresh rate should be rejected");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "rate={rate}");
+        }
+        assert!(sink.output().is_empty());
+    }
+
+    #[test]
+    fn concurrent_phase_updates_render_coherent_snapshots() {
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        let status = Status::with_options(&console, "phase 0", options("0")).unwrap();
+        let phases = [
+            ("0", "phase 0"),
+            ("1", "phase 1"),
+            ("2", "phase 2"),
+            ("3", "phase 3"),
+        ];
+        let barrier = Barrier::new(phases.len() + 1);
+        thread::scope(|scope| {
+            for (frame, message) in phases {
+                let status = &status;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        status.update_with_spinner(message, Spinner::custom(vec![frame]));
+                    }
+                });
+            }
+            barrier.wait();
+            for _ in 0..500 {
+                let rendered = plain(&snapshot(&status, &console));
+                assert!(
+                    phases
+                        .iter()
+                        .any(|(frame, message)| rendered == format!("{frame} {message}")),
+                    "a frame mixed two phases: {rendered:?}"
+                );
+            }
+        });
+        status.update_with_spinner("ready", Spinner::custom(vec!["✓"]));
+        assert_eq!(plain(&snapshot(&status, &console)), "✓ ready");
+        assert_eq!(sink.output(), "phase 0\n");
+    }
+
+    #[test]
+    fn fallback_writer_can_update_status_without_holding_its_state_lock() {
+        type Callback = Arc<dyn Fn() + Send + Sync>;
+        struct CallbackWriter {
+            sink: Sink,
+            callback: Arc<Mutex<Option<Callback>>>,
+        }
+        impl Write for CallbackWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let callback = self.callback.lock().unwrap().clone();
+                if let Some(callback) = callback {
+                    callback();
+                }
+                self.sink.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.sink.flush()
+            }
+        }
+
+        let sink = Sink::default();
+        let callback = Arc::new(Mutex::new(None::<Callback>));
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .file(Box::new(CallbackWriter {
+                    sink: sink.clone(),
+                    callback: Arc::clone(&callback),
+                }))
+                .build(),
+        );
+        let status =
+            Arc::new(Status::with_options(&console, "before callback", options("A")).unwrap());
+        let weak_status = Arc::downgrade(&status);
+        *callback.lock().unwrap() = Some(Arc::new(move || {
+            let status = weak_status.upgrade().unwrap();
+            assert!(status.is_started());
+            status.update("from writer callback");
+        }));
+        status.stop().unwrap();
+        sink.clear();
+        let (sender, receiver) = mpsc::channel();
+        let worker_status = Arc::clone(&status);
+        let worker = thread::spawn(move || {
+            sender.send(worker_status.start()).unwrap();
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Status held its state lock while invoking a writer")
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(sink.output(), "before callback\n");
+        assert_eq!(
+            plain(&snapshot(&status, &console)),
+            "A from writer callback"
+        );
+        status.stop().unwrap();
+    }
+
+    #[test]
+    fn live_lifecycle_refresh_and_cleanup_are_observable() {
+        const CHILD: &str = "RICH_RUST_STATUS_LIVE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // TERM is process-wide. Isolate terminal capability selection so the
+            // test exercises Live even when the host test runner uses TERM=dumb.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "status_runtime::live_lifecycle_refresh_and_cleanup_are_observable",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("TERM", "xterm-256color")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "interactive status child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(true)
+                .color_system(ColorSystem::TrueColor)
+                .width(40)
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        assert!(console.is_interactive());
+        let status = Status::with_options(&console, "first", options("A")).unwrap();
+        assert!(status.is_started());
+        assert!(sink.output().contains("first"));
+        assert!(sink.output().contains("\x1b[?25l"));
+        sink.clear();
+        status.start().unwrap();
+        status.update(Text::styled(
+            "second",
+            Style::new().bold().link("https://example.test/next"),
+        ));
+        assert!(
+            sink.output().is_empty(),
+            "manual mode must defer updates until refresh"
+        );
+        status.refresh().unwrap();
+        assert!(sink.output().contains("second"));
+        sink.clear();
+        status.stop().unwrap();
+        assert!(!status.is_started());
+        assert!(sink.output().contains("\x1b[?25h"));
+        sink.clear();
+        status.stop().unwrap();
+        status.update("restarted");
+        status.refresh().unwrap();
+        assert!(sink.output().is_empty());
+        status.start().unwrap();
+        assert!(sink.output().contains("restarted"));
+
+        sink.fail.store(true, Ordering::SeqCst);
+        assert_eq!(
+            status.refresh().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(status.is_started());
+        assert_eq!(status.stop().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            !status.is_started(),
+            "cleanup errors must still retire the session"
+        );
+        sink.fail.store(false, Ordering::SeqCst);
+        status.start().unwrap();
+        assert!(status.is_started());
+        status.stop().unwrap();
+
+        let parent = Live::with_options(Arc::clone(&console), options("A").live_options)
+            .renderable(Text::new("parent content"));
+        parent.start(true).unwrap();
+        let child = Status::with_options(&console, "child content", options("B")).unwrap();
+        sink.clear();
+        child.refresh().unwrap();
+        assert!(sink.output().contains("parent content"));
+        assert!(sink.output().contains("child content"));
+        child.update("child updated");
+        sink.clear();
+        child.refresh().unwrap();
+        assert!(sink.output().contains("child updated"));
+        sink.clear();
+        child.stop().unwrap();
+        assert!(parent.is_started());
+        assert!(!child.is_started());
+        assert!(
+            !sink.output().contains("\x1b[?25h"),
+            "a nested status must not restore its parent's cursor"
+        );
+        sink.clear();
+        parent.stop().unwrap();
+        assert!(sink.output().contains("\x1b[?25h"));
+        child.start().unwrap();
+        assert!(child.is_started());
+        child.stop().unwrap();
+    }
+}
+
 // =============================================================================
 // PromptError
 // =============================================================================

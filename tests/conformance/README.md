@@ -88,6 +88,14 @@ Enter-default hints with styled or literal labels, all three default modes, and
 retry output. They exercise the Rust input/printing API without altering Python
 fixture expectations.
 
+Status regressions in `tests/e2e_interactive.rs` check styled and literal
+messages, links, semantic spinner themes, explicit styles, manual refresh,
+stop/restart, concurrent updates and output failures. Spinner regressions in
+`tests/progress_bar_viewport.rs` check deterministic elapsed-time frames,
+intervals/speed, direct measured composition, viewport bounds and progress
+completion markers. These establish the Rust status/clock API without changing
+Python fixtures or claiming the full Python spinner catalog.
+
 `pager_preserves_console_output_stream_in_pipelines` runs isolated subprocesses
 with independently captured stdout and stderr. A successful test pager transforms
 its input, proving that the external-child path ran; failed pagers must replay

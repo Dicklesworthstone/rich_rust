@@ -205,9 +205,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 
-use crate::console::Console;
-use crate::console::PrintOptions;
+use crate::console::{Console, ConsoleOptions, PrintOptions};
 use crate::live::{Live, LiveOptions};
+use crate::renderables::{Renderable, Spinner};
 use crate::segment::Segment;
 use crate::style::Style;
 use crate::text::Text;
@@ -220,158 +220,245 @@ use crate::text::Text;
 /// See the module-level RFC documentation for the rationale behind this value.
 pub const DEFAULT_MAX_INPUT_LENGTH: usize = 64 * 1024;
 
-/// A spinner + message context helper, inspired by Python Rich's `Console.status(...)`.
+/// Configure a status animation and its interactive Live display.
+#[derive(Debug, Clone)]
+pub struct StatusOptions {
+    /// Animation frames, timing, speed, and an optional explicit spinner style.
+    /// Without an explicit style, the active `status.spinner` theme style is used.
+    pub spinner: Spinner,
+    /// Interactive refresh, output redirection, and terminal cleanup settings.
+    /// Noninteractive consoles print the message once per start without a Live session.
+    pub live_options: LiveOptions,
+}
+
+impl Default for StatusOptions {
+    fn default() -> Self {
+        Self {
+            spinner: Spinner::simple().interval(Duration::from_millis(100)),
+            live_options: LiveOptions {
+                refresh_per_second: 10.0,
+                transient: true,
+                ..LiveOptions::default()
+            },
+        }
+    }
+}
+
+struct StatusState {
+    message: Text,
+    spinner: Spinner,
+    animation_started: Instant,
+    fallback_started: bool,
+    fallback_generation: usize,
+}
+
+#[derive(Clone)]
+struct StatusDisplay {
+    state: Arc<Mutex<StatusState>>,
+}
+
+impl StatusDisplay {
+    fn text(&self, console: &Console) -> Text {
+        let (message, spinner, elapsed) = {
+            let state = crate::sync::lock_recover(&self.state);
+            (
+                state.message.clone(),
+                state.spinner.clone(),
+                state.animation_started.elapsed(),
+            )
+        };
+        let frame = spinner.render_at_with_style(elapsed, console.get_style("status.spinner"));
+        let mut text = Text::new("");
+        text.justify = message.justify;
+        text.overflow = message.overflow;
+        text.no_wrap = message.no_wrap;
+        text.preserve_whitespace = message.preserve_whitespace;
+        text.tab_size = message.tab_size;
+        text.append_styled(&frame.text, frame.style.unwrap_or_default());
+        if !message.is_empty() {
+            text.append(" ");
+            text.append_text(&message);
+        }
+        text
+    }
+}
+
+impl Renderable for StatusDisplay {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        <Text as Renderable>::render(&self.text(console), console, options)
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect()
+    }
+}
+
+/// A configurable spinner with a styled message, backed by Live on interactive consoles.
 ///
-/// When the console is interactive (`Console::is_interactive()`), this starts a `Live`
-/// display that refreshes a single-line spinner. When the console is not interactive,
-/// it prints the message once and does not animate.
+/// Construction starts the display. [`stop`](Self::stop) reports terminal cleanup
+/// errors and [`start`](Self::start) can restart the same status with its current
+/// message and spinner. Dropping the status also stops it, without reporting errors.
+/// On noninteractive consoles, each start prints the current message once; updates,
+/// refreshes, and stop do not produce additional output.
 ///
-/// Dropping this value stops the live display.
+/// Strings remain literal. Pass a [`Text`] to retain styles, links, and layout options.
+/// The status itself implements [`Renderable`] for snapshots and composition.
 ///
-/// # Thread Safety
-///
-/// `Status` is `Send + Sync` and can be safely shared between threads. The
-/// [`update`](Status::update) method is safe to call concurrently from multiple
-/// threads — it performs a single atomic mutex write with poison recovery.
-///
-/// Updates are eventually consistent: the displayed message is guaranteed to
-/// reflect one of the recent `update()` calls within ~100ms (one refresh cycle).
-///
-/// # Design RFC: Atomic `Status::update` (bd-gg33)
-///
-/// ## Problem
-///
-/// `Status::update` currently performs two operations: (1) write the new message
-/// into `Arc<Mutex<String>>`, then (2) call `live.refresh()`. These are not
-/// atomic: another thread could update the message between steps 1 and 2,
-/// causing refresh to display a message from a different `update` call.
-///
-/// ## Options Evaluated
-///
-/// | Option | Approach | Complexity | Breaking? |
-/// |--------|----------|-----------|-----------|
-/// | A | Message versioning (u64 counter + Live version check) | Medium | No |
-/// | **B** | **Deferred refresh (remove explicit refresh call)** | **Low** | **No** |
-/// | C | Combined mutex (hold during refresh) | High | Potentially |
-/// | D | Document as known limitation | None | No |
-///
-/// ## Decision: Option B — Deferred Refresh
-///
-/// **Remove the explicit `live.refresh()` call from `update()`.**
-///
-/// Rationale:
-/// - `Live` already runs a timer-based refresh at `refresh_per_second: 10.0`
-///   (100 ms interval). The explicit `refresh()` call is redundant.
-/// - Removing it eliminates the race window entirely: `update()` becomes a
-///   single mutex write, which is inherently atomic.
-/// - No performance cost. The message is guaranteed to appear on the next
-///   scheduled refresh cycle (within ~100 ms), which is imperceptible.
-/// - Simplest implementation: fewer lines of code, fewer failure modes.
-///
-/// Alternatives rejected:
-/// - **Option A** (versioning): Adds complexity for no user-visible benefit.
-///   The race condition is cosmetic (self-corrects in one refresh cycle).
-/// - **Option C** (combined mutex): Risk of deadlock with Live's internal
-///   mutexes. Increased lock contention under heavy concurrent updates.
-/// - **Option D** (document only): Leaves an unnecessary race when a simple
-///   fix exists.
-///
-/// ## Migration
-///
-/// ```rust,ignore
-/// // Before (current):
-/// pub fn update(&self, message: impl Into<String>) {
-///     *crate::sync::lock_recover(&self.message) = message.into();
-///     if let Some(live) = &self.live {
-///         let _ = live.refresh();  // <-- race window here
-///     }
-/// }
-///
-/// // After (Option B):
-/// pub fn update(&self, message: impl Into<String>) {
-///     *crate::sync::lock_recover(&self.message) = message.into();
-///     // Live's timer-based refresh picks up the new message automatically.
-/// }
-/// ```
-///
-/// ## Test Plan
-///
-/// 1. Existing `test_status_non_interactive_prints_message_once` still passes.
-/// 2. New test: rapid concurrent `update()` calls from multiple threads,
-///    verifying no panics and final message is one of the expected values.
-/// 3. New test: `update()` after `Live` has stopped (no-op, no crash).
+/// `Status` is `Send + Sync`. Message and spinner updates replace a shared snapshot
+/// without doing I/O. An automatic Live refresh displays the latest snapshot; with
+/// manual refresh (including a manually refreshed enclosing Live), call
+/// [`refresh`](Self::refresh) when the display should change.
 pub struct Status {
-    message: Arc<Mutex<String>>,
+    console: Arc<Console>,
+    display: StatusDisplay,
     live: Option<Live>,
 }
 
 impl Status {
-    /// Start a status spinner with a message.
-    pub fn new(console: &Arc<Console>, message: impl Into<String>) -> io::Result<Self> {
-        let message = Arc::new(Mutex::new(message.into()));
-
-        if !console.is_interactive() {
-            {
-                let message = crate::sync::lock_recover(&message);
-                console.print_plain(&message);
-            }
-            return Ok(Self {
-                message,
-                live: None,
-            });
-        }
-
-        let start = Instant::now();
-        let frames: [&str; 4] = ["|", "/", "-", "\\"];
-        let frame_interval = Duration::from_millis(100);
-        let message_for_render = Arc::clone(&message);
-
-        let live_options = LiveOptions {
-            refresh_per_second: 10.0,
-            transient: true,
-            ..LiveOptions::default()
-        };
-
-        let live =
-            Live::with_options(Arc::clone(console), live_options).get_renderable(move || {
-                let elapsed = start.elapsed();
-                let tick = elapsed.as_millis() / frame_interval.as_millis().max(1);
-                let idx = (tick as usize) % frames.len();
-                let frame = frames[idx];
-                let msg = crate::sync::lock_recover(&message_for_render).clone();
-                Box::new(Text::new(format!("{frame} {msg}")))
-            });
-
-        live.start(true)?;
-
-        Ok(Self {
-            message,
-            live: Some(live),
-        })
+    /// Start a status with the default spinner and refresh settings.
+    pub fn new(console: &Arc<Console>, message: impl Into<Text>) -> io::Result<Self> {
+        Self::with_options(console, message, StatusOptions::default())
     }
 
-    /// Update the displayed message.
+    /// Start a status with explicit animation and Live settings.
     ///
-    /// # Design Note (RFC bd-gg33)
+    /// The refresh rate must be finite and positive, with a representable nonzero
+    /// refresh interval. Startup and noninteractive output errors are returned.
+    pub fn with_options(
+        console: &Arc<Console>,
+        message: impl Into<Text>,
+        options: StatusOptions,
+    ) -> io::Result<Self> {
+        let refresh_rate = options.live_options.refresh_per_second;
+        if !refresh_rate.is_finite()
+            || refresh_rate <= 0.0
+            || !Duration::try_from_secs_f64(1.0 / refresh_rate)
+                .is_ok_and(|interval| !interval.is_zero())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "status refresh rate must produce a finite, positive interval",
+            ));
+        }
+
+        let display = StatusDisplay {
+            state: Arc::new(Mutex::new(StatusState {
+                message: message.into(),
+                spinner: options.spinner,
+                animation_started: Instant::now(),
+                fallback_started: false,
+                fallback_generation: 0,
+            })),
+        };
+        let live = console.is_interactive().then(|| {
+            Live::with_options(Arc::clone(console), options.live_options)
+                .renderable(display.clone())
+        });
+        let status = Self {
+            console: Arc::clone(console),
+            display,
+            live,
+        };
+        status.start()?;
+        Ok(status)
+    }
+
+    /// Update the message without forcing a refresh or resetting the animation.
+    pub fn update(&self, message: impl Into<Text>) {
+        let message = message.into();
+        crate::sync::lock_recover(&self.display.state).message = message;
+    }
+
+    /// Replace the spinner and begin its animation at the first frame.
+    pub fn set_spinner(&self, spinner: Spinner) {
+        let mut state = crate::sync::lock_recover(&self.display.state);
+        state.spinner = spinner;
+        state.animation_started = Instant::now();
+    }
+
+    /// Change a phase's message and spinner together, without an intermediate frame.
+    pub fn update_with_spinner(&self, message: impl Into<Text>, spinner: Spinner) {
+        let message = message.into();
+        let mut state = crate::sync::lock_recover(&self.display.state);
+        state.message = message;
+        state.spinner = spinner;
+        state.animation_started = Instant::now();
+    }
+
+    /// Start the display if stopped. Repeated starts do not reset its animation.
     ///
-    /// This method does NOT explicitly trigger a refresh. The Live display's
-    /// background thread (running at 10Hz) will pick up the new message on its
-    /// next tick. This design eliminates a race condition where concurrent
-    /// `update()` calls could cause message ordering issues.
+    /// On a noninteractive console, this prints the current message once for the
+    /// new start. A failed write leaves the status stopped and may be retried.
+    pub fn start(&self) -> io::Result<()> {
+        if let Some(live) = &self.live {
+            return live.start(true);
+        }
+        let (generation, message) = {
+            let mut state = crate::sync::lock_recover(&self.display.state);
+            if state.fallback_started {
+                return Ok(());
+            }
+            state.fallback_started = true;
+            state.fallback_generation = state.fallback_generation.wrapping_add(1);
+            (state.fallback_generation, state.message.clone())
+        };
+        let result = self.console.try_print_text(&message);
+        if result.is_err() {
+            let mut state = crate::sync::lock_recover(&self.display.state);
+            if state.fallback_generation == generation {
+                state.fallback_started = false;
+            }
+        }
+        result
+    }
+
+    /// Stop this display and report any Live cleanup or output error.
+    pub fn stop(&self) -> io::Result<()> {
+        if let Some(live) = &self.live {
+            return live.stop();
+        }
+        let mut state = crate::sync::lock_recover(&self.display.state);
+        state.fallback_started = false;
+        state.fallback_generation = state.fallback_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Paint the current interactive snapshot, propagating output errors.
     ///
-    /// See the module-level RFC documentation on [`Status`] for full analysis.
-    pub fn update(&self, message: impl Into<String>) {
-        *crate::sync::lock_recover(&self.message) = message.into();
-        // Live's timer-based refresh (10Hz) picks up the new message automatically.
-        // No explicit refresh() call needed - this eliminates the race condition.
+    /// Stopped and noninteractive statuses do not produce output.
+    pub fn refresh(&self) -> io::Result<()> {
+        if let Some(live) = &self.live
+            && live.is_started()
+        {
+            return live.refresh();
+        }
+        Ok(())
+    }
+
+    /// Whether this status has been started and not subsequently stopped.
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        self.live.as_ref().map_or_else(
+            || crate::sync::lock_recover(&self.display.state).fallback_started,
+            Live::is_started,
+        )
+    }
+
+    /// The Console used for automatic refresh and noninteractive output.
+    #[must_use]
+    pub fn console(&self) -> &Arc<Console> {
+        &self.console
+    }
+}
+
+impl Renderable for Status {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        self.display.render(console, options)
     }
 }
 
 impl Drop for Status {
     fn drop(&mut self) {
-        if let Some(live) = &self.live {
-            let _ = live.stop();
-        }
+        let _ = self.stop();
     }
 }
 

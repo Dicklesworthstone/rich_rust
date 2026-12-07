@@ -367,17 +367,8 @@ impl ProgressColumn for SpinnerColumn {
         if task.finished {
             return self.finished_text.clone().into();
         }
-        let mut spinner = self.spinner.clone();
-        if !spinner.frames.is_empty() {
-            let ticks = task.elapsed.unwrap_or_default().as_millis() / 80;
-            spinner.frame_index =
-                usize::try_from(ticks % spinner.frames.len() as u128).unwrap_or(0);
-        }
-        Text::styled(
-            spinner.current_frame(),
-            spinner.style.clone().unwrap_or_default(),
-        )
-        .into()
+        let frame = self.spinner.render_at(task.elapsed.unwrap_or_default());
+        Text::styled(frame.text.as_ref(), frame.style.unwrap_or_default()).into()
     }
 
     fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {

@@ -3010,6 +3010,31 @@ in `rich_rust` (some behind feature flags):
 - JSON pretty-printing (feature `json`, `renderables::json`)
 - Traceback rendering (`renderables::traceback`)
 
+`Spinner` provides configurable `interval(Duration)` and `speed(f64)` plus
+deterministic `frame_at`/`render_at` access to an elapsed-time clock. The default
+frame interval is 80ms; zero intervals use 1ms. Zero speed freezes the manually
+selected starting frame, while negative and non-finite speeds select 1.0.
+Normal-speed indexing uses integer nanoseconds. Direct Renderable output uses
+time since construction, retained by clones, and respects allocated dimensions.
+RichMeasure reserves the widest animation frame. Progress spinner columns use
+the same frame selection with task active elapsed time, retaining paused and
+finished-task behavior.
+
+`StatusOptions` combines a Spinner with LiveOptions. `Status::new` and
+`with_options` start immediately and accept `Into<Text>` messages, preserving
+styles, links and literal strings. Defaults retain the simple 100ms spinner,
+10Hz refresh and transient display. `update` replaces the message without I/O;
+`set_spinner` replaces the animation; `update_with_spinner` changes both under
+one state lock. Rendering snapshots the state before resolving the active
+`status.spinner` theme or performing output. An explicit spinner style, including
+an empty style, takes precedence. Status implements Renderable for composition.
+`start`, `stop` and `refresh` are fallible, `is_started` reports active state,
+and `console` exposes the owning Console. Invalid refresh rates return
+InvalidInput. Noninteractive start writes the current styled message once per
+start cycle through the fallible Console path; updates, refresh and stop produce
+no additional output. Drop attempts cleanup, while explicit stop exposes errors.
+`Live::is_started` reports its shared registration state without changing it.
+
 Pretty and Inspect support opt-in presentation limits through `max_depth`,
 `max_length`, and `max_string`. Depth starts at zero for the root value. Nonempty
 groups at the depth limit display `...`; container limits retain the first

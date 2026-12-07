@@ -629,6 +629,15 @@ style builders, including an empty `Style`, replace the corresponding defaults;
 styled descriptions retain their spans and hyperlinks. Standalone rendering
 retains its original palettes.
 
+Spinners support time-based animation independently of the display refresh rate:
+`Spinner::dots().interval(Duration::from_millis(80)).speed(2.0)` runs at twice
+normal speed, and `speed(0.0)` freezes its starting frame. `frame_at` and
+`render_at` accept an explicit elapsed `Duration` for application-controlled
+clocks. `SpinnerColumn` uses the task's active clock, so task pauses still freeze
+the animation. A Spinner also implements `Renderable` and `RichMeasure` for
+direct use in Live displays and measured containers; measurement reserves its
+widest frame to keep layout stable.
+
 ### Multiple Progress Tasks
 
 `Progress` manages independent tasks in one live display. Cloned handles can be
@@ -1009,6 +1018,44 @@ Dropping the last handle during an existing unwind skips final user rendering
 and hooks. Cleanup preserves earlier log rows and keeps any child or replacement
 display started by the callback active. This does not apply to `panic = "abort"`
 builds, which terminate without unwinding.
+
+### Status Displays
+
+`Status` combines a configurable spinner with plain or styled `Text`. Its
+default remains the simple spinner, a 10Hz refresh, and transient output.
+Use `StatusOptions` to select another spinner, animation speed, or Live options:
+
+```rust
+use rich_rust::prelude::*;
+
+fn connect() -> std::io::Result<()> {
+    let console = Console::new().shared();
+    let status = Status::with_options(
+        &console,
+        Text::styled("Connecting", Style::new().bold()),
+        StatusOptions {
+            spinner: Spinner::dots().speed(1.5),
+            ..StatusOptions::default()
+        },
+    )?;
+    status.update(Text::styled("Downloading", Style::new().italic()));
+    status.stop()?;
+    Ok(())
+}
+```
+
+Messages retain their spans and hyperlinks, and strings remain literal. The
+spinner uses the active Console's `status.spinner` theme unless an explicit
+spinner style is supplied. `update_with_spinner` changes both message and
+animation atomically; ordinary updates become visible at the next refresh.
+Use `refresh` for manual refresh, `is_started` to inspect the lifecycle, and
+`start` to restart after stopping. Explicit lifecycle calls return output errors;
+dropping Status still attempts cleanup. Status itself is renderable for composition.
+
+On files and pipes, starting prints the current message once without animation.
+Updates, refreshes, and stopping stay silent; restarting prints the latest
+message once. Message state is shared safely across threads, and rendering takes
+a snapshot before invoking Console hooks or writing output.
 
 ### Layouts
 

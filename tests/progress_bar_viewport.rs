@@ -3,8 +3,11 @@
 use std::time::{Duration, Instant};
 
 use rich_rust::cells::cell_len;
+use rich_rust::measure::{Measurement, RichMeasure};
 use rich_rust::renderables::progress::Progress;
-use rich_rust::renderables::{BarStyle, Panel, ProgressBar, Renderable};
+use rich_rust::renderables::{
+    BarStyle, Panel, ProgressBar, ProgressColumn, Renderable, Spinner, SpinnerColumn, TableEntry,
+};
 use rich_rust::style::Attributes;
 use rich_rust::theme::Theme;
 use rich_rust::{Console, Segment, Style, Text};
@@ -34,6 +37,135 @@ fn assert_single_bounded_row(output: &str, width: usize) {
         cell_len(output.trim_end_matches('\n')) <= width,
         "width={width}: {output:?}"
     );
+}
+
+#[test]
+fn spinner_clock_respects_interval_speed_and_manual_frame_origin() {
+    let spinner = Spinner::simple().interval(Duration::from_millis(100));
+    for (millis, expected) in [(0, "|"), (99, "|"), (100, "/"), (299, "-"), (400, "|")] {
+        assert_eq!(spinner.frame_at(Duration::from_millis(millis)), expected);
+    }
+    let faster = spinner.clone().speed(2.0);
+    assert_eq!(faster.frame_at(Duration::from_millis(50)), "/");
+    assert_eq!(faster.frame_at(Duration::from_millis(150)), "\\");
+    let slower = spinner.clone().speed(0.5);
+    assert_eq!(slower.frame_at(Duration::from_millis(199)), "|");
+    assert_eq!(slower.frame_at(Duration::from_millis(200)), "/");
+    for (speed, millis) in [(3.0, 160), (1.5, 320)] {
+        let spinner = Spinner::simple().speed(speed);
+        assert_eq!(spinner.frame_at(Duration::from_millis(millis)), "-");
+        assert_eq!(spinner.frame_at(Duration::from_millis(millis * 3)), "-");
+    }
+
+    let mut advanced = spinner.clone();
+    assert_eq!(advanced.next_frame(), "|");
+    assert_eq!(advanced.frame_at(Duration::ZERO), "/");
+    assert_eq!(advanced.frame_at(Duration::from_millis(100)), "-");
+    assert_eq!(advanced.speed(0.0).frame_at(Duration::MAX), "/");
+    assert_eq!(
+        spinner.current_frame(),
+        "|",
+        "timed rendering must not mutate a frame"
+    );
+}
+
+#[test]
+fn spinner_clock_handles_empty_frames_and_degenerate_timing() {
+    assert_eq!(Spinner::custom(Vec::new()).frame_at(Duration::MAX), " ");
+    let one = Spinner::custom(vec!["界"]);
+    assert_eq!(one.frame_at(Duration::MAX), "界");
+    for speed in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        assert_eq!(
+            Spinner::simple()
+                .speed(speed)
+                .frame_at(Duration::from_millis(80)),
+            "/"
+        );
+    }
+    assert_eq!(
+        Spinner::simple()
+            .interval(Duration::ZERO)
+            .frame_at(Duration::from_millis(1)),
+        "/"
+    );
+    for speed in [f64::MAX, f64::MIN_POSITIVE, f64::from_bits(1)] {
+        assert!(
+            ["|", "/", "-", "\\"].contains(&Spinner::simple().speed(speed).frame_at(Duration::MAX))
+        );
+    }
+}
+
+#[test]
+fn spinner_is_a_measured_renderable_with_styles_and_viewport_bounds() {
+    let console = console(20);
+    let style = Style::new().bold().link("https://example.test/work");
+    let spinner = Spinner::custom(vec!["界", "working"])
+        .speed(0.0)
+        .style(style.clone());
+    assert_eq!(
+        spinner.rich_measure(&console, &console.options()),
+        Measurement::exact(7)
+    );
+    let segments = Renderable::render(&spinner, &console, &console.options());
+    assert_eq!(plain(&segments), "界");
+    assert_eq!(segments[0].style.as_ref(), Some(&style));
+    assert_eq!(
+        spinner.render_at(Duration::MAX).style.as_ref(),
+        Some(&style)
+    );
+
+    let panel = Panel::default()
+        .expand(false)
+        .with_measurable(spinner.clone());
+    let rendered = console.export_renderable_text(&panel);
+    assert!(rendered.contains('界'));
+    assert!(
+        rendered
+            .lines()
+            .all(|line| cell_len(line) < console.width())
+    );
+    for (width, height) in [(0, 1), (1, 0)] {
+        assert!(
+            Renderable::render(
+                &spinner,
+                &console,
+                &console.options().update_dimensions(width, height)
+            )
+            .is_empty()
+        );
+    }
+    let narrow = Renderable::render(
+        &spinner,
+        &console,
+        &console.options().update_dimensions(1, 1),
+    );
+    assert!(plain(&narrow).lines().all(|line| cell_len(line) <= 1));
+}
+
+#[test]
+fn progress_spinner_columns_use_the_configured_clock_and_completion_marker() {
+    let progress = Progress::new(console(20).shared());
+    let id = progress.add_task("work", None);
+    let mut task = progress.task(id).unwrap();
+    let style = Style::new().underline();
+    let column = SpinnerColumn::new(
+        Spinner::simple()
+            .interval(Duration::from_millis(200))
+            .speed(2.0)
+            .style(style.clone()),
+    )
+    .finished_text("done");
+    task.elapsed = Some(Duration::from_millis(100));
+    let TableEntry::Text(cell) = column.render(&task) else {
+        panic!("spinner column must contain text");
+    };
+    assert_eq!(cell.content.plain(), "/");
+    assert_eq!(cell.content.style(), &style);
+    task.finished = true;
+    let TableEntry::Text(cell) = column.render(&task) else {
+        panic!("completion marker must contain text");
+    };
+    assert_eq!(cell.content.plain(), "done");
 }
 
 #[test]

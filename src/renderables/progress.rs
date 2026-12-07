@@ -6,6 +6,7 @@
 use crate::console::{Console, ConsoleOptions};
 use crate::filesize::{self, SizeUnit, binary, binary_speed, decimal, decimal_speed};
 use crate::live::{Live, LiveOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
 use crate::segment::Segment;
 use crate::style::Style;
@@ -109,6 +110,12 @@ pub struct Spinner {
     frame_index: usize,
     /// Style for the spinner.
     style: Option<Style>,
+    /// Duration of each frame at normal speed.
+    interval: Duration,
+    /// Animation speed multiplier; zero freezes the current frame.
+    speed: f64,
+    /// Shared time origin for cloned renderable animations.
+    started: Instant,
 }
 
 impl Default for Spinner {
@@ -121,73 +128,45 @@ impl Spinner {
     /// Create a dots spinner (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏).
     #[must_use]
     pub fn dots() -> Self {
-        Self {
-            frames: vec!["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
-            frame_index: 0,
-            style: None,
-        }
+        Self::custom(vec!["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"])
     }
 
     /// Create a line spinner (⎺⎻⎼⎽⎼⎻).
     #[must_use]
     pub fn line() -> Self {
-        Self {
-            frames: vec!["⎺", "⎻", "⎼", "⎽", "⎼", "⎻"],
-            frame_index: 0,
-            style: None,
-        }
+        Self::custom(vec!["⎺", "⎻", "⎼", "⎽", "⎼", "⎻"])
     }
 
     /// Create a simple spinner (|/-\).
     #[must_use]
     pub fn simple() -> Self {
-        Self {
-            frames: vec!["|", "/", "-", "\\"],
-            frame_index: 0,
-            style: None,
-        }
+        Self::custom(vec!["|", "/", "-", "\\"])
     }
 
     /// Create a bouncing ball spinner (⠁⠂⠄⠂).
     #[must_use]
     pub fn bounce() -> Self {
-        Self {
-            frames: vec!["⠁", "⠂", "⠄", "⠂"],
-            frame_index: 0,
-            style: None,
-        }
+        Self::custom(vec!["⠁", "⠂", "⠄", "⠂"])
     }
 
     /// Create a growing dots spinner (⣾⣽⣻⢿⡿⣟⣯⣷).
     #[must_use]
     pub fn growing() -> Self {
-        Self {
-            frames: vec!["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"],
-            frame_index: 0,
-            style: None,
-        }
+        Self::custom(vec!["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"])
     }
 
     /// Create a moon phase spinner (🌑🌒🌓🌔🌕🌖🌗🌘).
     #[must_use]
     pub fn moon() -> Self {
-        Self {
-            frames: vec!["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"],
-            frame_index: 0,
-            style: None,
-        }
+        Self::custom(vec!["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"])
     }
 
     /// Create a clock spinner (🕐🕑🕒🕓🕔🕕🕖🕗🕘🕙🕚🕛).
     #[must_use]
     pub fn clock() -> Self {
-        Self {
-            frames: vec![
-                "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚", "🕛",
-            ],
-            frame_index: 0,
-            style: None,
-        }
+        Self::custom(vec![
+            "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚", "🕛",
+        ])
     }
 
     /// Create a spinner from custom frames.
@@ -197,6 +176,9 @@ impl Spinner {
             frames,
             frame_index: 0,
             style: None,
+            interval: Duration::from_millis(80),
+            speed: 1.0,
+            started: Instant::now(),
         }
     }
 
@@ -205,6 +187,83 @@ impl Spinner {
     pub fn style(mut self, style: Style) -> Self {
         self.style = Some(style);
         self
+    }
+
+    /// Set the duration of each frame at normal speed (80ms by default).
+    /// A zero duration uses 1ms. This does not change a Live display's refresh rate.
+    #[must_use]
+    pub fn interval(mut self, interval: Duration) -> Self {
+        self.interval = if interval.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            interval
+        };
+        self
+    }
+
+    /// Set the animation speed multiplier. Zero freezes the current frame;
+    /// negative or non-finite values select normal speed (1.0).
+    #[must_use]
+    pub fn speed(mut self, speed: f64) -> Self {
+        self.speed = if speed.is_finite() && speed >= 0.0 {
+            speed
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Select a frame from elapsed animation time without mutating the spinner.
+    /// Repeated renders at the same time return the same frame. Manually
+    /// advancing the spinner changes the starting frame of the animation.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn frame_at(&self, elapsed: Duration) -> &'static str {
+        if self.frames.is_empty() || self.speed == 0.0 {
+            return self.current_frame();
+        }
+        let offset = if self.speed.to_bits() == 1.0_f64.to_bits() {
+            // Keep long-running clocks exact at normal speed, without a float
+            // conversion or an overflowing multiplication of elapsed ticks.
+            let ticks = elapsed.as_nanos() / self.interval.as_nanos();
+            usize::try_from(ticks % self.frames.len() as u128).unwrap_or(0)
+        } else {
+            let ticks = elapsed.as_nanos() as f64 / self.interval.as_nanos() as f64 * self.speed;
+            let frame = if ticks.is_finite() {
+                // Dividing by a rounded fractional cycle first can place an
+                // exact frame boundary on the preceding frame (e.g. 3x speed).
+                ticks.rem_euclid(self.frames.len() as f64)
+            } else {
+                // Only extreme speed/duration products need reduction before
+                // multiplication to avoid overflow to infinity.
+                let cycle = self.interval.as_nanos() as f64 * self.frames.len() as f64 / self.speed;
+                let phase = (elapsed.as_nanos() as f64).rem_euclid(cycle) / cycle;
+                phase * self.frames.len() as f64
+            };
+            frame as usize % self.frames.len()
+        };
+        self.frames[(self.frame_index + offset) % self.frames.len()]
+    }
+
+    /// Render a frame for caller-controlled elapsed time, retaining its style.
+    #[must_use]
+    pub fn render_at(&self, elapsed: Duration) -> Segment<'static> {
+        self.render_at_with_style(elapsed, Style::new())
+    }
+
+    pub(crate) fn render_at_with_style(
+        &self,
+        elapsed: Duration,
+        fallback: Style,
+    ) -> Segment<'static> {
+        Segment::new(
+            self.frame_at(elapsed),
+            Some(self.style.clone().unwrap_or(fallback)),
+        )
     }
 
     /// Advance to the next frame and return the current frame.
@@ -233,6 +292,32 @@ impl Spinner {
             self.current_frame(),
             Some(self.style.clone().unwrap_or_default()),
         )
+    }
+}
+
+/// A spinner can be composed directly into Live, panels, tables, or layouts.
+/// Its renderable clock starts at construction and is retained by clones.
+impl Renderable for Spinner {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        let frame = self.render_at(self.started.elapsed());
+        let text = Text::styled(frame.text.as_ref(), frame.style.unwrap_or_default());
+        <Text as Renderable>::render(&text, console, options)
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect()
+    }
+}
+
+impl RichMeasure for Spinner {
+    fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
+        // Reserve the widest frame so animation does not change column sizes.
+        let width = self
+            .frames
+            .iter()
+            .map(|frame| Text::new(*frame).natural_width())
+            .max()
+            .unwrap_or(1);
+        Measurement::exact(width).with_maximum(options.max_width)
     }
 }
 
@@ -2013,12 +2098,9 @@ impl ProgressDisplay {
             if !row.is_empty() {
                 row.push(Segment::new(" ", None));
             }
-            let mut spinner =
+            let spinner =
                 Spinner::dots().style(progress_style(None, console, "progress.spinner", "cyan"));
-            let ticks = task.elapsed.unwrap_or_default().as_millis() / 80;
-            spinner.frame_index =
-                usize::try_from(ticks % spinner.frames.len() as u128).unwrap_or(0);
-            row.push(spinner.render());
+            row.push(spinner.render_at(task.elapsed.unwrap_or_default()));
         }
         if !status.is_empty() {
             if !row.is_empty() {
