@@ -546,6 +546,8 @@ impl Markdown {
 
         // Table state
         let mut table: Option<Table> = None;
+        let mut table_rows_left = 0;
+        let mut omitted_row_widths: Vec<usize> = Vec::new();
         let mut table_alignments: &[Alignment] = &[];
         let mut current_row = Vec::new();
         let mut cell_start = 0;
@@ -788,6 +790,10 @@ impl Markdown {
                             }
                         }
                         Tag::Table(alignments) => {
+                            // Every body row needs at least one display row. Rows past
+                            // this conservative bound can influence widths, never pixels.
+                            table_rows_left = remaining_rows;
+                            omitted_row_widths.clear();
                             table = Some(
                                 Table::new()
                                     .box_style(&SQUARE)
@@ -988,7 +994,11 @@ impl Markdown {
                                 };
                                 append_container_block(
                                     &mut segments,
-                                    table.render(width),
+                                    table.render_prefix(
+                                        width,
+                                        (remaining_rows != usize::MAX).then_some(remaining_rows),
+                                        &omitted_row_widths,
+                                    ),
                                     &mut containers,
                                     &quote_style,
                                     max_width,
@@ -1011,7 +1021,17 @@ impl Markdown {
                         }
                         TagEnd::TableRow => {
                             if let Some(table) = &mut table {
-                                table.add_row_cells(current_row.drain(..));
+                                if table_rows_left == 0 {
+                                    omitted_row_widths.resize(table_alignments.len(), 0);
+                                    for (width, cell) in
+                                        omitted_row_widths.iter_mut().zip(current_row.drain(..))
+                                    {
+                                        *width = (*width).max(cell.natural_width());
+                                    }
+                                } else {
+                                    table.add_row_cells(current_row.drain(..));
+                                    table_rows_left -= 1;
+                                }
                             }
                         }
                         TagEnd::TableCell => {
@@ -1634,7 +1654,7 @@ mod tests {
     fn bounded_markdown_reflow_is_the_same_styled_prefix_at_every_height() {
         use crate::renderables::{Renderable, truncate_rendered_height};
 
-        let console = Console::builder().build();
+        let console = Console::builder().width(80).build();
         let md = Markdown::new(
             "# Heading\n\n> - [linked words](page)\n>\n>   ```rust\n>   let code = 1;\n>   let more = 2;\n>   ```\n>\n> - another item\n\n| x | y |\n| - | - |\n| a | b |\n\n---\n\nafter",
         );
@@ -1646,7 +1666,8 @@ mod tests {
                 .map(|s| s.text.matches('\n').count())
                 .sum::<usize>();
             for height in 1..=rows + 1 {
-                let visible = Renderable::render(&md, &console, &options.update_height(height));
+                let visible =
+                    Renderable::render(&md, &console, &options.update_dimensions(width, height));
                 assert_eq!(
                     visible,
                     truncate_rendered_height(full.clone(), height),
@@ -1677,6 +1698,38 @@ mod tests {
             assert!(text.lines().filter(|row| row.starts_with('│')).count() == 3);
             assert!(!text.contains("after"));
             assert!(!text.contains('x'));
+        }
+    }
+
+    #[test]
+    fn bounded_tables_use_offscreen_widths_without_emitting_offscreen_rows() {
+        use crate::renderables::{Renderable, truncate_rendered_height};
+
+        let mut source = String::from("> | Name | Value |\n> | :--- | ---: |\n");
+        for _ in 0..30 {
+            source.push_str("> | [show](page) | *x* |\n");
+        }
+        // Both columns get their natural width from well below the viewport.
+        source.push_str("> | 界界界界界界界界界界 | `long code cell` |");
+        let markdown = Markdown::new(source);
+        let console = Console::builder().width(80).build();
+        for width in [3, 15, 32, 60] {
+            let options = console.options().update_width(width);
+            let full = Renderable::render(&markdown, &console, &options);
+            for height in [1, 4, 8, 20] {
+                let visible = Renderable::render(
+                    &markdown,
+                    &console,
+                    &options.update_dimensions(width, height),
+                );
+                assert_eq!(visible, truncate_rendered_height(full.clone(), height));
+                // Check before the final Renderable crop: table layout itself
+                // must stop, including nested blockquote gutters and padding.
+                let prefix = markdown.render_with_theme(width, Some(&console), height);
+                let lines: String = prefix.iter().map(|s| s.text.as_ref()).collect();
+                assert!(lines.lines().count() <= height);
+                assert!(!lines.contains("long code cell"));
+            }
         }
     }
 

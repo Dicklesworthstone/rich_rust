@@ -988,6 +988,7 @@ impl Table {
         &self,
         index: usize,
         available: usize,
+        omitted_maximum: usize,
         text_size: &impl Fn(&Text) -> Measurement,
         child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
     ) -> (Measurement, bool) {
@@ -995,7 +996,7 @@ impl Table {
         if let Some(width) = column.width {
             return (Measurement::exact(width), false);
         }
-        let mut size = Measurement::zero();
+        let mut size = Measurement::new(0, omitted_maximum);
         let mut flexible = false;
         let budget = available.min(column.max_width.unwrap_or(usize::MAX));
         let entries = self
@@ -1028,7 +1029,7 @@ impl Table {
     fn calculate_widths(&self, max_width: usize) -> Vec<usize> {
         let console = Console::new();
         let options = console.options();
-        self.calculate_widths_with(max_width, &|child, width| {
+        self.calculate_widths_with(max_width, &[], &|child, width| {
             Self::measure_child(child, &console, &options, width)
         })
     }
@@ -1036,6 +1037,7 @@ impl Table {
     fn calculate_widths_with(
         &self,
         max_width: usize,
+        omitted_row_widths: &[usize],
         child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
     ) -> Vec<usize> {
         if self.columns.is_empty() {
@@ -1061,6 +1063,7 @@ impl Table {
                 let (measurement, unmeasured) = self.measure_column(
                     index,
                     available,
+                    omitted_row_widths.get(index).copied().unwrap_or_default(),
                     &|text| Measurement::exact(text.natural_width()),
                     child_size,
                 );
@@ -1306,11 +1309,23 @@ impl Table {
     /// Render the table to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'static>> {
+        self.render_prefix(max_width, None, &[])
+    }
+
+    /// Render a visible prefix using the natural widths of any omitted text
+    /// rows. Markdown measures the hidden suffix while consuming its events.
+    pub(super) fn render_prefix(
+        &self,
+        max_width: usize,
+        height: Option<usize>,
+        omitted_row_widths: &[usize],
+    ) -> Vec<Segment<'static>> {
         let console = OnceCell::new();
         self.render_with(
             max_width,
             self.safe_box.unwrap_or(false),
-            None,
+            height,
+            omitted_row_widths,
             &|child, width| {
                 let console = console.get_or_init(Console::new);
                 Self::measure_child(child, console, &console.options(), width)
@@ -1396,6 +1411,7 @@ impl Table {
         max_width: usize,
         safe_box: bool,
         height: Option<usize>,
+        omitted_row_widths: &[usize],
         measure_child: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
         render_child: impl Fn(&dyn Renderable, usize) -> Text,
     ) -> Vec<Segment<'static>> {
@@ -1414,11 +1430,18 @@ impl Table {
             // Feasible layouts use the original configuration unchanged.
             let mut bounded = self.clone();
             bounded.padding.0 = padding_limit;
-            return bounded.render_with(max_width, safe_box, height, measure_child, render_child);
+            return bounded.render_with(
+                max_width,
+                safe_box,
+                height,
+                omitted_row_widths,
+                measure_child,
+                render_child,
+            );
         }
         let box_chars = self.effective_box(safe_box);
         let border_style = self.style.combine(&self.border_style);
-        let widths = self.calculate_widths_with(max_width, measure_child);
+        let widths = self.calculate_widths_with(max_width, omitted_row_widths, measure_child);
 
         if widths.is_empty() {
             return Vec::new();
@@ -2051,6 +2074,7 @@ impl RichMeasure for Table {
             let (mut size, flexible) = self.measure_column(
                 index,
                 available,
+                0,
                 &|text| text.rich_measure(console, options),
                 &|child, width| Self::measure_child(child, console, options, width),
             );
@@ -2076,6 +2100,7 @@ impl Renderable for Table {
             options.max_width,
             self.safe_box.unwrap_or_else(|| console.safe_box()),
             options.height.map(|height| height.min(options.max_height)),
+            &[],
             &|child, width| Self::measure_child(child, console, options, width),
             |child, width| Self::render_child(child, console, options, width),
         )

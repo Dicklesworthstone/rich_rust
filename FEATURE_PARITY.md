@@ -68,7 +68,9 @@ handle during an unwind skips the final user-rendered snapshot.
 Markdown block-spacing regressions cover rules, paragraphs, headings, code
 fences, lists, and blockquotes. When a height is specified, rendering stops
 at completed block or item boundaries and limits fenced code to the remaining
-rows. A visible paragraph or table can still require full layout.
+rows. A visible paragraph can still require full layout. Tables measure later
+rows to preserve natural column widths, retain at most one body row per
+available display row, and limit drawing to the visible region.
 
 JSON rendering into a fixed-height region stops traversing once its tokens
 cover the visible prefix and wrapping lookahead. Unsorted objects retain

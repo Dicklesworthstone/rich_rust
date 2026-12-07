@@ -858,7 +858,7 @@ mod tests {
                 };
                 let full = rows(&options);
                 for height in 1..=full.len() {
-                    assert_eq!(rows(&options.update_height(height)), full[..height],
+                    assert_eq!(rows(&options.update_dimensions(width, height)), full[..height],
                         "JSON viewport {width} x {height}");
                 }
             }
