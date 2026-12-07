@@ -3162,8 +3162,12 @@ pack at its natural width and reflow when the available width changes.
 them only after width allocation. Multiline cells retain their blank rows and
 styles; shorter neighbors are padded to the row height. `push_measurable` uses
 `RichMeasure` to pack entries automatically without speculative rendering.
-Unmeasured renderables use the available width, so applications should set
-`column_count` to place several side by side. `column_first` and `right_to_left`
+Unmeasured renderables use the available width unless `column_width` supplies
+a preferred content width. This width excludes padding and gutters and drives
+automatic column-count selection on every resize. `expand(false)` retains the
+preference when it fits; constrained widths shrink columns and expansion may grow
+them. Zero selects one cell. An explicit `column_count` overrides automatic
+packing. `column_first` and `right_to_left`
 control item order. Packing reevaluates candidate groupings so unequal-width
 entries can fit into fewer columns when a wider grouping fails. The existing
 `equal_width(true).expand(true)` spacing is preserved; the implementation is not

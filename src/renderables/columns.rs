@@ -59,6 +59,8 @@ pub struct Columns<'a> {
     items: Vec<ColumnItem<'a>>,
     /// Number of columns (None = auto-calculate based on content width).
     column_count: Option<usize>,
+    /// Preferred content width of each column, excluding padding and gutters.
+    column_width: Option<usize>,
     /// Space between columns.
     gutter: usize,
     /// Whether to expand columns to fill available width.
@@ -85,6 +87,7 @@ impl Default for Columns<'_> {
         Self {
             items: Vec::new(),
             column_count: None,
+            column_width: None,
             gutter: 2,
             expand: true,
             equal_width: false,
@@ -120,8 +123,9 @@ impl<'a> Columns<'a> {
     ///
     /// Children receive the active console and their allocated width on every
     /// render. Use [`Self::push`] to combine different renderable types.
-    /// Renderables without a measurement use the available width; set
-    /// [`Self::column_count`] when arranging several such children side by side.
+    /// Renderables without a measurement use the available width. Set
+    /// [`Self::column_width`] to pack them automatically at a preferred width,
+    /// or [`Self::column_count`] to choose how many appear side by side.
     ///
     /// ```
     /// use rich_rust::renderables::{Columns, Panel};
@@ -172,6 +176,32 @@ impl<'a> Columns<'a> {
     #[must_use]
     pub fn column_count(mut self, count: usize) -> Self {
         self.column_count = Some(count.max(1));
+        self
+    }
+
+    /// Set the preferred content width of every column, in terminal cells.
+    ///
+    /// The layout fits as many columns as possible at this width, reflowing
+    /// when the available width changes. This also works for children without
+    /// a width measurement. Padding and gutters are added separately.
+    ///
+    /// An explicit [`Self::column_count`] takes precedence over automatic
+    /// packing. Columns shrink when the requested grid is too wide, and
+    /// [`Self::expand`] may grow them to fill spare space. Use `expand(false)`
+    /// to retain the preferred width whenever it fits. Zero selects one cell.
+    ///
+    /// ```
+    /// use rich_rust::renderables::{Columns, Panel};
+    /// let cards = Columns::from_renderables([
+    ///     Panel::from_text("First"),
+    ///     Panel::from_text("Second"),
+    ///     Panel::from_text("Third"),
+    /// ]).column_width(24).expand(false);
+    /// # rich_rust::Console::new().print_renderable(&cards);
+    /// ```
+    #[must_use]
+    pub fn column_width(mut self, width: usize) -> Self {
+        self.column_width = Some(width.max(1));
         self
     }
 
@@ -281,7 +311,11 @@ impl<'a> Columns<'a> {
 
     fn measure_items(&self, console: &Console, options: &ConsoleOptions) -> Vec<Measurement> {
         let padding = self.padding.saturating_mul(2).min(options.max_width);
-        let mut child_options = options.update_width(options.max_width - padding);
+        let content_width = self
+            .column_width
+            .unwrap_or(options.max_width)
+            .min(options.max_width - padding);
+        let mut child_options = options.update_width(content_width);
         child_options.min_width = 0;
         self.items
             .iter()
@@ -303,6 +337,11 @@ impl<'a> Columns<'a> {
                     ColumnItem::Measurable(child) => {
                         Measurement::get(console, &child_options, Some(&**child))
                     }
+                };
+                let measurement = if self.column_width.is_some() {
+                    Measurement::new(measurement.minimum.min(content_width), content_width)
+                } else {
+                    measurement
                 };
                 measurement
                     .add(padding)
@@ -728,6 +767,175 @@ mod tests {
             .into_iter()
             .map(|line| line.into_iter().map(|segment| segment.text).collect())
             .collect()
+    }
+
+    #[test]
+    fn preferred_column_width_reflows_like_python_rich_reference() {
+        // Python Rich 13.9.4: Columns(["a", "bb", "ccc", "dddd"],
+        // width=5, padding=0, expand=False), captured at each console width.
+        let columns = Columns::from_strings(&["a", "bb", "ccc", "dddd"])
+            .column_width(5)
+            .gutter(0)
+            .expand(false);
+        assert_eq!(
+            plain_lines(&columns, 15),
+            ["a    bb   ccc  ", "dddd           "]
+        );
+        assert_eq!(plain_lines(&columns, 10), ["a    bb   ", "ccc  dddd "]);
+        assert_eq!(
+            plain_lines(&columns, 5),
+            ["a    ", "bb   ", "ccc  ", "dddd "]
+        );
+        // A viewport narrower than the preference still keeps all text.
+        assert_eq!(
+            plain_lines(&columns, 3),
+            ["a  ", "bb ", "ccc", "ddd", "d  "]
+        );
+    }
+
+    #[test]
+    fn preferred_width_respects_gutters_explicit_count_and_expansion() {
+        let columns = Columns::from_strings(&["a", "bb", "ccc", "dddd"])
+            .column_width(5)
+            .gutter(1)
+            .expand(false);
+        assert_eq!(
+            plain_lines(&columns, 17),
+            ["a     bb    ccc  ", "dddd             "]
+        );
+        assert_eq!(
+            plain_lines(&columns.clone().max_width(11), 40),
+            ["a     bb   ", "ccc   dddd "]
+        );
+        let fixed_count = columns.column_count(2);
+        assert_eq!(
+            plain_lines(&fixed_count, 17),
+            ["a     bb   ", "ccc   dddd "]
+        );
+        assert_eq!(
+            plain_lines(&fixed_count.expand(true), 17),
+            ["a        bb      ", "ccc      dddd    "]
+        );
+    }
+
+    #[test]
+    fn preferred_width_packs_unmeasured_children_without_speculative_rendering() {
+        struct Probe(Arc<Mutex<Vec<usize>>>);
+        impl Renderable for Probe {
+            fn render<'b>(
+                &'b self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'b>> {
+                assert_eq!(console.tab_size(), 4);
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.min_width, options.max_width);
+                assert_eq!(options.size.width, options.max_width);
+                self.0.lock().unwrap().push(options.max_width);
+                vec![Segment::plain("ok")]
+            }
+        }
+        let widths = Arc::new(Mutex::new(Vec::new()));
+        let probe = Probe(Arc::clone(&widths));
+        let columns = Columns::from_renderables([&probe, &probe, &probe, &probe])
+            .column_width(5)
+            .gutter(1)
+            .expand(false);
+        let console = Console::builder()
+            .width(17)
+            .tab_size(4)
+            .markup(false)
+            .build();
+        assert_eq!(
+            columns.rich_measure(&console, &console.options()),
+            Measurement::new(0, 17)
+        );
+        assert!(widths.lock().unwrap().is_empty());
+        for (width, expected_rows) in [(17, 2), (11, 2), (4, 4)] {
+            let output =
+                Renderable::render(&columns, &console, &console.options().update_width(width));
+            let lines = split_lines(output.into_iter());
+            assert_eq!(lines.len(), expected_rows);
+            assert!(lines.iter().all(|line| line_length(line) <= width));
+        }
+        assert_eq!(
+            *widths.lock().unwrap(),
+            [5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4]
+        );
+    }
+
+    #[test]
+    fn preferred_width_measurement_includes_padding_and_fits_parent_alignment() {
+        let console = Console::builder().width(25).build();
+        let columns = Columns::from_strings(&["a", "bb"])
+            .column_width(5)
+            .padding(1)
+            .gutter(1)
+            .expand(false);
+        assert_eq!(
+            columns.rich_measure(&console, &console.options()),
+            Measurement::new(4, 15)
+        );
+        assert_eq!(plain_lines(&columns, 25), [" a       bb    "]);
+        let aligned = Align::from_measurable(&columns).center();
+        let plain: String = Renderable::render(&aligned, &console, &console.options())
+            .into_iter()
+            .map(|segment| segment.text)
+            .collect();
+        assert_eq!(plain, "      a       bb         ");
+    }
+
+    #[test]
+    fn preferred_width_preserves_wrapped_unicode_links_and_column_order() {
+        let linked = Style::new().bold().link("https://example.com/item");
+        let columns = Columns::new(vec![
+            vec![Segment::new("ab界cd", Some(linked.clone()))],
+            vec![Segment::plain("e")],
+        ])
+        .column_width(4)
+        .gutter(1)
+        .expand(false);
+        assert_eq!(plain_lines(&columns, 9), ["ab界 e   ", "cd       "]);
+        let linked_text: String = columns
+            .render(9)
+            .into_iter()
+            .flatten()
+            .filter(|segment| segment.style.as_ref() == Some(&linked))
+            .map(|segment| segment.text)
+            .collect();
+        assert_eq!(linked_text, "ab界cd");
+
+        let ordered = Columns::from_strings(&["a", "bb", "ccc", "dddd", "ee"])
+            .column_width(4)
+            .gutter(1)
+            .expand(false)
+            .column_first(true)
+            .right_to_left(true);
+        assert_eq!(
+            plain_lines(&ordered, 14),
+            ["ee   ccc  a   ", "     dddd bb  "]
+        );
+    }
+
+    #[test]
+    fn preferred_width_clamps_zero_and_extreme_widths() {
+        let columns = Columns::from_strings(&["A", "B"])
+            .column_width(0)
+            .gutter(1)
+            .expand(false);
+        assert_eq!(plain_lines(&columns, 3), ["A B"]);
+        assert_eq!(plain_lines(&columns, 0), ["", ""]);
+        let huge = columns.column_width(usize::MAX);
+        assert_eq!(plain_lines(&huge, 4), ["A   ", "B   "]);
+        let huge_spacing = huge.padding(usize::MAX).gutter(usize::MAX);
+        for width in [0, 1, 7] {
+            assert!(
+                huge_spacing
+                    .render(width)
+                    .iter()
+                    .all(|line| line_length(line) <= width)
+            );
+        }
     }
 
     #[test]

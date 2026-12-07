@@ -270,6 +270,11 @@ and hyperlinks, independent snapshots, concurrent named mutations, and reentrant
 renderers/destructors. These ownership and concurrency checks supplement the
 Python fixtures without changing their expected output.
 
+The `preferred_column_width_*` inline Columns tests include independently
+captured Python Rich 13.9.4 output at three widths. Additional cases exercise
+responsive unmeasured children, spacing, fitting measurement, Unicode links,
+ordering and narrow/extreme allocations. Existing fixtures remain unchanged.
+
 `table_natural_measurements_match_python_rich_reference` in
 `src/renderables/table.rs` records independent Rich 13.9.4 natural, expanded,
 minimum-width, and explicit-width measurements. Additional tests cover fitting

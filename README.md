@@ -795,7 +795,8 @@ let cards = Columns::from_renderables([
     Panel::from_text("Build\nready"),
     Panel::from_text("Upload\nwaiting"),
 ])
-.column_count(2)
+.column_width(24)
+.expand(false)
 .gutter(2);
 console.print_renderable(&cards);
 ```
@@ -803,9 +804,13 @@ console.print_renderable(&cards);
 Columns preserve multiline cells and render owned or borrowed children at their
 allocated width. Use `push` to mix renderable types, `column_first(true)` to fill
 down columns, or `right_to_left(true)` to reverse their visual order. Unmeasured
-renderables conservatively use the available width: set `column_count` for
-side-by-side placement, or use `push_measurable` with a `RichMeasure` implementation
-for automatic packing. Packing reevaluates unequal-width groups as the available
+renderables conservatively use the available width. Set `column_width` to give
+each card a preferred content width and automatically reflow the grid on resize,
+or set `column_count` to choose the count explicitly. Padding and gutters are
+additional to the content width; `expand(false)` retains that width when it fits,
+and narrower viewports shrink the columns. `column_count` takes precedence over
+automatic packing. Use `push_measurable` with a `RichMeasure` implementation for
+packing based on natural content widths. Packing reevaluates groups as the available
 width changes. The existing `equal_width(true).expand(true)` spacing follows this
 crate's established behavior; complete Python Rich layout parity is not claimed.
 
