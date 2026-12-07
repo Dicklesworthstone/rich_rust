@@ -1307,6 +1307,17 @@ batches continue to route only the Console's own output; explicit destinations
 remain independent and propagate their own write/flush failures. The next Live
 refresh uses the shape of the frame actually written to the Console's writer.
 
+`Console::try_print`, `try_print_with_options`, `try_print_text`,
+`try_print_segments`, `try_print_renderable`, `try_print_items`,
+`try_print_items_with_options`, `try_print_cast`, and
+`try_print_cast_with_options` return `io::Result<()>` for the Console's own
+destination. They use the same formatting and physical-output path as the
+infallible convenience methods, which delegate to them. Writer and flush failures
+propagate after the existing hook, recording and Live handling. Scoped captures
+return success after accepting segments without touching the physical writer;
+batched prints return success after buffering, while the outermost `batch`
+reports delivery failure. These methods do not change explicit-writer routing.
+
 `Pager::show` and `Pager::page` preserve a standard-stream console's destination
 when launching the external pager. A stderr console duplicates that output handle
 for the child's stdout without replacing the parent's descriptors. Failed pager

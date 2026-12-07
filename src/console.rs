@@ -1312,7 +1312,28 @@ impl Console {
     /// console.print("[bold red]Hello[/] World!");
     /// ```
     pub fn print(&self, content: &str) {
-        self.print_with_options(content, &PrintOptions::new().with_markup(self.markup));
+        let _ = self.try_print(content);
+    }
+
+    /// Print styled text to this console's destination, returning write or flush errors.
+    ///
+    /// This uses the same formatting, render hooks, recording, and Live display
+    /// integration as [`Self::print`]. Output may already be partially written
+    /// when an error is returned; it is not replayed automatically.
+    ///
+    /// Inside [`Self::capture`] or [`Self::capture_segments`], success means the
+    /// output was captured without accessing the destination. Inside
+    /// [`Self::batch`], success means the output was queued; the outermost batch
+    /// returns any error from its eventual delivery.
+    ///
+    /// ```
+    /// use rich_rust::Console;
+    /// let console = Console::new();
+    /// console.try_print("[bold green]Build complete[/]")?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn try_print(&self, content: &str) -> io::Result<()> {
+        self.try_print_with_options(content, &PrintOptions::new().with_markup(self.markup))
     }
 
     /// Print several values in one output operation. Adjacent strings and
@@ -1327,14 +1348,30 @@ impl Console {
     /// console.print_items(&["Status".into(), (&status).into()]);
     /// ```
     pub fn print_items(&self, items: &[PrintItem<'_>]) {
-        self.print_items_with_options(items, &PrintOptions::new());
+        let _ = self.try_print_items(items);
+    }
+
+    /// Fallible [`Self::print_items`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_items(&self, items: &[PrintItem<'_>]) -> io::Result<()> {
+        self.try_print_items_with_options(items, &PrintOptions::new())
     }
 
     /// Print multiple values with per-call formatting. Each run of text
     /// receives the configured terminator. An empty argument list prints a blank line.
     pub fn print_items_with_options(&self, items: &[PrintItem<'_>], options: &PrintOptions) {
+        let _ = self.try_print_items_with_options(items, options);
+    }
+
+    /// Fallible [`Self::print_items_with_options`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_items_with_options(
+        &self,
+        items: &[PrintItem<'_>],
+        options: &PrintOptions,
+    ) -> io::Result<()> {
         let segments = self.render_items_segments(items, options);
-        let _ = self.write_rendered_segments(segments);
+        self.write_rendered_segments(segments)
     }
 
     /// Write a multi-value print to a specific writer, propagating I/O errors.
@@ -1350,8 +1387,14 @@ impl Console {
 
     /// Print a prepared Text object.
     pub fn print_text(&self, text: &Text) {
+        let _ = self.try_print_text(text);
+    }
+
+    /// Fallible [`Self::print_text`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_text(&self, text: &Text) -> io::Result<()> {
         let segments = self.render_text_segments(text, &self.options(), &text.end);
-        let _ = self.write_rendered_segments(segments);
+        self.write_rendered_segments(segments)
     }
 
     /// Print a prepared Text object to a specific writer.
@@ -1362,8 +1405,14 @@ impl Console {
 
     /// Print prepared segments.
     pub fn print_segments(&self, segments: &[Segment<'_>]) {
+        let _ = self.try_print_segments(segments);
+    }
+
+    /// Fallible [`Self::print_segments`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_segments(&self, segments: &[Segment<'_>]) -> io::Result<()> {
         let owned = segments.iter().cloned().map(Segment::into_owned).collect();
-        let _ = self.write_rendered_segments(owned);
+        self.write_rendered_segments(owned)
     }
 
     pub(crate) fn refresh_live(&self) -> io::Result<()> {
@@ -1383,9 +1432,15 @@ impl Console {
 
     /// Print any object implementing the Renderable trait.
     pub fn print_renderable(&self, renderable: &impl Renderable) {
+        let _ = self.try_print_renderable(renderable);
+    }
+
+    /// Fallible [`Self::print_renderable`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_renderable(&self, renderable: &impl Renderable) -> io::Result<()> {
         let options = self.options();
         let segments = renderable.render(self, &options);
-        self.print_segments(&segments);
+        self.try_print_segments(&segments)
     }
 
     fn render_rich_cast_segments(
@@ -1406,13 +1461,29 @@ impl Console {
 
     /// Print a value via the protocol casting hook (Python Rich `rich.protocol.rich_cast` parity).
     pub fn print_cast(&self, value: &dyn RichCast) {
-        self.print_cast_with_options(value, &PrintOptions::new().with_markup(self.markup));
+        let _ = self.try_print_cast(value);
+    }
+
+    /// Fallible [`Self::print_cast`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_cast(&self, value: &dyn RichCast) -> io::Result<()> {
+        self.try_print_cast_with_options(value, &PrintOptions::new().with_markup(self.markup))
     }
 
     /// Print a castable value with custom formatting for its resolved type.
     pub fn print_cast_with_options(&self, value: &dyn RichCast, options: &PrintOptions) {
+        let _ = self.try_print_cast_with_options(value, options);
+    }
+
+    /// Fallible [`Self::print_cast_with_options`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_cast_with_options(
+        &self,
+        value: &dyn RichCast,
+        options: &PrintOptions,
+    ) -> io::Result<()> {
         let segments = self.render_rich_cast_segments(value, options);
-        let _ = self.write_rendered_segments(segments);
+        self.write_rendered_segments(segments)
     }
 
     /// Print a castable value to a specific writer.
@@ -1443,10 +1514,14 @@ impl Console {
 
     /// Print with custom options.
     pub fn print_with_options(&self, content: &str, options: &PrintOptions) {
+        let _ = self.try_print_with_options(content, options);
+    }
+
+    /// Fallible [`Self::print_with_options`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_with_options(&self, content: &str, options: &PrintOptions) -> io::Result<()> {
         let segments = self.render_str_segments(content, options);
-        // Keep `Console::print_*` infallible (matches Rich's ergonomics). If callers need
-        // I/O error handling they can use `Console::print_to(...)` directly.
-        let _ = self.write_rendered_segments(segments);
+        self.write_rendered_segments(segments)
     }
 
     /// Export rendered text (no ANSI) using default print options.

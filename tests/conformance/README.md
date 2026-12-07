@@ -160,6 +160,13 @@ recording, capture/batch independence, writer errors, and cursor geometry on the
 next physical redraw. Separate writers must not evaluate Live render factories.
 These are Rust output-routing contracts, not additional Python fixtures.
 
+Fallible Console regressions in `tests/e2e_text.rs` and `tests/e2e_live.rs`
+exercise the `try_print` family against failing writes and flushes, styled and
+mixed output, casts, renderables, recording, capture, batch delivery and active
+Live displays. Captured/buffered calls succeed until actual delivery is required.
+These define Rust error-propagation behavior; Python fixture expectations stay
+unchanged.
+
 Proxy failure cases also cover accepted-byte accounting on direct writes,
 retrying an unaccepted buffer, immediate `write_all` failures, partial writes,
 retained tails, empty writes, and interrupted flushes without duplicate output.

@@ -1198,6 +1198,29 @@ through console hooks and output together, so concurrent logs cannot split them.
 `%error` and `?error` provide formatted text only and retain the existing callsite
 traceback behavior. Error fields on spans remain contextual field text.
 
+### Handling output failures
+
+Use the `try_print` family when a CLI must detect a closed pipe, failed file
+write, or flush error on its configured Console destination. These calls keep
+the normal formatting, hooks, recording, capture, and active Live behavior.
+
+```rust
+use rich_rust::{Console, Text};
+
+fn report(console: &Console) -> std::io::Result<()> {
+    console.try_print("[green]Build complete[/]")?;
+    console.try_print_text(&Text::new("3 targets passed"))?;
+    Ok(())
+}
+```
+
+The same fallible path is available for renderables, segments, mixed print
+items, and rich casts, including the existing per-call options. Ordinary
+`print` methods retain their convenience behavior. A scoped capture accepts
+output without writing it; a batch reports delivery errors when the outermost
+`batch` call writes the complete report. The `*_to` methods remain useful for
+writing to an independently supplied destination.
+
 ### Printing a report as a batch
 
 Use `Console::batch` to keep a group of prints together when multiple threads

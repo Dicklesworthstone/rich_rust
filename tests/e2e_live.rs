@@ -211,6 +211,109 @@ fn plain_segments(segments: &[Segment<'_>]) -> String {
 }
 
 #[test]
+fn fallible_console_prints_keep_live_redraws_on_the_physical_destination() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    assert!(console.is_interactive());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls = Arc::clone(&calls);
+    let live = Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+        factory_calls.fetch_add(1, Ordering::SeqCst);
+        Box::new(Text::new("LIVE FRAME"))
+    });
+    live.start(true).unwrap();
+    let initial_calls = calls.load(Ordering::SeqCst);
+    console.try_print_text(&Text::new("first log")).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 1);
+
+    let physical = buffer.contents();
+    let mut report = Vec::new();
+    console
+        .print_to(&mut report, "separate report", &PrintOptions::new())
+        .unwrap();
+    assert_eq!(report, b"separate report\n");
+    assert_eq!(buffer.contents(), physical);
+    assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 1);
+    let captured = console.capture(|c| c.try_print("captured report").unwrap());
+    assert_eq!(captured, "captured report\n");
+    assert_eq!(buffer.contents(), physical);
+    assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 1);
+
+    console
+        .batch(|c| {
+            c.try_print("second log").unwrap();
+            c.try_print_items(&["third".into(), "log".into()]).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 1);
+        })
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 2);
+    let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+    terminal.write_str(&buffer.contents());
+    for (row, expected) in ["first log", "second log", "third log", "LIVE FRAME"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(terminal.row_text(row).trim_end(), expected);
+    }
+    live.stop().unwrap();
+}
+
+#[test]
+fn fallible_console_prints_return_live_destination_write_and_flush_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for fail_flush in [false, true] {
+        let buffer = SharedBuffer::new();
+        let failure = Arc::new(Mutex::new(None));
+        let console = failing_live_console(&buffer, &failure);
+        assert!(console.is_interactive());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls = Arc::clone(&calls);
+        let live =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                Box::new(Text::new("LIVE FRAME"))
+            });
+        live.start(true).unwrap();
+        let initial_calls = calls.load(Ordering::SeqCst);
+        *failure.lock().unwrap() = Some(if fail_flush {
+            LiveWriteFailure::Flush
+        } else {
+            LiveWriteFailure::Text("own log")
+        });
+
+        let mut report = Vec::new();
+        console
+            .print_to(&mut report, "separate", &PrintOptions::new())
+            .unwrap();
+        assert_eq!(report, b"separate\n");
+        assert!(failure.lock().unwrap().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), initial_calls);
+
+        console.begin_capture();
+        let error = console.try_print("own log").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            error.to_string(),
+            if fail_flush {
+                "injected Live flush failure"
+            } else {
+                "injected Live write failure"
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 1);
+        assert_eq!(
+            plain_segments(&console.end_capture()),
+            "own log\nLIVE FRAME"
+        );
+        assert!(failure.lock().unwrap().is_none());
+        live.stop().unwrap();
+    }
+}
+
+#[test]
 fn explicit_writers_keep_live_frames_and_factories_on_the_console() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

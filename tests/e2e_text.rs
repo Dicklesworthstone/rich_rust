@@ -17,6 +17,270 @@ use rich_rust::console::PrintOptions;
 use rich_rust::prelude::*;
 use rich_rust::renderables::Renderable;
 
+mod fallible_console {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct OutputState {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+        write_limit: Option<usize>,
+        fail_flush: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<OutputState>>);
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut output = self.0.lock().unwrap();
+            output.writes += 1;
+            let length = output
+                .write_limit
+                .map_or(bytes.len(), |limit| {
+                    limit.saturating_sub(output.bytes.len())
+                })
+                .min(bytes.len());
+            if length == 0 && !bytes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "configured destination write failed",
+                ));
+            }
+            output.bytes.extend_from_slice(&bytes[..length]);
+            Ok(length)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut output = self.0.lock().unwrap();
+            output.flushes += 1;
+            if output.fail_flush {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "configured destination flush failed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn console(output: &Output) -> Console {
+        Console::builder()
+            .width(40)
+            .force_terminal(false)
+            .no_color()
+            .highlight(false)
+            .record(true)
+            .file(Box::new(output.clone()))
+            .build()
+    }
+
+    struct Report;
+
+    impl RichCast for Report {
+        fn rich_cast(&self) -> RichCastOutput {
+            "[bold]cast[/]".into()
+        }
+    }
+
+    type PrintCall = fn(&Console) -> io::Result<()>;
+
+    const PRINTS: [(&str, PrintCall, &str); 9] = [
+        ("string", |c| c.try_print("[bold]plain[/]"), "plain\n"),
+        (
+            "string options",
+            |c| {
+                c.try_print_with_options(
+                    "one two",
+                    &PrintOptions::new().with_width(3).with_end("!"),
+                )
+            },
+            "one\ntwo!",
+        ),
+        (
+            "text",
+            |c| c.try_print_text(&Text::styled("text", Style::new().italic())),
+            "text\n",
+        ),
+        (
+            "segments",
+            |c| c.try_print_segments(&[Segment::plain("segments\n")]),
+            "segments\n",
+        ),
+        (
+            "renderable",
+            |c| c.try_print_renderable(&Text::new("renderable")),
+            "renderable",
+        ),
+        (
+            "items",
+            |c| c.try_print_items(&["left".into(), "right".into()]),
+            "left right\n",
+        ),
+        (
+            "item options",
+            |c| {
+                c.try_print_items_with_options(
+                    &["left".into(), "right".into()],
+                    &PrintOptions::new().with_sep(",").with_end("!"),
+                )
+            },
+            "left,right!",
+        ),
+        ("cast", |c| c.try_print_cast(&Report), "cast\n"),
+        (
+            "cast options",
+            |c| {
+                c.try_print_cast_with_options(
+                    &Report,
+                    &PrintOptions::new().with_markup(false).with_end("!"),
+                )
+            },
+            "[bold]cast[/]!",
+        ),
+    ];
+
+    #[test]
+    fn fallible_entry_points_preserve_output_and_return_destination_errors() {
+        for (name, print, expected) in PRINTS {
+            for failure in [
+                None,
+                Some(io::ErrorKind::BrokenPipe),
+                Some(io::ErrorKind::PermissionDenied),
+            ] {
+                let output = Output::default();
+                {
+                    let mut state = output.0.lock().unwrap();
+                    state.write_limit = (failure == Some(io::ErrorKind::BrokenPipe)).then_some(0);
+                    state.fail_flush = failure == Some(io::ErrorKind::PermissionDenied);
+                }
+                let console = console(&output);
+                let result = print(&console);
+                if let Some(kind) = failure {
+                    assert_eq!(result.unwrap_err().kind(), kind, "{name}");
+                } else {
+                    result.unwrap();
+                }
+                // Recording represents the attempted output, including failed writes.
+                assert_eq!(
+                    console.export_recorded_text(false, false),
+                    expected,
+                    "{name}"
+                );
+                let state = output.0.lock().unwrap();
+                if failure == Some(io::ErrorKind::BrokenPipe) {
+                    assert!(state.bytes.is_empty(), "{name}");
+                    assert_eq!(state.flushes, 0, "{name}");
+                } else {
+                    assert_eq!(state.bytes, expected.as_bytes(), "{name}");
+                    assert_eq!(state.flushes, 1, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fallible_print_does_not_replay_a_partially_written_report() {
+        let output = Output::default();
+        output.0.lock().unwrap().write_limit = Some(3);
+        let console = console(&output);
+        let error = console.try_print("abcdef").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(console.export_recorded_text(false, false), "abcdef\n");
+        let state = output.0.lock().unwrap();
+        assert_eq!(state.bytes, b"abc");
+        assert_eq!(state.flushes, 0);
+    }
+
+    #[test]
+    fn fallible_prints_capture_without_touching_a_failed_destination() {
+        let output = Output::default();
+        output.0.lock().unwrap().write_limit = Some(0);
+        let console = console(&output);
+        let captured = console.capture(|c| {
+            for (_, print, _) in PRINTS {
+                print(c).unwrap();
+            }
+            c.batch(|c| c.try_print("batched capture"))
+                .unwrap()
+                .unwrap();
+        });
+        let expected: String = PRINTS.iter().map(|(_, _, expected)| *expected).collect();
+        assert_eq!(captured, format!("{expected}batched capture\n"));
+        assert_eq!(console.export_recorded_text(false, false), "");
+        let state = output.0.lock().unwrap();
+        assert_eq!(state.writes, 0);
+        assert_eq!(state.flushes, 0);
+        drop(state);
+        assert_eq!(
+            console.try_print("physical").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn fallible_prints_defer_delivery_errors_to_the_outermost_batch() {
+        for fail_flush in [false, true] {
+            let output = Output::default();
+            {
+                let mut state = output.0.lock().unwrap();
+                state.fail_flush = fail_flush;
+                state.write_limit = (!fail_flush).then_some(0);
+            }
+            let console = console(&output);
+            let delivery = console.batch(|c| {
+                c.try_print("first").unwrap();
+                c.batch(|c| c.try_print_text(&Text::new("second")))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(output.0.lock().unwrap().writes, 0);
+            });
+            assert_eq!(
+                delivery.unwrap_err().kind(),
+                if fail_flush {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    io::ErrorKind::BrokenPipe
+                }
+            );
+            assert_eq!(
+                console.export_recorded_text(false, false),
+                "first\nsecond\n"
+            );
+            let state = output.0.lock().unwrap();
+            assert_eq!(
+                state.bytes,
+                if fail_flush {
+                    b"first\nsecond\n".as_slice()
+                } else {
+                    b"".as_slice()
+                }
+            );
+            assert_eq!(state.flushes, usize::from(fail_flush));
+        }
+    }
+
+    #[test]
+    fn fallible_text_preserves_unicode_style_and_hyperlink_metadata() {
+        let output = Output::default();
+        let console = console(&output);
+        let style = Style::new().bold().link("https://example.org/report");
+        let text = Text::styled("界e\u{301}", style.clone());
+        let captured = console.capture_segments(|c| c.try_print_text(&text).unwrap());
+        assert_eq!(captured[0], Segment::styled("界e\u{301}", style));
+        assert_eq!(captured.last(), Some(&Segment::line()));
+        console.try_print_text(&text).unwrap();
+        let recorded = console.end_capture();
+        assert_eq!(recorded, captured);
+        assert_eq!(output.0.lock().unwrap().bytes, "界e\u{301}\n".as_bytes());
+    }
+}
+
 #[test]
 fn bounded_text_matches_styled_full_render_prefixes() {
     let console = Console::builder().width(20).build();
