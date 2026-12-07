@@ -880,6 +880,11 @@ obsolete registration is discarded before output. Final rendering and terminal
 cleanup are serialized with console output, so concurrent log messages stay
 above the display while its final frame is being prepared.
 
+For a full-screen dashboard, enable `LiveOptions::screen`. Each refresh repaints
+the entire viewport, clearing old rows and line endings when the content
+shrinks. Use `Screen::new(child)` directly to render a child into a filled
+rectangle with an optional background style.
+
 Static renderables also render from a snapshot outside the content lock, so a
 render callback can replace its own content. Replaced renderables and factory
 captures are dropped outside their locks. `update(content, true)` refreshes

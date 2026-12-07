@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use crate::ansi::AnsiDecoder;
 use crate::console::{Console, ConsoleOptions, RenderHook};
-use crate::renderables::Renderable;
-use crate::segment::{ControlCode, ControlType, Segment, split_lines};
+use crate::renderables::{Renderable, Screen, group};
+use crate::segment::{ControlCode, ControlType, Segment, adjust_line_length, split_lines};
 use crate::style::Style;
 use crate::sync::{lock_recover, read_recover, write_recover};
 use crate::text::{JustifyMethod, OverflowMethod, Text};
@@ -665,21 +665,41 @@ impl LiveInner {
 
     pub(crate) fn prepare_render_hook(self: &Arc<Self>, console: &Console) -> Arc<dyn RenderHook> {
         let options = console.options();
-        let live_options = self.options();
-        let interactive = console.is_interactive();
         let generation = self.session_generation.load(Ordering::Acquire);
-        let raw = if interactive {
-            Some(self.render_stack_segments(console, &options))
-        } else {
-            None
-        };
+        let screen = self.alt_screen_active.load(Ordering::Acquire);
+        let frame = console.is_interactive().then(|| {
+            // Run callbacks and size the frame before taking the writer lock.
+            // Only placement relative to the last written frame is serialized.
+            let lives = console.live_stack_snapshot();
+            if screen {
+                let segments = if let [live] = lives.as_slice() {
+                    Screen::new(live.as_ref()).render_frame(console, &options)
+                } else {
+                    let stack = group(lives.iter().map(Arc::as_ref));
+                    Screen::new(stack).render_frame(console, &options)
+                };
+                (
+                    segments,
+                    LiveRender {
+                        shape: Some((options.max_width, options.size.height)),
+                    },
+                )
+            } else {
+                let mut render = LiveRender::default();
+                let segments = Self::render_live_segments(
+                    &mut render,
+                    &options,
+                    self.options().vertical_overflow,
+                    Self::render_stack_segments(&lives, console, &options),
+                );
+                (segments, render)
+            }
+        });
         Arc::new(PreparedLiveRender {
             driver: Arc::clone(self),
             generation,
-            options,
-            overflow: live_options.vertical_overflow,
-            interactive,
-            raw,
+            screen,
+            frame,
         })
     }
 
@@ -884,11 +904,10 @@ impl LiveInner {
     }
 
     fn render_stack_segments(
-        &self,
+        lives: &[Arc<Self>],
         console: &Console,
         options: &ConsoleOptions,
     ) -> Vec<Segment<'static>> {
-        let lives = console.live_stack_snapshot();
         let mut output = Vec::new();
         for (idx, live) in lives.iter().enumerate() {
             let segments = live.current_renderable(console, options);
@@ -910,18 +929,14 @@ impl LiveInner {
 
         let max_height = options.size.height;
         let mut needs_ellipsis = false;
-        if max_height > 0 && lines.len() > max_height {
+        if lines.len() > max_height {
             match vertical_overflow {
                 VerticalOverflowMethod::Crop => {
                     lines.truncate(max_height);
                 }
                 VerticalOverflowMethod::Ellipsis => {
-                    if max_height == 1 {
-                        lines.truncate(1);
-                    } else {
-                        lines.truncate(max_height - 1);
-                        needs_ellipsis = true;
-                    }
+                    lines.truncate(max_height.saturating_sub(1));
+                    needs_ellipsis = max_height > 0;
                 }
                 VerticalOverflowMethod::Visible => {}
             }
@@ -942,20 +957,24 @@ impl LiveInner {
         }
 
         let mut max_width = 0usize;
-        for line in &lines {
-            let line_width: usize = line.iter().map(Segment::cell_length).sum();
-            max_width = max_width.max(line_width);
-        }
-        render.shape = Some((max_width, lines.len()));
-
         let mut flattened = Vec::new();
-        let last_index = lines.len().saturating_sub(1);
-        for (idx, mut line) in lines.into_iter().enumerate() {
-            flattened.append(&mut line);
+        let height = lines.len();
+        let last_index = height.saturating_sub(1);
+        for (idx, line) in lines.into_iter().enumerate() {
+            let width: usize = line.iter().map(Segment::cell_length).sum();
+            max_width = max_width.max(width.min(options.max_width));
+            if width > options.max_width {
+                // An unbounded custom child must not wrap the terminal onto
+                // extra rows that cursor cleanup would fail to account for.
+                flattened.extend(adjust_line_length(line, options.max_width, None, false));
+            } else {
+                flattened.extend(line);
+            }
             if idx < last_index {
                 flattened.push(Segment::line());
             }
         }
+        render.shape = Some((max_width, height));
         flattened
     }
 
@@ -1510,18 +1529,22 @@ impl RenderHook for LiveInner {
     }
 }
 
+impl Renderable for LiveInner {
+    fn render(&self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'_>> {
+        self.current_renderable(console, options)
+    }
+}
+
 struct PreparedLiveRender {
     driver: Arc<LiveInner>,
     generation: usize,
-    options: ConsoleOptions,
-    overflow: VerticalOverflowMethod,
-    interactive: bool,
-    raw: Option<Vec<Segment<'static>>>,
+    screen: bool,
+    frame: Option<(Vec<Segment<'static>>, LiveRender)>,
 }
 
 impl RenderHook for PreparedLiveRender {
     fn process(&self, console: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
-        let Some(raw) = self.raw.as_ref() else {
+        let Some((frame, next_render)) = &self.frame else {
             return segments.to_vec();
         };
         if self.driver.session_generation.load(Ordering::Acquire) != self.generation
@@ -1535,23 +1558,17 @@ impl RenderHook for PreparedLiveRender {
         }
         let mut render = lock_recover(&self.driver.live_render);
         let mut output = Vec::new();
-        if self.interactive {
-            if self.driver.alt_screen_active.load(Ordering::SeqCst) {
-                output.push(Segment::control(vec![ControlCode::new(ControlType::Home)]));
-            } else {
-                let controls = render.position_cursor_controls();
-                if !controls.is_empty() {
-                    output.push(Segment::control(controls));
-                }
+        if self.screen {
+            output.push(Segment::control(vec![ControlCode::new(ControlType::Home)]));
+        } else {
+            let controls = render.position_cursor_controls();
+            if !controls.is_empty() {
+                output.push(Segment::control(controls));
             }
         }
         output.extend_from_slice(segments);
-        output.extend(LiveInner::render_live_segments(
-            &mut render,
-            &self.options,
-            self.overflow,
-            raw.clone(),
-        ));
+        output.extend_from_slice(frame);
+        render.shape = next_render.shape;
         output
     }
 }

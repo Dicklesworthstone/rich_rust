@@ -3804,6 +3804,12 @@ impl Live {
 
 ### 16.13 Alternate Screen Mode
 
+`Screen::new(child)` renders a complete terminal rectangle. The child receives
+the allocated width and height. Rows are cropped in display cells, then padded
+to the viewport, including blank rows below the child. The last row has no
+trailing newline. An alternate-screen Live refresh uses this same geometry so a
+smaller replacement frame clears text left by its predecessor.
+
 When `screen=true`, Live uses the alternate screen buffer:
 
 - On start: `set_alt_screen(true)` switches to alternate buffer

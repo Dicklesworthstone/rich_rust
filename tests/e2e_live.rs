@@ -3841,3 +3841,71 @@ fn test_live_stop_wakes_a_slow_refresh_worker() {
         assert!(buffer.contents().contains("\x1b[?25h"));
     }
 }
+
+#[test]
+fn alternate_screen_refresh_replaces_shortened_frames_and_clips_nested_rows() {
+    let buf = SharedBuffer::new();
+    let console = Console::builder()
+        .width(8)
+        .height(3)
+        .force_terminal(true)
+        .no_color()
+        .file(Box::new(buf.clone()))
+        .build()
+        .shared();
+    let root = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            screen: true,
+            ..lifecycle_options()
+        },
+    )
+    .renderable(Text::new("previous\nsecond\nthird\nexcess"));
+    root.start(true).unwrap();
+    assert!(
+        buf.contents()
+            .ends_with("\x1b[Hprevious\nsecond  \nthird   ")
+    );
+    buf.clear();
+    root.update(Text::new("x"), true);
+    assert_eq!(buf.contents(), "\x1b[Hx       \n        \n        ");
+    let child = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("child\nend\noutside"));
+    child.start(false).unwrap();
+    buf.clear();
+    child.refresh().unwrap();
+    assert_eq!(buf.contents(), "\x1b[Hx       \nchild   \nend     ");
+    child.stop().unwrap();
+    buf.clear();
+    root.refresh().unwrap();
+    assert_eq!(buf.contents(), "\x1b[Hx       \n        \n        ");
+    root.stop().unwrap();
+    assert!(buf.contents().ends_with("\x1b[?1049l"));
+}
+
+#[test]
+fn live_crops_unbounded_children_and_one_row_overflow_markers_to_cell_width() {
+    struct Raw(&'static str);
+    impl rich_rust::renderables::Renderable for Raw {
+        fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+            vec![Segment::plain(self.0)]
+        }
+    }
+    let buf = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(true)
+        .width(2)
+        .height(1)
+        .no_color()
+        .file(Box::new(buf.clone()))
+        .build()
+        .shared();
+    let live = Live::with_options(console.clone(), lifecycle_options()).renderable(Raw("a界z"));
+    live.start(true).unwrap();
+    assert!(buf.contents().ends_with("a "));
+    buf.clear();
+    live.update(Raw("a\nb\nc"), true);
+    assert!(buf.contents().ends_with(".."), "{:?}", buf.contents());
+    assert!(!buf.contents().contains("..."));
+    live.stop().unwrap();
+}
