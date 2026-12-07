@@ -42,7 +42,9 @@ pub struct LiveOptions {
     pub auto_refresh: bool,
     pub refresh_per_second: f64,
     pub transient: bool,
+    /// Route terminal stdout through the display. Shell pipes and files keep their bytes.
     pub redirect_stdout: bool,
+    /// Route terminal stderr through the display. Shell pipes and files keep their bytes.
     pub redirect_stderr: bool,
     pub vertical_overflow: VerticalOverflowMethod,
 }
@@ -1105,22 +1107,21 @@ impl StdioRedirectLease {
             ));
         }
         let stdout_is_terminal = io::stdout().is_terminal();
+        let stderr_is_terminal = io::stderr().is_terminal();
         let destination_is_terminal = if console.writes_to_stderr() {
-            io::stderr().is_terminal()
+            stderr_is_terminal
         } else {
             stdout_is_terminal
         };
-        // A diagnostic Live display must leave a piped stdout available for
-        // data, even with Live's default redirect_stdout setting.
+        // Capture only terminal streams. A shell may independently redirect
+        // stdout to a pipeline or stderr to an error log.
         let stdout = options.redirect_stdout && stdout_is_terminal;
-        if !destination_is_terminal || (!stdout && !options.redirect_stderr) {
+        let stderr = options.redirect_stderr && stderr_is_terminal;
+        if !destination_is_terminal || (!stdout && !stderr) {
             return Ok(None);
         }
         *owned = true;
-        Ok(Some(Arc::new(Self {
-            stdout,
-            stderr: options.redirect_stderr,
-        })))
+        Ok(Some(Arc::new(Self { stdout, stderr })))
     }
 }
 

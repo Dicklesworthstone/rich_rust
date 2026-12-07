@@ -21,41 +21,51 @@ use rich_rust::text::Text;
 const CHILD_SCENARIO: &str = "RICH_RUST_INTERNAL_LIVE_STDIO_PTY_SCENARIO";
 
 #[test]
-fn stderr_console_preserves_pipeline_and_routes_live_output() {
-    const CASE: &str = "RICH_RUST_TEST_STDERR_CONSOLE";
+fn live_respects_independent_standard_stream_destinations() {
+    const CASE: &str = "RICH_RUST_TEST_LIVE_DESTINATION";
     if let Ok(mode) = std::env::var(CASE) {
-        let redirect_out = mode.contains('o');
-        let redirect_err = mode.contains('e');
+        let (destination, redirects) = mode.split_once(':').unwrap();
+        let redirect_out = redirects.contains('o');
+        let redirect_err = redirects.contains('e');
         let tty_out = io::stdout().is_terminal();
         let tty_err = io::stderr().is_terminal();
+        let use_stderr = destination == "err";
+        let terminal = if use_stderr { tty_err } else { tty_out };
         let console = Console::builder()
-            .stderr(true)
+            .stderr(use_stderr)
             .record(true)
             .build()
             .shared();
-        assert_eq!(console.is_terminal(), tty_err);
-        assert_eq!(console.color_system().is_some(), tty_err);
+        assert_eq!(console.is_terminal(), terminal);
+        assert_eq!(console.color_system().is_some(), terminal);
 
         io::stdout().write_all(b"PIPE_BEGIN\n").unwrap();
         let live = Live::with_options(console.clone(), live_options(redirect_out, redirect_err))
             .renderable(Text::new("diagnostic frame"));
         live.start(true).unwrap();
-        if tty_err {
-            assert_eq!((console.width(), console.height()), (63, 19));
+        if terminal {
+            let expected = if use_stderr { (63, 19) } else { (47, 9) };
+            assert_eq!((console.width(), console.height()), expected);
         }
         assert_eq!(
             io::stdout().is_terminal(),
-            tty_out && !(tty_err && redirect_out)
+            tty_out && !(terminal && redirect_out)
         );
-        assert_eq!(io::stderr().is_terminal(), tty_err && !redirect_err);
+        assert_eq!(
+            io::stderr().is_terminal(),
+            tty_err && !(terminal && redirect_err)
+        );
         io::stdout().write_all(b"data row\n").unwrap();
         io::stderr().write_all(b"diagnostic raw\n").unwrap();
+        if !tty_err && !use_stderr {
+            io::stderr().write_all(b"\xff\0unformatted tail").unwrap();
+        }
         console.print_plain("diagnostic message");
         live.stop().unwrap();
         assert_eq!(io::stdout().is_terminal(), tty_out);
         assert_eq!(io::stderr().is_terminal(), tty_err);
         console.print_plain("diagnostic after stop");
-        if !tty_out && tty_err {
+        if use_stderr && !tty_out && tty_err {
             let custom = Console::builder()
                 .stderr(true)
                 .file(Box::new(io::sink()))
@@ -71,9 +81,12 @@ fn stderr_console_preserves_pipeline_and_routes_live_output() {
         let recorded = console.export_recorded_text(false, false);
         assert_eq!(
             recorded.contains("data row"),
-            tty_err && tty_out && redirect_out
+            terminal && tty_out && redirect_out
         );
-        assert_eq!(recorded.contains("diagnostic raw"), tty_err && redirect_err);
+        assert_eq!(
+            recorded.contains("diagnostic raw"),
+            terminal && tty_err && redirect_err
+        );
         return;
     }
 
@@ -96,14 +109,14 @@ def transcript(fd):
     return bytes(result).replace(b'\r\n', b'\n')
 
 for out_tty, err_tty in [(False, True), (True, False), (True, True)]:
-    for mode in ['-', 'o', 'e', 'oe']:
+    for mode in ['err:-', 'err:o', 'err:e', 'err:oe', 'out:-', 'out:o', 'out:e', 'out:oe']:
         out, out_slave = pty.openpty() if out_tty else (None, subprocess.PIPE)
         err, err_slave = pty.openpty() if err_tty else (None, subprocess.PIPE)
         if out_tty:
-            fcntl.ioctl(out_slave, termios.TIOCSWINSZ, struct.pack('HHHH',27,99,0,0))
+            fcntl.ioctl(out_slave, termios.TIOCSWINSZ, struct.pack('HHHH',9,47,0,0))
         if err_tty:
             fcntl.ioctl(err_slave, termios.TIOCSWINSZ, struct.pack('HHHH',19,63,0,0))
-        env = dict(os.environ, RICH_RUST_TEST_STDERR_CONSOLE=mode, TERM='xterm-256color', FORCE_COLOR='0')
+        env = dict(os.environ, RICH_RUST_TEST_LIVE_DESTINATION=mode, TERM='xterm-256color', FORCE_COLOR='0')
         env.pop('NO_COLOR', None)
         proc = subprocess.run([sys.argv[1], '--exact', sys.argv[2], '--nocapture'],
             stdout=out_slave, stderr=err_slave, stdin=subprocess.DEVNULL,
@@ -116,18 +129,29 @@ for out_tty, err_tty in [(False, True), (True, False), (True, True)]:
         stderr = transcript(err) if err_tty else proc.stderr
         context = (out_tty, err_tty, mode, stdout, stderr)
         assert proc.returncode == 0, context
-        data = stdout.split(b'PIPE_BEGIN\n', 1)[1].split(b'PIPE_END\n', 1)[0]
-        captured_out = err_tty and out_tty and 'o' in mode
-        assert data == (b'' if captured_out else b'data row\n'), context
-        assert stderr.count(b'data row') == int(captured_out), context
+        destination, redirects = mode.split(':')
+        terminal = err_tty if destination == 'err' else out_tty
+        capture_out = terminal and out_tty and 'o' in redirects
+        capture_err = terminal and err_tty and 'e' in redirects
+        target = stderr if destination == 'err' else stdout
+        data_sink = target if capture_out else stdout
+        diag_sink = target if capture_err else stderr
+        assert data_sink.count(b'data row') == 1, context
+        assert diag_sink.count(b'diagnostic raw') == 1, context
+        if destination == 'err':
+            data = stdout.split(b'PIPE_BEGIN\n', 1)[1].split(b'PIPE_END\n', 1)[0]
+            assert data == (b'' if capture_out else b'data row\n'), context
+        elif not err_tty:
+            assert stderr == b'diagnostic raw\n\xff\0unformatted tail', context
+            assert b'diagnostic raw' not in stdout, context
         assert b'custom sink only' not in stdout + stderr, context
-        for marker in [b'diagnostic raw', b'diagnostic message', b'diagnostic after stop']:
-            assert stderr.count(marker) == 1, context
+        for marker in [b'diagnostic message', b'diagnostic after stop']:
+            assert target.count(marker) == 1, context
 "#;
     let output = Command::new("python3")
         .args(["-c", driver])
         .arg(std::env::current_exe().unwrap())
-        .arg("stderr_console_preserves_pipeline_and_routes_live_output")
+        .arg("live_respects_independent_standard_stream_destinations")
         .output();
     match output {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

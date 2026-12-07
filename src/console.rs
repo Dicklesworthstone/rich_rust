@@ -512,7 +512,7 @@ pub struct Console {
     // Live temporarily replaces the process descriptor. Keep the terminal
     // available for viewport queries, including resizes during capture.
     #[cfg(unix)]
-    stderr_terminal: Option<std::os::fd::OwnedFd>,
+    output_terminal: Option<std::os::fd::OwnedFd>,
     /// Output stream (defaults to stdout).
     file: Mutex<Box<dyn Write + Send>>,
     // Odd while the console's own writer is on the alternate screen. Changes
@@ -564,11 +564,15 @@ impl Console {
     /// Create a new console with default settings.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_standard_stream(false)
+        Self::with_output(false, None)
     }
 
-    fn with_standard_stream(stderr: bool) -> Self {
-        let (file, is_terminal): (Box<dyn Write + Send>, bool) = if stderr {
+    fn with_output(stderr: bool, writer: Option<Box<dyn Write + Send>>) -> Self {
+        let standard = writer.is_none();
+        let stderr = standard && stderr;
+        let (file, is_terminal): (Box<dyn Write + Send>, bool) = if let Some(writer) = writer {
+            (writer, false)
+        } else if stderr {
             (Box::new(io::stderr()), terminal::is_stderr_terminal())
         } else {
             (Box::new(io::stdout()), terminal::is_terminal())
@@ -592,13 +596,18 @@ impl Console {
             dimensions: Mutex::new(DimensionOverrides::default()),
             safe_box: false,
             stderr,
-            uses_standard_stream: true,
+            uses_standard_stream: standard,
             #[cfg(unix)]
-            stderr_terminal: if stderr && io::IsTerminal::is_terminal(&io::stderr()) {
+            output_terminal: {
+                use std::io::IsTerminal;
                 use std::os::fd::AsFd;
-                io::stderr().as_fd().try_clone_to_owned().ok()
-            } else {
-                None
+                if stderr && io::stderr().is_terminal() {
+                    io::stderr().as_fd().try_clone_to_owned().ok()
+                } else if standard && !stderr && io::stdout().is_terminal() {
+                    io::stdout().as_fd().try_clone_to_owned().ok()
+                } else {
+                    None
+                }
             },
             file: Mutex::new(file),
             screen_generation: AtomicUsize::new(0),
@@ -717,7 +726,7 @@ impl Console {
 
     fn terminal_size(&self) -> ConsoleDimensions {
         #[cfg(unix)]
-        if let Some(terminal) = &self.stderr_terminal
+        if let Some(terminal) = &self.output_terminal
             && let Ok(size) = rustix::termios::tcgetwinsize(terminal)
             && size.ws_col > 0
             && size.ws_row > 0
@@ -3194,14 +3203,9 @@ impl ConsoleBuilder {
     /// Build the console.
     #[must_use]
     pub fn build(self) -> Console {
-        let mut console = Console::with_standard_stream(self.stderr && self.file.is_none());
+        let mut console = Console::with_output(self.stderr, self.file);
         *console.record.get_mut() = self.record;
 
-        if self.file.is_some() {
-            console.uses_standard_stream = false;
-            console.is_terminal = false;
-            console.detected_color_system = None;
-        }
         console.force_terminal = self.force_terminal;
         match self.color_system {
             ColorSystemSetting::Auto => {
@@ -3242,10 +3246,6 @@ impl ConsoleBuilder {
         if let Some(theme) = self.theme {
             console.theme_stack = Mutex::new(ThemeStack::new(theme));
         }
-        if let Some(f) = self.file {
-            console.file = Mutex::new(f);
-        }
-
         console
     }
 }
