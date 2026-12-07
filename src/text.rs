@@ -46,6 +46,15 @@ pub enum OverflowMethod {
     Ignore,
 }
 
+/// Options for splitting styled text at a literal separator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SplitOptions {
+    /// Include each matched separator at the end of the preceding piece.
+    pub include_separator: bool,
+    /// Keep the final empty piece when the source ends with a separator.
+    pub allow_blank: bool,
+}
+
 /// A span of styled text.
 ///
 /// Spans use character indices (not byte indices) to define regions
@@ -529,7 +538,7 @@ impl Text {
         let clamped_end = end.min(self.length).max(clamped_start);
 
         if clamped_start >= clamped_end {
-            return Self::new("");
+            return self.blank_copy();
         }
 
         // Find byte offsets without allocating Vec<char>
@@ -632,32 +641,77 @@ impl Text {
         result
     }
 
-    /// Split text at newlines.
+    /// Split at a literal separator, preserving overlapping styles. Leading and
+    /// interior empty pieces are kept. A trailing separator terminates a piece.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the separator is empty.
+    #[must_use]
+    pub fn split(&self, separator: &str) -> Vec<Self> {
+        self.split_with_options(separator, SplitOptions::default())
+    }
+
+    /// Split on nonoverlapping occurrences of a literal separator. All pieces
+    /// inherit the base style and rendering options, including empty pieces.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the separator is empty.
+    #[must_use]
+    pub fn split_with_options(&self, separator: &str, options: SplitOptions) -> Vec<Self> {
+        assert!(!separator.is_empty(), "separator must not be empty");
+        if self.is_empty() {
+            return vec![self.clone()];
+        }
+        let separator_chars = separator.chars().count();
+        let mut next_char = 0;
+        let mut terminated = false;
+        let mut pieces = self.copy_rows(self.plain.split_inclusive(separator).map(|chunk| {
+            let field = chunk.strip_suffix(separator);
+            terminated = field.is_some();
+            let start = next_char;
+            next_char += chunk.chars().count();
+            match field {
+                Some(field) if !options.include_separator => {
+                    (start..next_char - separator_chars, field)
+                }
+                _ => (start..next_char, chunk),
+            }
+        }));
+        if options.allow_blank && terminated {
+            pieces.push(self.blank_copy());
+        }
+        pieces
+    }
+
+    /// Split text at newlines, including the blank line after a final newline.
     #[must_use]
     pub fn split_lines(&self) -> Vec<Self> {
-        let mut start = 0;
-        self.copy_rows(self.plain.split('\n').map(|part| {
-            let range = start..start + part.chars().count();
-            start = range.end + 1;
-            (range, part)
-        }))
+        self.split_with_options(
+            "\n",
+            SplitOptions {
+                allow_blank: true,
+                ..SplitOptions::default()
+            },
+        )
     }
 
     /// Materialize disjoint visual rows in source order. Track the remaining
     /// UTF-8 suffix so skipping a break or finding a row end never rescans a
     /// previously consumed character.
-    fn slice_rows(&self, ranges: Vec<Range<usize>>) -> Vec<Self> {
+    fn slice_rows(&self, ranges: impl IntoIterator<Item = Range<usize>>) -> Vec<Self> {
         let mut chars = self.plain.chars();
         let mut previous_end = 0;
         self.copy_rows(ranges.into_iter().map(|range| {
-            debug_assert!(
-                previous_end <= range.start && !range.is_empty() && range.end <= self.length
-            );
+            debug_assert!(previous_end <= range.start && range.end <= self.length);
             if previous_end < range.start {
                 let _ = chars.nth(range.start - previous_end - 1);
             }
             let rest = chars.as_str();
-            let _ = chars.nth(range.len() - 1);
+            if !range.is_empty() {
+                let _ = chars.nth(range.len() - 1);
+            }
             let part = &rest[..rest.len() - chars.as_str().len()];
             previous_end = range.end;
             (range, part)
@@ -706,23 +760,21 @@ impl Text {
             return vec![self.clone()];
         }
 
-        let mut result = Vec::new();
         let mut prev = 0;
-
-        for &offset in offsets {
-            let clamped = offset.min(self.length);
-            result.push(self.slice(prev, clamped));
-            prev = clamped;
-        }
-
-        // Add remaining text
-        if prev < self.length {
-            result.push(self.slice(prev, self.length));
+        let ranges = offsets.iter().copied().chain([self.length]).map(|offset| {
+            let end = offset.min(self.length);
+            let start = std::mem::replace(&mut prev, end);
+            start..end.max(start)
+        });
+        if offsets.is_sorted() {
+            self.slice_rows(ranges)
         } else {
-            result.push(Self::new(""));
+            // Existing callers may supply a backwards cut. Such a cut emits an
+            // empty piece and resumes slicing at the earlier offset.
+            ranges
+                .map(|range| self.slice(range.start, range.end))
+                .collect()
         }
-
-        result
     }
 
     /// Expand tabs to spaces.
@@ -2690,6 +2742,125 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].plain(), "hello");
         assert_eq!(lines[1].plain(), "");
+    }
+
+    #[test]
+    fn split_literal_separator_preserves_empty_fields_and_trailing_policy() {
+        let text = Text::new("::a::::b::");
+        // These four modes match Python Rich 13.9.4 Text.split.
+        for (include_separator, allow_blank, expected) in [
+            (false, false, vec!["", "a", "", "b"]),
+            (false, true, vec!["", "a", "", "b", ""]),
+            (true, false, vec!["::", "a::", "::", "b::"]),
+            (true, true, vec!["::", "a::", "::", "b::", ""]),
+        ] {
+            let pieces = text.split_with_options(
+                "::",
+                SplitOptions {
+                    include_separator,
+                    allow_blank,
+                },
+            );
+            assert_eq!(pieces.iter().map(Text::plain).collect::<Vec<_>>(), expected);
+        }
+        for (source, separator, expected) in [
+            ("", ".", vec![""]),
+            (".", ".", vec![""]),
+            ("a.b", "[.]", vec!["a.b"]),
+            ("x[.]y", "[.]", vec!["x", "y"]),
+            ("ababa", "aba", vec!["", "ba"]),
+        ] {
+            let pieces = Text::new(source).split(separator);
+            assert_eq!(pieces.iter().map(Text::plain).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn split_keeps_unicode_styles_and_options_on_each_piece() {
+        let mut text = Text::new("A界·e\u{301}界·");
+        text.set_style(Style::new().italic());
+        text.end = "!".into();
+        let bold = Style::new().bold();
+        let link = Style::new().link("https://example.org");
+        text.stylize(2, 7, bold.clone());
+        text.stylize(1, 5, link.clone());
+        // Plain text and span offsets from Python Rich 13.9.4.
+        for (include_separator, expected) in [
+            (
+                false,
+                [
+                    ("A", vec![]),
+                    (
+                        "e\u{301}",
+                        vec![Span::new(0, 2, bold.clone()), Span::new(0, 2, link.clone())],
+                    ),
+                    ("", vec![]),
+                ],
+            ),
+            (
+                true,
+                [
+                    (
+                        "A界·",
+                        vec![Span::new(2, 3, bold.clone()), Span::new(1, 3, link.clone())],
+                    ),
+                    (
+                        "e\u{301}界·",
+                        vec![Span::new(0, 4, bold), Span::new(0, 2, link)],
+                    ),
+                    ("", vec![]),
+                ],
+            ),
+        ] {
+            let parts = text.split_with_options(
+                "界·",
+                SplitOptions {
+                    include_separator,
+                    allow_blank: true,
+                },
+            );
+            assert_eq!(parts.len(), expected.len());
+            for (part, (plain, spans)) in parts.iter().zip(expected) {
+                assert_eq!(part.plain(), plain);
+                assert_eq!(part.spans(), spans);
+                assert_eq!(part.style(), text.style());
+                assert_eq!(part.end, "!");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "separator must not be empty")]
+    fn split_rejects_an_empty_separator() {
+        let _ = Text::new("").split("");
+    }
+
+    #[test]
+    fn divide_handles_duplicate_extreme_and_backwards_offsets() {
+        let mut text = Text::new("文e\u{301}A");
+        text.tab_size = 3;
+        text.set_style(Style::new().italic());
+        text.stylize(1, 4, Style::new().link("https://example.org"));
+        for (offsets, ranges) in [
+            (
+                [0, 0, 2, usize::MAX],
+                [(0, 0), (0, 0), (0, 2), (2, 4), (4, 4)],
+            ),
+            (
+                [2, 1, 1, usize::MAX],
+                [(0, 2), (2, 2), (1, 1), (1, 4), (4, 4)],
+            ),
+        ] {
+            let pieces = text.divide(&offsets);
+            assert_eq!(pieces.len(), ranges.len());
+            for (piece, (start, end)) in pieces.iter().zip(ranges) {
+                let expected = text.slice(start, end);
+                assert_eq!(piece.plain(), expected.plain());
+                assert_eq!(piece.spans(), expected.spans());
+                assert_eq!(piece.style(), text.style());
+                assert_eq!(piece.tab_size, 3);
+            }
+        }
     }
 
     #[test]
