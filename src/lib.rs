@@ -221,7 +221,7 @@ pub mod prelude {
         FileSizeColumn, Inspect, InspectOptions, Layout, LayoutSplitter, MofNCompleteColumn,
         Padding, PaddingDimensions, Panel, Pretty, PrettyOptions, Progress, ProgressBar,
         ProgressColumn, ProgressError, ProgressIter, ProgressIterator, ProgressReader,
-        ProgressWriter, Region, RenderableAlign, RenderablePadding, Row, Rule, Spinner,
+        ProgressWriter, Region, RenderableAlign, RenderablePadding, Row, Rule, Screen, Spinner,
         SpinnerColumn, Styled, Table, TableEntry, TaskFieldColumn, TaskId, TaskOptions,
         TaskProgressColumn, TaskSnapshot, TaskTotalUpdate, TaskUpdate, TimeElapsedColumn,
         TimeRemainingColumn, TotalFileSizeColumn, Traceback, TracebackFrame, TransferSpeedColumn,
@@ -256,7 +256,7 @@ pub use live::{Live, LiveOptions, VerticalOverflowMethod};
 pub use logging::RichLogger;
 #[cfg(feature = "tracing")]
 pub use logging::RichTracingLayer;
-pub use renderables::{Layout, LayoutSplitter, Region, Styled};
+pub use renderables::{Layout, LayoutSplitter, Region, Screen, Styled};
 pub use segment::Segment;
 pub use style::{Attributes, Style};
 pub use text::{Span, Text};

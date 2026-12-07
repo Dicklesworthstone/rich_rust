@@ -110,6 +110,7 @@ pub mod panel;
 pub mod pretty;
 pub mod progress;
 pub mod rule;
+pub mod screen;
 pub mod styled;
 pub mod table;
 pub mod traceback;
@@ -134,6 +135,7 @@ pub use progress::{
     TimeElapsedColumn, TimeRemainingColumn, TotalFileSizeColumn, TransferSpeedColumn,
 };
 pub use rule::Rule;
+pub use screen::Screen;
 pub use styled::Styled;
 pub use table::{Cell, Column, Row, Table, TableEntry, VerticalAlign};
 pub use traceback::{Traceback, TracebackFrame, print_exception};
