@@ -4724,6 +4724,19 @@ Reports wrap styled messages and frame locations after their parent allocates
 width, retain filenames without available source, and honor explicit height
 limits. Ordinary output remains scrollable.
 
+`Traceback::from_panic` owns a panic hook's literal string payload and runtime
+source location; opaque payloads receive a descriptive label without invoking
+application formatting. The optional backtrace feature adds current-stack
+frames while retaining the runtime location. `install_panic_hook` is explicitly
+opt-in and uses a dedicated stderr Console, avoiding application render hooks,
+highlighters and custom writers. `PanicHookOptions` controls width, source context,
+frame limits, capture, suppression and the syntax theme. A thread-local guard
+prevents recursive Rich rendering, and failed writes invoke the previous hook.
+The returned `PreviousPanicHook` can be passed to `std::panic::set_hook`; dropping
+it has no global side effect. Installation/restoration remain process-wide
+operations that applications coordinate. Reports are produced for caught panics
+as well as uncaught panics; stderr can block and a panic inside a hook can abort.
+
 When `rich_tracebacks` is enabled and an exception is attached to the record:
 
 ```rust

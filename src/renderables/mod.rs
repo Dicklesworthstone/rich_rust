@@ -138,7 +138,10 @@ pub use rule::Rule;
 pub use screen::Screen;
 pub use styled::Styled;
 pub use table::{Cell, Column, Row, Table, TableEntry, VerticalAlign};
-pub use traceback::{Traceback, TracebackFrame, print_exception};
+pub use traceback::{
+    PanicHookOptions, PreviousPanicHook, Traceback, TracebackFrame, install_panic_hook,
+    print_exception,
+};
 pub use tree::{Tree, TreeGuides, TreeNode};
 
 impl Renderable for str {

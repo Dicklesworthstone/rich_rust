@@ -118,6 +118,15 @@ behavior without changing Python fixtures.
 
 ---
 
+`Traceback::from_panic` snapshots panic payloads and runtime source locations.
+The opt-in `install_panic_hook` prints through a dedicated stderr Console and
+returns the previous handler for explicit restoration. Its recursion guard and
+I/O fallback preserve the previous hook; dropping that returned handler does
+not replace a newer installation. Subprocess regressions in `e2e_rendering`
+cover literal, owned and opaque payloads, ANSI/NO_COLOR, source ownership,
+concurrent panics, explicit restoration and failed-output fallback. Optional
+backtrace and syntax features add stack capture and source highlighting.
+
 `Columns::column_width` supplies a preferred content width, enabling responsive
 grids of unmeasured renderables without application-side column-count calculations.
 Padding and gutters remain separate; explicit counts override automatic packing,

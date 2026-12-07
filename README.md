@@ -1492,6 +1492,31 @@ let traceback = Traceback::capture("MyError", "something went wrong");
 console.print_exception(&traceback);
 ```
 
+For automatic panic reports, explicitly install a handler:
+
+```rust
+use rich_rust::prelude::*;
+
+let previous = install_panic_hook(
+    PanicHookOptions::new().extra_lines(2).max_frames(30),
+);
+// Run the application with rich panic reports on stderr.
+std::panic::set_hook(previous); // Restore the previous handler when appropriate.
+```
+
+The handler preserves literal string payloads and runtime source locations;
+other payload types receive a non-string-payload label. It uses a dedicated
+stderr Console and falls back to the previous hook if output fails. Configure
+report width, source context, suppressed paths, frame limits, stack capture,
+and the source syntax theme through `PanicHookOptions`. Stack capture requires
+`backtrace`; source highlighting requires `syntax`. Location and payload reports
+work without either feature.
+
+Hooks affect the whole process, including caught panics. Coordinate installation
+and restoration with other hook users. Dropping the returned handler does not
+restore it. Applications that manage their own hook can use
+`Traceback::from_panic(info)` to create an owned report for later rendering.
+
 ---
 
 ## Architecture

@@ -772,3 +772,241 @@ fn e2e_snapshot_integration_table_pipeline() {
 
     insta::assert_snapshot!("e2e_integration_table_pipeline", plain);
 }
+
+// Panic hooks are process-global and hook failures can abort. Exercise them in
+// bounded subprocesses so other rendering tests keep their own panic handler.
+fn run_panic_hook_child(case: &str) -> (String, String) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn drain(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut output = String::new();
+            stream.read_to_string(&mut output).unwrap();
+            output
+        })
+    }
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "e2e_panic_hook_subprocess", "--nocapture"])
+        .env("RICH_RUST_PANIC_HOOK_CASE", case)
+        .env("RUST_BACKTRACE", "0")
+        .env("TERM", "xterm-256color")
+        .env("FORCE_COLOR", "1")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if case == "color" {
+        command.env_remove("NO_COLOR");
+    }
+    if case == "io_failure" {
+        // A closed pipe reader makes stderr return BrokenPipe. An invalid or
+        // read-only descriptor is unsuitable: std may silently ignore EBADF.
+        let (reader, writer) = os_pipe::pipe().unwrap();
+        drop(reader);
+        command.stderr(Stdio::from(writer));
+    }
+    let mut child = command.spawn().unwrap();
+    // Drain both pipes while the child runs; source excerpts and ANSI output
+    // must not deadlock on the operating system's pipe capacity.
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = child.stderr.take().map(drain);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("panic hook child {case} did not finish before the deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout.join().unwrap();
+    let stderr = stderr.map_or_else(String::new, |thread| thread.join().unwrap());
+    assert!(
+        status.success(),
+        "panic hook child {case} failed:\n{stdout}\n{stderr}"
+    );
+    (stdout, stderr)
+}
+
+fn panic_at_known_location() {
+    println!("PANIC_LOCATION={}:{}", file!(), line!() + 1);
+    panic!("[bold]literal panic[/]");
+}
+
+#[test]
+fn e2e_panic_hook_subprocess() {
+    use rich_rust::renderables::traceback::{PanicHookOptions, Traceback, install_panic_hook};
+    use std::panic::{catch_unwind, panic_any, set_hook};
+    use std::sync::{Arc, Mutex};
+
+    let Ok(case) = std::env::var("RICH_RUST_PANIC_HOOK_CASE") else {
+        return;
+    };
+    let options = PanicHookOptions::new()
+        .width(80)
+        .extra_lines(0)
+        .capture_backtrace(false);
+    match case.as_str() {
+        "payloads" | "color" => {
+            let _previous = install_panic_hook(options);
+            println!("APPLICATION_STDOUT");
+            let _ = catch_unwind(panic_at_known_location);
+            let _ = catch_unwind(|| panic_any(String::from("owned panic message")));
+            let _ = catch_unwind(|| panic_any(42_u64));
+        }
+        "restore" => {
+            set_hook(Box::new(|_| eprintln!("PREVIOUS-HOOK")));
+            let previous = install_panic_hook(options);
+            let _ = catch_unwind(|| panic!("before restoration"));
+            set_hook(previous);
+            let _ = catch_unwind(|| panic!("after restoration"));
+        }
+        "superseded" => {
+            let previous = install_panic_hook(options);
+            set_hook(Box::new(|_| eprintln!("LATER-HOOK")));
+            drop(previous);
+            let _ = catch_unwind(|| panic!("keep the newer hook"));
+        }
+        "io_failure" => {
+            set_hook(Box::new(|_| println!("PREVIOUS-HOOK")));
+            // Falling back through another Rich hook must skip recursive
+            // rendering and reach the original handler exactly once.
+            let _first = install_panic_hook(options.clone());
+            let _second = install_panic_hook(options);
+            let _ = catch_unwind(|| panic!("stderr is not writable"));
+        }
+        "owned" => {
+            let captured = Arc::new(Mutex::new(None));
+            let sink = Arc::clone(&captured);
+            let previous = std::panic::take_hook();
+            set_hook(Box::new(move |info| {
+                *sink.lock().unwrap() = Some(Traceback::from_panic(info));
+            }));
+            let _ = catch_unwind(panic_at_known_location);
+            set_hook(previous);
+            let report = captured
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .extra_lines(0)
+                .max_frames(4)
+                .suppress_path(file!());
+            // The runtime's borrowed PanicHookInfo and its payload are gone.
+            Console::builder()
+                .width(120)
+                .build()
+                .print_exception(&report);
+        }
+        "parallel" => {
+            let _previous = install_panic_hook(options.suppress_path(file!()));
+            let threads: Vec<_> = (0..4)
+                .map(|index| std::thread::spawn(move || panic!("thread panic {index}")))
+                .collect();
+            for thread in threads {
+                assert!(thread.join().is_err());
+            }
+        }
+        _ => panic!("unknown panic hook test case: {case}"),
+    }
+}
+
+#[test]
+fn e2e_panic_hook_preserves_payloads_and_location_on_stderr() {
+    let (stdout, stderr) = run_panic_hook_child("payloads");
+    assert!(stdout.contains("APPLICATION_STDOUT"));
+    assert!(!stdout.contains("Panic: "));
+    assert!(
+        !stderr.contains('\x1b'),
+        "NO_COLOR must disable ANSI styling"
+    );
+    assert!(stderr.contains("Traceback"));
+    for payload in [
+        "[bold]literal panic[/]",
+        "owned panic message",
+        "non-string panic payload",
+    ] {
+        assert!(stderr.contains(&format!("Panic: {payload}")), "{stderr}");
+    }
+    let location = stdout
+        .split_once("PANIC_LOCATION=")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert!(
+        stderr.contains(location),
+        "runtime location {location} missing:\n{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .all(|line| rich_rust::cells::cell_len(line) <= 80)
+    );
+}
+
+#[test]
+fn e2e_panic_hook_uses_terminal_styles() {
+    let (_, stderr) = run_panic_hook_child("color");
+    assert!(stderr.contains("\x1b["));
+    assert!(strip_ansi(&stderr).contains("Panic: [bold]literal panic[/]"));
+}
+
+#[test]
+fn e2e_panic_hook_restores_previous_handler_explicitly() {
+    let (_, stderr) = run_panic_hook_child("restore");
+    assert!(stderr.contains("Panic: before restoration"));
+    assert_eq!(stderr.matches("PREVIOUS-HOOK").count(), 1);
+    assert!(!stderr.contains("Panic: after restoration"));
+}
+
+#[test]
+fn e2e_panic_hook_dropping_previous_keeps_newer_handler() {
+    let (_, stderr) = run_panic_hook_child("superseded");
+    assert_eq!(stderr.matches("LATER-HOOK").count(), 1);
+    assert!(!stderr.contains("Panic: "));
+}
+
+#[test]
+fn e2e_panic_hook_failed_write_falls_back_once() {
+    let (stdout, _) = run_panic_hook_child("io_failure");
+    assert_eq!(stdout.matches("PREVIOUS-HOOK").count(), 1);
+}
+
+#[test]
+fn e2e_traceback_from_panic_outlives_hook() {
+    let (stdout, stderr) = run_panic_hook_child("owned");
+    let (location, report) = stdout
+        .split_once("PANIC_LOCATION=")
+        .unwrap()
+        .1
+        .split_once('\n')
+        .unwrap();
+    assert!(report.contains("Panic: [bold]literal panic[/]"));
+    assert!(report.contains(location));
+    assert!(
+        stderr.is_empty(),
+        "caller-managed hook unexpectedly wrote:\n{stderr}"
+    );
+}
+
+#[test]
+fn e2e_panic_hook_handles_concurrent_threads() {
+    let (_, stderr) = run_panic_hook_child("parallel");
+    for index in 0..4 {
+        assert_eq!(
+            stderr
+                .matches(&format!("Panic: thread panic {index}"))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(stderr.matches("Traceback").count(), 4);
+}

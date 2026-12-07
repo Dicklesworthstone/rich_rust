@@ -22,6 +22,13 @@
 //! let traceback = Traceback::capture("MyError", "something went wrong");
 //! console.print_exception(&traceback);
 //! ```
+//!
+//! # Panic reports
+//!
+//! Applications can opt into formatted panic output with
+//! [`install_panic_hook`]. It returns the previous hook for explicit restoration.
+//! [`Traceback::from_panic`] is also available for applications that manage their
+//! own hook.
 
 use crate::console::{Console, ConsoleOptions};
 use crate::markup;
@@ -29,8 +36,11 @@ use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::Text;
+use std::cell::Cell;
 use std::error::Error;
+use std::panic::PanicHookInfo;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use super::panel::Panel;
 
@@ -135,6 +145,181 @@ pub struct Traceback {
 const MAX_ERROR_SOURCES: usize = 64;
 pub(crate) const DEFAULT_MAX_FRAMES: usize = 100;
 
+/// A previously installed handler, accepted directly by [`std::panic::set_hook`].
+pub type PreviousPanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
+
+/// Settings for the application's opt-in panic handler.
+///
+/// Panic reports use a dedicated standard-error Console. All rendering uses
+/// built-in types so application render hooks, highlighters and custom writers
+/// are kept out of the panic handler.
+#[derive(Debug, Clone)]
+pub struct PanicHookOptions {
+    width: Option<usize>,
+    extra_lines: usize,
+    max_frames: usize,
+    capture_backtrace: bool,
+    suppressed_paths: Vec<PathBuf>,
+    #[cfg(feature = "syntax")]
+    source_theme: String,
+}
+
+impl Default for PanicHookOptions {
+    fn default() -> Self {
+        Self {
+            width: None,
+            extra_lines: 3,
+            max_frames: DEFAULT_MAX_FRAMES,
+            capture_backtrace: true,
+            suppressed_paths: Vec::new(),
+            #[cfg(feature = "syntax")]
+            source_theme: String::from("python-rich-default"),
+        }
+    }
+}
+
+impl PanicHookOptions {
+    /// Use terminal width, three context lines and at most 100 stack frames.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the report width in terminal cells, with a minimum of one.
+    #[must_use]
+    pub fn width(mut self, width: usize) -> Self {
+        self.width = Some(width.max(1));
+        self
+    }
+
+    /// Set the number of source lines shown before and after each frame.
+    #[must_use]
+    pub fn extra_lines(mut self, extra_lines: usize) -> Self {
+        self.extra_lines = extra_lines;
+        self
+    }
+
+    /// Limit the oldest and newest frames using [`Traceback::max_frames`].
+    #[must_use]
+    pub fn max_frames(mut self, max_frames: usize) -> Self {
+        self.max_frames = max_frames;
+        self
+    }
+
+    /// Capture the current stack when the `backtrace` feature is enabled.
+    /// Disabling capture retains the filename and line supplied by the panic.
+    #[must_use]
+    pub fn capture_backtrace(mut self, capture: bool) -> Self {
+        self.capture_backtrace = capture;
+        self
+    }
+
+    /// Hide source excerpts for frames in this file or directory.
+    /// Their locations remain visible. Repeat to suppress several paths.
+    #[must_use]
+    pub fn suppress_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.suppressed_paths.push(source_path(path.as_ref()));
+        self
+    }
+
+    /// Choose the syntax theme used for source excerpts.
+    #[cfg(feature = "syntax")]
+    #[must_use]
+    pub fn source_theme(mut self, theme: impl Into<String>) -> Self {
+        self.source_theme = theme.into();
+        self
+    }
+
+    fn report(&self, info: &PanicHookInfo<'_>) -> Traceback {
+        let mut report = Traceback::from_panic_with_capture(info, self.capture_backtrace)
+            .extra_lines(self.extra_lines)
+            .max_frames(self.max_frames);
+        report.suppressed_paths.clone_from(&self.suppressed_paths);
+        #[cfg(feature = "syntax")]
+        {
+            report = report.source_theme(&self.source_theme);
+        }
+        report
+    }
+}
+
+thread_local! {
+    static RENDERING_PANIC: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PanicRenderingGuard;
+
+impl PanicRenderingGuard {
+    fn enter() -> Option<Self> {
+        RENDERING_PANIC
+            .try_with(|active| {
+                if active.get() {
+                    None
+                } else {
+                    active.set(true);
+                    Some(Self)
+                }
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for PanicRenderingGuard {
+    fn drop(&mut self) {
+        let _ = RENDERING_PANIC.try_with(|active| active.set(false));
+    }
+}
+
+/// Install formatted panic output on standard error and return the previous hook.
+///
+/// The handler renders the panic payload and source location. With the
+/// `backtrace` feature it also captures stack frames unless disabled in
+/// `options`. Standard-error terminal detection controls ANSI styling.
+/// A failed write or recursive invocation falls back to the previous hook.
+///
+/// Hook installation and restoration affect the whole process. Coordinate
+/// them with other hook users. The returned handler has no automatic restoration
+/// behavior; pass it to [`std::panic::set_hook`] when restoration is appropriate.
+/// As with the standard hook, this runs for caught panics and for aborting
+/// panics. Standard-error writes may block. A panic inside a hook, including
+/// the previous hook, can abort the process.
+///
+/// # Panics
+///
+/// Panics if called from a panicking thread, like [`std::panic::set_hook`].
+///
+/// ```
+/// use rich_rust::renderables::{PanicHookOptions, install_panic_hook};
+///
+/// let previous = install_panic_hook(PanicHookOptions::new().extra_lines(2));
+/// // Run the application with formatted panic diagnostics.
+/// std::panic::set_hook(previous);
+/// ```
+pub fn install_panic_hook(options: PanicHookOptions) -> PreviousPanicHook {
+    let mut builder = Console::builder().stderr(true).highlight(false);
+    if let Some(width) = options.width {
+        builder = builder.width(width);
+    }
+    let console = builder.build();
+    let previous: Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync> =
+        Arc::from(std::panic::take_hook());
+    let fallback = Arc::clone(&previous);
+    std::panic::set_hook(Box::new(move |info| {
+        let Some(_guard) = PanicRenderingGuard::enter() else {
+            fallback(info);
+            return;
+        };
+        let report = options.report(info);
+        let segments = report.render(&console, &console.options());
+        let result = console.print_segments_to(&mut std::io::stderr().lock(), &segments);
+        if result.is_err() {
+            fallback(info);
+        }
+    }));
+    Box::new(move |info| previous(info))
+}
+
 // Traceback paths may come from another build machine. Compare them
 // lexically, including "..", without opening or canonicalizing source files.
 fn source_path(path: &Path) -> PathBuf {
@@ -222,6 +407,49 @@ impl Traceback {
             next = source.source();
         }
 
+        report
+    }
+
+    /// Snapshot the payload and source location delivered to a panic hook.
+    ///
+    /// String and `&str` payloads are retained literally. Other payloads are
+    /// described as a non-string payload without invoking application formatting.
+    /// With the `backtrace` feature, the current panic stack is captured. The
+    /// returned report owns its data and can outlive the hook invocation.
+    #[must_use]
+    pub fn from_panic(info: &PanicHookInfo<'_>) -> Self {
+        Self::from_panic_with_capture(info, true)
+    }
+
+    fn from_panic_with_capture(info: &PanicHookInfo<'_>, capture: bool) -> Self {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        #[cfg(feature = "backtrace")]
+        let frames = if capture {
+            Self::parse_backtrace(&BT::new())
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(feature = "backtrace"))]
+        let frames = {
+            let _ = capture;
+            Vec::new()
+        };
+        let mut report = Self::new(frames, "Panic", message);
+        if let Some(location) = info.location() {
+            let line = location.line() as usize;
+            // Captured stacks can omit symbols or report a different inlined
+            // location. Always retain the location supplied by the runtime.
+            if !report.frames.last().is_some_and(|frame| {
+                frame.filename.as_deref() == Some(location.file()) && frame.line == line
+            }) {
+                report.push_frame(TracebackFrame::new("panic", line).filename(location.file()));
+            }
+        }
         report
     }
 
@@ -403,6 +631,7 @@ impl Traceback {
             "tracing::",
             "tracing_subscriber::",
             "rich_rust::logging::",
+            "rich_rust::renderables::traceback::",
             "<alloc::",
             "<core::",
             "<std::",

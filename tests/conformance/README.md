@@ -241,6 +241,13 @@ A bounded subprocess verifies that dropping during an existing unwind skips
 final user rendering instead of causing a second panic. These cases require
 panic unwinding; they do not change the aborting release profile.
 
+The panic-hook subprocess cases in `tests/e2e_rendering.rs` validate the Rust
+runtime integration independently of Python exception fixtures. They retain
+literal/owned/opaque payloads and source locations, check ANSI/NO_COLOR, explicit
+restoration and a newer hook surviving handler destruction, and render an owned
+report after its panic payload expires. Concurrent panics remain complete. A
+closed pipe verifies exactly one fallback through two installed Rich hooks.
+
 Measured Align regressions in `src/renderables/align.rs` exercise expanding
 panels and Syntax, nested borrowed Padding/Group/Panel compositions, active
 console options, and one render per draw. They also check empty/blank content
