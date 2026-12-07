@@ -39,6 +39,12 @@ and prepared region paints reject intervening resize revisions. Six public
 `console_dimensions` regressions cover reset, concurrent pairs, SharedLayout/Live
 reflow, render/writer reentry, repeated identical updates, and resize restoration.
 
+Box, Rc, and Arc forward Renderable and RichMeasure for sized and unsized
+contents. Four `smart_pointer_renderables` integration regressions cover borrowed
+segments, one callback per operation, nested measured reports, scoped themes,
+and worker updates to a shared Layout owned by Live. These specify Rust
+ownership and composition behavior without changing Python fixtures.
+
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Console | Console print/render pipeline | Implemented | `src/console.rs` | `print_items` joins adjacent strings and styled Text before wrapping, forwards per-call layout options to block renderables, and runs output hooks once per call. String and prepared Text printing share width-aware rendering. Default wrapping, narrower per-print widths, tab settings, terminators, soft-wrap overrides, final cropping, and hooks/capture have regression cases in `tests/e2e_text.rs` and inline Console tests. |

@@ -186,6 +186,12 @@ impl RichMeasure for MyRenderable {
 Renderables expose `render(...) -> Vec<Segment>`. Implement `RichMeasure` to
 participate in layout width calculations.
 
+`Box<T>`, `Rc<T>`, and `Arc<T>` forward both protocols, including for unsized
+strings and trait objects. Shared children can be used directly in measured
+containers and Live layouts without adapter renderables. Forwarding retains
+borrowed segments, styles, and the active Console/options without cloning the
+child or adding thread-safety or lifetime requirements.
+
 Built-in `Text`, strings, tables, and panels provide natural width measurements, so they
 work with `Columns::push_measurable` and measured Align, Padding, and Constrain
 wrappers. Measurement accounts for visible text, markup/emoji settings, tab

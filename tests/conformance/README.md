@@ -26,6 +26,11 @@ Text overflow cases in `src/text.rs` and `tests/e2e_text.rs` check wrapping
 around oversized words, trailing whitespace, styled continuations and explicit
 no-wrap printing. The ellipsis uses this crate's existing three-dot spelling.
 
+The `smart_pointer_renderables` cases in `tests/e2e_combined.rs` exercise Rust
+ownership and trait composition: borrowed or erased Box/Rc/Arc contents, natural
+measurement, scoped themes, and worker updates to a shared Layout inside Live.
+They do not add Python fixtures or claim new Python output parity.
+
 Four bounded Text regressions in `tests/e2e_text.rs` compare explicit-height output
 with styled prefixes of full renders and check extreme hidden/visible tab stops,
 long paragraphs, later words, Unicode, overlapping spans, hyperlinks and full

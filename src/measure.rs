@@ -185,6 +185,10 @@ impl Measurement {
 }
 
 /// Trait for renderables that can provide a measurement.
+///
+/// References, [`Box`], [`std::rc::Rc`], and [`std::sync::Arc`] preserve the
+/// child's measurement without rendering or cloning it. Unsized contents,
+/// including strings and trait objects, are supported.
 pub trait RichMeasure {
     /// Measure minimum and maximum width requirements for a renderable.
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement;
@@ -193,6 +197,24 @@ pub trait RichMeasure {
 impl<T: RichMeasure + ?Sized> RichMeasure for &T {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
         T::rich_measure(*self, console, options)
+    }
+}
+
+impl<T: RichMeasure + ?Sized> RichMeasure for Box<T> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        T::rich_measure(self.as_ref(), console, options)
+    }
+}
+
+impl<T: RichMeasure + ?Sized> RichMeasure for std::rc::Rc<T> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        T::rich_measure(self.as_ref(), console, options)
+    }
+}
+
+impl<T: RichMeasure + ?Sized> RichMeasure for std::sync::Arc<T> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        T::rich_measure(self.as_ref(), console, options)
     }
 }
 

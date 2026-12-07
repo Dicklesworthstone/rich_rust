@@ -676,6 +676,13 @@ measurement before drawing a nonexpanding panel, allowing nested expanding
 widgets to fit naturally without speculative rendering. Existing measured
 Padding, Align, Constrain, Tree, and Columns paths can consume these built-ins.
 
+References, Box, Rc, and Arc forward Renderable and RichMeasure to their
+contents, including unsized strings and trait objects. Rendering preserves
+borrowed segments and forwards the active Console/options exactly once;
+measurement never renders the child. These implementations require no extra
+Clone, Send, Sync, or static lifetime bounds. Shared layouts can therefore
+retain worker-updatable ownership while being held by Live.
+
 `Constrain<R>` keeps its concrete or borrowed child type and is Send + Sync
 whenever that child is. `new_measurable` retains natural width measurements;
 `new_boxed` preserves trait-object lifetime and thread-safety bounds. Narrowed

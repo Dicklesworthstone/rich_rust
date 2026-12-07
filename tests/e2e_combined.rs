@@ -601,3 +601,206 @@ fn e2e_styled_text_ansi_roundtrip() {
 
     tracing::info!("E2E styled text ANSI roundtrip test PASSED");
 }
+
+mod smart_pointer_renderables {
+    use std::borrow::Cow;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rich_rust::r#box::ASCII;
+    use rich_rust::console::{Console, ConsoleOptions};
+    use rich_rust::live::Live;
+    use rich_rust::measure::{Measurement, RichMeasure};
+    use rich_rust::renderables::{
+        Columns, Layout, Panel, Renderable, Styled, Table, TableEntry, Tree,
+    };
+    use rich_rust::segment::Segment;
+    use rich_rust::style::{Attributes, Style};
+    use rich_rust::text::Text;
+    use rich_rust::theme::Theme;
+
+    trait MeasuredRenderable: Renderable + RichMeasure {}
+    impl<T: Renderable + RichMeasure> MeasuredRenderable for T {}
+
+    #[test]
+    fn erased_pointers_preserve_borrows_options_and_single_callback_dispatch() {
+        struct Borrowed<'a> {
+            source: &'a str,
+            console: &'a Console,
+            options: &'a ConsoleOptions,
+            renders: &'a AtomicUsize,
+            measures: &'a AtomicUsize,
+        }
+        impl Renderable for Borrowed<'_> {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert!(std::ptr::eq(console, self.console));
+                assert!(std::ptr::eq(options, self.options));
+                self.renders.fetch_add(1, Ordering::Relaxed);
+                vec![Segment::new(
+                    self.source,
+                    Some(Style::new().link("https://example.org/shared")),
+                )]
+            }
+        }
+        impl RichMeasure for Borrowed<'_> {
+            fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+                assert!(std::ptr::eq(console, self.console));
+                assert!(std::ptr::eq(options, self.options));
+                self.measures.fetch_add(1, Ordering::Relaxed);
+                Measurement::exact(3)
+            }
+        }
+
+        let source = String::from("界x");
+        let console = Console::builder().width(10).build();
+        let options = console.options().update_height(2);
+        let renders = AtomicUsize::new(0);
+        let measures = AtomicUsize::new(0);
+        let child = || Borrowed {
+            source: &source,
+            console: &console,
+            options: &options,
+            renders: &renders,
+            measures: &measures,
+        };
+        let boxed: Box<dyn MeasuredRenderable + '_> = Box::new(child());
+        let local: Rc<dyn MeasuredRenderable + '_> = Rc::new(child());
+        let shared: Arc<dyn MeasuredRenderable + Send + Sync + '_> = Arc::new(child());
+
+        for (index, pointer) in [&boxed as &dyn MeasuredRenderable, &local, &shared]
+            .into_iter()
+            .enumerate()
+        {
+            let styled = Styled::new(pointer, Style::new().bold());
+            assert_eq!(
+                styled.rich_measure(&console, &options),
+                Measurement::exact(3)
+            );
+            assert_eq!(measures.load(Ordering::Relaxed), index + 1);
+            assert_eq!(renders.load(Ordering::Relaxed), index);
+
+            let segments = styled.render(&console, &options);
+            assert_eq!(renders.load(Ordering::Relaxed), index + 1);
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0].text, "界x");
+            assert!(matches!(segments[0].text, Cow::Borrowed(_)));
+            assert_eq!(segments[0].text.as_ptr(), source.as_ptr());
+            let style = segments[0].style.as_ref().unwrap();
+            assert!(style.attributes.contains(Attributes::BOLD));
+            assert_eq!(style.link.as_deref(), Some("https://example.org/shared"));
+        }
+        assert_eq!(Rc::strong_count(&local), 1);
+        assert_eq!(Arc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn shared_erased_children_keep_natural_widths_in_nested_composites() {
+        let console = Console::builder().width(20).build();
+        let child: Arc<dyn MeasuredRenderable + Send + Sync> = Arc::new(Text::styled(
+            "界x",
+            Style::new().bold().link("https://example.org/shared"),
+        ));
+        let cell: Box<dyn MeasuredRenderable + Send + Sync> = Box::new(Arc::clone(&child));
+        let table = Table::grid().with_row_cells([TableEntry::measurable(cell)]);
+        let panel = Panel::default()
+            .box_style(&ASCII)
+            .padding(0)
+            .expand(false)
+            .with_measurable(Box::new(table));
+        assert_eq!(console.measure(&panel, None), Measurement::exact(5));
+        let columns = Columns::default()
+            .expand(false)
+            .gutter(1)
+            .push_measurable(Arc::new(panel))
+            .push_measurable(Tree::from_measurable(Arc::clone(&child)));
+
+        for width in [20, 9, 20] {
+            let segments =
+                Renderable::render(&columns, &console, &console.options().update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain, "+---+ 界x\n|界x|    \n+---+    ");
+            let linked: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment.style.as_ref().is_some_and(|style| {
+                        style.link.as_deref() == Some("https://example.org/shared")
+                            && style.attributes.contains(Attributes::BOLD)
+                    })
+                })
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(linked, "界x界x");
+        }
+        assert_eq!(Arc::strong_count(&child), 3);
+    }
+
+    #[test]
+    fn unsized_strings_follow_active_themes_in_local_measured_wrappers() {
+        let console = Console::builder().width(10).highlight(false).build();
+        let boxed: Box<str> = "[accent]界x[/]".into();
+        let local: Rc<str> = Rc::from("[accent]界x[/]");
+        let shared: Arc<str> = Arc::from("[accent]界x[/]");
+
+        for definition in ["bold red", "italic green"] {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions([("accent", definition)], true).unwrap(),
+                true,
+            );
+            for pointer in [&boxed as &dyn MeasuredRenderable, &local, &shared] {
+                // Rc remains a local type. No Send, Sync, Clone, or 'static
+                // requirement is introduced by pointer protocol forwarding.
+                let panel = Panel::default()
+                    .box_style(&ASCII)
+                    .padding(0)
+                    .expand(false)
+                    .with_measurable(Rc::new(pointer));
+                assert_eq!(console.measure(&panel, None), Measurement::exact(5));
+                let segments = panel.render(&console, &console.options());
+                let content = segments
+                    .iter()
+                    .find(|segment| segment.text == "界x")
+                    .unwrap();
+                assert_eq!(content.style, Some(Style::parse(definition).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_pointer_layouts_accept_worker_updates_while_owned_by_live() {
+        let console = Arc::new(
+            Console::builder()
+                .width(8)
+                .height(1)
+                .force_terminal(false)
+                .record(true)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let layout = Arc::new(
+            Layout::from_renderable(Box::new(Text::new("before")))
+                .name("status")
+                .shared(),
+        );
+        let live = Live::new(Arc::clone(&console)).renderable(Arc::clone(&layout));
+        live.start(true).unwrap();
+        let worker = Arc::clone(&layout);
+        std::thread::spawn(move || {
+            let child: Box<dyn Renderable + Send + Sync> = Box::new(Text::new("after"));
+            worker
+                .update("status", Styled::new(child, Style::new().bold()))
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+        live.stop().unwrap();
+        assert_eq!(console.export_recorded_text(false, false), "after   ");
+    }
+}

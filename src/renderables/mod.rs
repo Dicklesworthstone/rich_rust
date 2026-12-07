@@ -93,6 +93,11 @@ use crate::segment::Segment;
 use crate::text::Text;
 
 /// Trait for objects that can be rendered to the console.
+///
+/// References, [`Box`], [`std::rc::Rc`], and [`std::sync::Arc`] forward
+/// rendering without cloning the child or its segments. Unsized contents,
+/// including strings and trait objects, retain their lifetimes and thread-safety
+/// bounds.
 pub trait Renderable {
     /// Render the object to a list of segments.
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>>;
@@ -170,6 +175,24 @@ impl Renderable for String {
 impl<T: Renderable + ?Sized> Renderable for &T {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         (*self).render(console, options)
+    }
+}
+
+impl<T: Renderable + ?Sized> Renderable for Box<T> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        T::render(self.as_ref(), console, options)
+    }
+}
+
+impl<T: Renderable + ?Sized> Renderable for std::rc::Rc<T> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        T::render(self.as_ref(), console, options)
+    }
+}
+
+impl<T: Renderable + ?Sized> Renderable for std::sync::Arc<T> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        T::render(self.as_ref(), console, options)
     }
 }
 
