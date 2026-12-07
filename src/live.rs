@@ -12,7 +12,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::ansi::AnsiDecoder;
+use crate::ansi::{AnsiDecoder, ControlStringFilter};
 use crate::console::{Console, ConsoleOptions, RenderHook};
 use crate::renderables::{Renderable, Screen, group};
 use crate::segment::{ControlCode, ControlType, Segment, adjust_line_length, split_lines};
@@ -147,6 +147,7 @@ pub struct LiveWriter {
     console: Arc<Console>,
     buffer: Vec<u8>,
     decoder: AnsiDecoder,
+    control_strings: ControlStringFilter,
     pending_error: Option<Arc<io::Error>>,
 }
 
@@ -157,6 +158,7 @@ impl LiveWriter {
             console,
             buffer: Vec::new(),
             decoder: AnsiDecoder::new(),
+            control_strings: ControlStringFilter::default(),
             pending_error: None,
         }
     }
@@ -175,6 +177,11 @@ impl LiveWriter {
     fn flush_buffer(&mut self, end_of_input: bool) -> io::Result<()> {
         if let Some(error) = self.take_error() {
             return Err(error);
+        }
+        if end_of_input {
+            self.control_strings.finish(&mut self.buffer);
+        } else if self.control_strings.pending() {
+            return self.console.flush_output();
         }
         if self.buffer.is_empty() {
             return self.console.flush_output();
@@ -226,7 +233,7 @@ impl io::Write for LiveWriter {
         }
         // Match Python Rich's FileProxy behavior: buffer until newline, then decode ANSI
         // and print styled output.
-        self.buffer.extend_from_slice(buf);
+        self.control_strings.extend(buf, &mut self.buffer);
 
         let mut lines: Vec<Text> = Vec::new();
         let mut consumed = 0;
@@ -2465,6 +2472,41 @@ mod tests {
                 assert!(suffix.and_then(|style| style.link.as_deref()).is_none());
             }
         }
+    }
+
+    #[test]
+    fn live_writer_skips_fragmented_graphics_without_buffering_payloads() {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(80)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let graphics = b"\x1b_Ga=T;encoded\n\r\x1b[31mdata\x1b\\";
+        for split in 1..graphics.len() {
+            buffer.clear();
+            let mut writer = LiveWriter::new(Arc::clone(&console));
+            writer.write_all(b"before").unwrap();
+            writer.write_all(&graphics[..split]).unwrap();
+            writer.flush().unwrap();
+            assert_eq!(buffer.text(), "", "split {split}");
+            writer.write_all(&graphics[split..]).unwrap();
+            writer.write_all("after界\n".as_bytes()).unwrap();
+            assert_eq!(buffer.text(), "beforeafter界\n", "split {split}");
+        }
+
+        buffer.clear();
+        let mut writer = LiveWriter::new(console);
+        writer.write_all(b"\x1bP").unwrap();
+        let payload = vec![b'q'; 16 * 1024];
+        for _ in 0..32 {
+            writer.write_all(&payload).unwrap();
+        }
+        assert!(writer.buffer.is_empty());
+        writer.finish().unwrap();
+        writer.write_all(b"next\n").unwrap();
+        assert_eq!(buffer.text(), "next\n");
     }
 
     #[test]

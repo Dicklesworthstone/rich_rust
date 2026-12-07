@@ -5,23 +5,129 @@
 //! parity with Rich 13.9.4:
 //! - SGR (`ESC[...m`) for attributes and colors
 //! - OSC 8 hyperlinks to set/clear links (ST or BEL termination)
+//! - Opaque 7-bit DCS, SOS, PM and APC strings (graphics and device messages)
 //!
 //! The implementation is intentionally lenient: invalid / incomplete sequences are ignored.
+
+use std::borrow::Cow;
 
 use crate::color::Color;
 use crate::style::{Attributes, Style};
 use crate::text::Text;
 
-/// Stateful ANSI decoder (Python Rich `rich.ansi.AnsiDecoder` parity).
+/// Filter non-text terminal protocols before interpreting line separators, UTF-8,
+/// or ANSI styles. A LiveWriter may receive either end of a string across writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ControlStringFilter {
+    #[default]
+    Text,
+    Escape,
+    Payload,
+    PayloadEscape,
+}
+
+impl ControlStringFilter {
+    pub(crate) fn pending(self) -> bool {
+        self != Self::Text
+    }
+
+    pub(crate) fn extend(&mut self, mut bytes: &[u8], output: &mut Vec<u8>) {
+        while let Some(&byte) = bytes.first() {
+            match *self {
+                Self::Text => {
+                    let Some(index) = bytes.iter().position(|&b| b == 0x1b) else {
+                        output.extend_from_slice(bytes);
+                        return;
+                    };
+                    output.extend_from_slice(&bytes[..index]);
+                    bytes = &bytes[index + 1..];
+                    *self = Self::Escape;
+                }
+                Self::Escape if matches!(byte, b'P' | b'X' | b'^' | b'_') => {
+                    // Leave an ignored escape between adjacent visible fragments.
+                    // Removing it entirely could join a malformed CSI/OSC prefix
+                    // to text after the payload and synthesize a color or link.
+                    if !output.is_empty() && !output.ends_with(b"\n") && !output.ends_with(b"\x1b=")
+                    {
+                        output.extend_from_slice(b"\x1b=");
+                    }
+                    bytes = &bytes[1..];
+                    *self = Self::Payload;
+                }
+                Self::Escape => {
+                    output.push(0x1b);
+                    *self = Self::Text;
+                }
+                Self::Payload => {
+                    let Some(index) = bytes.iter().position(|b| matches!(b, 0x1b | 0x18 | 0x1a))
+                    else {
+                        return;
+                    };
+                    // ST ends a string. CAN and SUB cancel it.
+                    *self = if bytes[index] == 0x1b {
+                        Self::PayloadEscape
+                    } else {
+                        Self::Text
+                    };
+                    bytes = &bytes[index + 1..];
+                }
+                Self::PayloadEscape => {
+                    // A quoted ESC pair in a multiplexer payload is data.
+                    *self = if matches!(byte, b'\\' | 0x18 | 0x1a) {
+                        Self::Text
+                    } else {
+                        Self::Payload
+                    };
+                    bytes = &bytes[1..];
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, output: &mut Vec<u8>) {
+        if *self == Self::Escape {
+            output.push(0x1b);
+        }
+        *self = Self::Text;
+    }
+
+    fn strip<'a>(&mut self, input: &'a str) -> (Cow<'a, str>, bool) {
+        if !self.pending()
+            && !input.match_indices('\x1b').any(|(i, _)| {
+                matches!(input.as_bytes().get(i + 1), Some(b'P' | b'X' | b'^' | b'_'))
+            })
+        {
+            return (Cow::Borrowed(input), true);
+        }
+        let mut visible = Vec::new();
+        self.extend(input.as_bytes(), &mut visible);
+        let complete = !self.pending();
+        if *self == Self::Escape {
+            // A bare ESC at a line boundary follows the normal malformed-ANSI
+            // rules. Only an established opaque string continues into later lines.
+            self.finish(&mut visible);
+        }
+        // The only cuts are made at ASCII escape and terminator boundaries.
+        (
+            Cow::Owned(String::from_utf8(visible).expect("UTF-8 outside control strings")),
+            complete,
+        )
+    }
+}
+
+/// Stateful ANSI decoder. Styles, hyperlinks and opaque terminal strings
+/// continue across successive `decode` and `decode_line` calls.
 #[derive(Debug, Clone)]
 pub struct AnsiDecoder {
     style: Style,
+    control_strings: ControlStringFilter,
 }
 
 impl Default for AnsiDecoder {
     fn default() -> Self {
         Self {
             style: Style::null(),
+            control_strings: ControlStringFilter::default(),
         }
     }
 }
@@ -39,6 +145,7 @@ impl AnsiDecoder {
     pub fn decode(&mut self, terminal_text: &str) -> Vec<Text> {
         // Python str.splitlines() recognizes standalone CR and Unicode line
         // boundaries. Treat CRLF as one separator and omit the final empty line.
+        let (terminal_text, _) = self.control_strings.strip(terminal_text);
         let mut lines = Vec::new();
         let mut start = 0;
         for (end, sep) in terminal_text.match_indices([
@@ -48,14 +155,14 @@ impl AnsiDecoder {
             if end < start {
                 continue;
             }
-            lines.push(self.decode_line(&terminal_text[start..end]));
+            lines.push(self.decode_visible_line(&terminal_text[start..end]));
             start = end + sep.len();
             if sep == "\r" && terminal_text[start..].starts_with('\n') {
                 start += 1;
             }
         }
         if start < terminal_text.len() {
-            lines.push(self.decode_line(&terminal_text[start..]));
+            lines.push(self.decode_visible_line(&terminal_text[start..]));
         }
         lines
     }
@@ -68,6 +175,11 @@ impl AnsiDecoder {
     /// - Appends plain text spans with the current style (or unstyled when style is null).
     #[must_use]
     pub fn decode_line(&mut self, line: &str) -> Text {
+        let (visible, _) = self.control_strings.strip(line);
+        self.decode_visible_line(&visible)
+    }
+
+    fn decode_visible_line(&mut self, line: &str) -> Text {
         let line = match line.rsplit_once('\r') {
             Some((_, after)) => after,
             None => line,
@@ -101,6 +213,12 @@ impl AnsiDecoder {
     /// Decode a buffered line only when its final escape sequence is complete.
     /// An incomplete line leaves all style and hyperlink state untouched.
     pub(crate) fn decode_line_if_complete(&mut self, line: &str) -> Option<Text> {
+        let mut control_strings = self.control_strings;
+        let (visible, complete) = control_strings.strip(line);
+        if !complete {
+            return None;
+        }
+        let line = visible.as_ref();
         let mut rest = line.rsplit_once('\r').map_or(line, |(_, after)| after);
         while let Some((_, after_esc)) = rest.split_once('\x1b') {
             rest = match scan_escape(after_esc) {
@@ -110,7 +228,8 @@ impl AnsiDecoder {
                 EscapeSequence::Incomplete => return None,
             };
         }
-        Some(self.decode_line(line))
+        self.control_strings = control_strings;
+        Some(self.decode_visible_line(line))
     }
 
     fn append_plain(&self, text: &mut Text, plain: &str) {
@@ -464,6 +583,68 @@ fn style_with_bg(color: Color) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_payloads_do_not_become_text_lines_colors_or_links() {
+        for prefix in ["\x1bP", "\x1bX", "\x1b^", "\x1b_"] {
+            let input = format!(
+                "\x1b[34mfirst{prefix}image\r\n\u{2028}\x1b[31m\x1b]8;;wrong\x07more\x1b\\last\nnext",
+            );
+            let text = Text::from_ansi(&input);
+            assert_eq!(text.plain(), "firstlast\nnext");
+            assert!(
+                text.spans().iter().all(|s| {
+                    s.style.color == Some(Color::from_ansi(4)) && s.style.link.is_none()
+                })
+            );
+            assert_eq!(
+                AnsiDecoder::new().decode_line(&input).plain(),
+                "firstlast\nnext"
+            );
+        }
+
+        // Doubled ESC in a DCS passthrough quotes the inner terminator.
+        let tmux = "start\x1bPtmux;\x1b\x1b]0;title\x1b\x1b\\still hidden\x1b\\end";
+        assert_eq!(Text::from_ansi(tmux).plain(), "startend");
+        // An interrupted CSI cannot be completed by the suffix after an image.
+        let aborted = Text::from_ansi("\x1b[3\x1b_Gpayload\x1b\\1mplain");
+        assert_eq!(aborted.plain(), "1mplain");
+        assert!(aborted.spans().is_empty());
+        for cancel in ['\u{18}', '\u{1a}'] {
+            assert_eq!(
+                Text::from_ansi(&format!("a\x1bPdata{cancel}b")).plain(),
+                "ab"
+            );
+        }
+        assert_eq!(
+            Text::from_ansi("visible\x1b_Gunterminated\nhidden").plain(),
+            "visible"
+        );
+    }
+
+    #[test]
+    fn opaque_control_state_survives_consecutive_decoder_calls() {
+        let mut decoder = AnsiDecoder::new();
+        let first = decoder.decode_line("\x1b[34mleft\x1bPqdata");
+        assert_eq!(first.plain(), "left");
+        assert!(decoder.decode("hidden\n\x1b[31mhidden too").is_empty());
+        assert!(decoder.decode_line("\x1b]8;;wrong\x07\x1b").is_empty());
+
+        // A rejected probe must not commit an ST or change the blue style.
+        assert!(
+            decoder
+                .decode_line_if_complete("\\skipped\x1b[31")
+                .is_none()
+        );
+        let right = decoder.decode_line_if_complete("\\right").unwrap();
+        assert_eq!(right.plain(), "right");
+        assert_eq!(right.spans()[0].style.color, Some(Color::from_ansi(4)));
+        assert!(right.spans()[0].style.link.is_none());
+
+        let last = decoder.decode("next\x1b_Gpending");
+        assert_eq!(last[0].plain(), "next");
+        assert_eq!(decoder.decode_line("unprinted\x1b\\done").plain(), "done");
+    }
 
     #[test]
     fn decode_line_plain_text() {
