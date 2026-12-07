@@ -124,6 +124,12 @@ pub struct TreeNode<'a> {
     icon_style: Style,
 }
 
+impl<T: Into<Text>> From<T> for TreeNode<'_> {
+    fn from(label: T) -> Self {
+        Self::new(label)
+    }
+}
+
 impl<'a> TreeNode<'a> {
     /// Create a new tree node with a label.
     ///
@@ -204,8 +210,16 @@ impl<'a> TreeNode<'a> {
     /// Add a child node.
     #[must_use]
     pub fn child(mut self, node: TreeNode<'a>) -> Self {
-        self.children.push(node);
+        self.add(node);
         self
+    }
+
+    /// Append a branch in place and return it for building its descendants.
+    /// Strings become literal text labels. Pass a configured node for icons,
+    /// styles, or renderable labels.
+    pub fn add(&mut self, node: impl Into<TreeNode<'a>>) -> &mut TreeNode<'a> {
+        self.children.push(node.into());
+        self.children.last_mut().expect("just inserted a child")
     }
 
     /// Add multiple child nodes.
@@ -260,8 +274,13 @@ impl<'a> TreeNode<'a> {
     /// Set whether this node is expanded.
     #[must_use]
     pub fn expanded(mut self, expanded: bool) -> Self {
-        self.expanded = expanded;
+        self.set_expanded(expanded);
         self
+    }
+
+    /// Change branch visibility without discarding its children.
+    pub fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
     }
 
     /// Collapse this node (hide children).
@@ -282,10 +301,31 @@ impl<'a> TreeNode<'a> {
         }
     }
 
+    /// Replace the label, retaining this branch's descendants and styling.
+    pub fn set_label(&mut self, label: impl Into<Text>) {
+        self.label = TreeLabel::Text(Box::new(label.into()));
+    }
+
+    /// Replace the label with a child that uses the enclosing console on each draw.
+    pub fn set_renderable(&mut self, label: impl Renderable + Send + Sync + 'a) {
+        self.label = TreeLabel::Renderable(Arc::new(label));
+    }
+
+    /// Replace the label with a child that reports its natural width during layout.
+    pub fn set_measurable(&mut self, label: impl Renderable + RichMeasure + Send + Sync + 'a) {
+        self.label = TreeLabel::Measurable(Arc::new(label));
+    }
+
     /// Get the children.
     #[must_use]
     pub fn children_nodes(&self) -> &[TreeNode<'a>] {
         &self.children
+    }
+
+    /// Edit, reorder, or remove branches in display order. Collapsed nodes
+    /// retain this list and use the edited order when expanded again.
+    pub fn children_mut(&mut self) -> &mut Vec<TreeNode<'a>> {
+        &mut self.children
     }
 
     /// Check if this node has children.
@@ -525,8 +565,35 @@ impl<'a> Tree<'a> {
     /// Add a child node to the root.
     #[must_use]
     pub fn child(mut self, node: TreeNode<'a>) -> Self {
-        self.root.children.push(node);
+        self.add(node);
         self
+    }
+
+    /// Append a top-level branch and return it for incremental construction.
+    ///
+    /// ```
+    /// use rich_rust::renderables::Tree;
+    ///
+    /// let mut tree = Tree::with_label("Build");
+    /// let compile = tree.add("Compile");
+    /// compile.add("library");
+    /// compile.add("binary");
+    /// tree.add("Test").add("unit tests");
+    /// assert_eq!(tree.root().children_nodes().len(), 2);
+    /// ```
+    pub fn add(&mut self, node: impl Into<TreeNode<'a>>) -> &mut TreeNode<'a> {
+        self.root.add(node)
+    }
+
+    /// Inspect the root and its descendants in display order.
+    #[must_use]
+    pub fn root(&self) -> &TreeNode<'a> {
+        &self.root
+    }
+
+    /// Edit the existing tree. The next measurement and draw reflect the edits.
+    pub fn root_mut(&mut self) -> &mut TreeNode<'a> {
+        &mut self.root
     }
 
     /// Add multiple children to the root.
@@ -1002,6 +1069,75 @@ mod tests {
     fn test_tree_node_collapsed() {
         let node = TreeNode::new("test").collapsed();
         assert!(!node.is_expanded());
+    }
+
+    #[test]
+    fn incrementally_built_tree_tracks_removals_and_new_sibling_order() {
+        let mut tree = Tree::with_label("workspace");
+        let build = tree.add("build");
+        build.add("lib");
+        build.add("app");
+        tree.add(String::from("test")).add("unit");
+        let original = tree.clone();
+        // Rich Tree.add and a second draw after reversing the root's children.
+        assert_eq!(
+            tree.render_plain(),
+            "workspace\n├── build\n│   ├── lib\n│   └── app\n└── test\n    └── unit\n"
+        );
+
+        let branches = tree.root_mut().children_mut();
+        branches.reverse();
+        branches[1].set_label("compiled");
+        branches[1].children_mut().remove(0);
+        assert_eq!(
+            tree.render_plain(),
+            "workspace\n├── test\n│   └── unit\n└── compiled\n    └── app\n"
+        );
+        assert_eq!(
+            original.root().children_nodes()[0].label().unwrap().plain(),
+            "build"
+        );
+        assert_eq!(
+            original.root().children_nodes()[0].children_nodes().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn replacing_a_branch_label_preserves_children_styles_and_measurement() {
+        let console = Console::builder().width(40).build();
+        let label = Text::styled("details", Style::new().bold());
+        let mut tree = Tree::with_label("root");
+        let branch = tree.add(TreeNode::with_icon("*", "old").style(Style::new().italic()));
+        branch.add("leaf");
+        branch.set_renderable(&label);
+        assert_eq!(console.measure(&tree, None).maximum, 40);
+
+        tree.root_mut().children_mut()[0].set_measurable(&label);
+        // Four guide cells, two icon cells and the seven-cell label.
+        assert_eq!(console.measure(&tree, None).maximum, 13);
+        let drawn = Renderable::render(&tree, &console, &console.options());
+        let style = drawn
+            .iter()
+            .find(|s| s.text == "details")
+            .unwrap()
+            .style
+            .as_ref()
+            .unwrap();
+        assert!(
+            style
+                .attributes
+                .contains(Attributes::BOLD | Attributes::ITALIC)
+        );
+        assert!(tree.render_plain().contains("leaf"));
+
+        tree.root_mut().children_mut()[0].set_expanded(false);
+        assert!(!tree.render_plain().contains("leaf"));
+        let branch = &mut tree.root_mut().children_mut()[0];
+        branch.set_label("ready");
+        branch.set_expanded(true);
+        assert_eq!(tree.render_plain(), "root\n└── * ready\n    └── leaf\n");
+        assert_eq!(console.measure(&tree, None).maximum, 12);
     }
 
     #[test]
