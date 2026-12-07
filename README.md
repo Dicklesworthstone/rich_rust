@@ -881,6 +881,12 @@ fn main() -> std::io::Result<()> {
 For external writers, use `live.stdout_proxy()` / `live.stderr_proxy()` to route output
 through the Live display.
 
+The Console's explicit-writer methods, such as `print_to` and `print_text_to`,
+format into the supplied destination independently of an active Live display.
+They retain styling, ordinary render hooks, recording, and I/O errors without
+rendering the dashboard or changing its cursor position. This lets a program
+write a report or a log file while its terminal dashboard continues refreshing.
+
 When output goes to a file or pipe, Live keeps refreshes silent and prints the
 latest content once on stop. Ordinary console messages still appear immediately.
 Transient and alternate-screen displays leave no final snapshot. Noninteractive

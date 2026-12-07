@@ -201,6 +201,245 @@ fn lifecycle_options() -> LiveOptions {
     }
 }
 
+fn plain_segments(segments: &[Segment<'_>]) -> String {
+    segments
+        .iter()
+        .filter(|segment| !segment.is_control())
+        .map(|segment| segment.text.as_ref())
+        .collect()
+}
+
+#[test]
+fn explicit_writers_keep_live_frames_and_factories_on_the_console() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Report;
+    impl RichCast for Report {
+        fn rich_cast(&self) -> RichCastOutput {
+            "cast".into()
+        }
+    }
+
+    for screen in [false, true] {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .width(40)
+            .height(6)
+            .markup(false)
+            .highlight(false)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        assert!(console.is_interactive());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls = Arc::clone(&calls);
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                screen,
+                ..lifecycle_options()
+            },
+        )
+        .get_renderable(move || {
+            factory_calls.fetch_add(1, Ordering::SeqCst);
+            Box::new(Text::new("LIVE FRAME"))
+        });
+        live.start(true).unwrap();
+        let rendered = calls.load(Ordering::SeqCst);
+        assert!(rendered > 0);
+        let physical = buffer.contents();
+        console.begin_capture();
+
+        let mut report = Vec::new();
+        let style = Style::new().bold().link("https://example.org/report");
+        console
+            .print_to(&mut report, "plain", &PrintOptions::new())
+            .unwrap();
+        console
+            .print_text_to(&mut report, &Text::styled("styled", style.clone()))
+            .unwrap();
+        console
+            .print_segments_to(&mut report, &[Segment::plain("segments\n")])
+            .unwrap();
+        console
+            .print_items_to(
+                &mut report,
+                &["items".into(), "ready".into()],
+                &PrintOptions::new(),
+            )
+            .unwrap();
+        console
+            .print_cast_to(&mut report, &Report, &PrintOptions::new())
+            .unwrap();
+
+        let expected = format!(
+            "plain\n{}\nsegments\nitems ready\ncast\n",
+            style.render("styled", ColorSystem::TrueColor)
+        );
+        assert_eq!(String::from_utf8(report).unwrap(), expected);
+        assert_eq!(calls.load(Ordering::SeqCst), rendered);
+        assert_eq!(buffer.contents(), physical);
+        assert_eq!(console.export_recorded_text(false, true), expected);
+        let recorded = console.end_capture();
+        assert_eq!(
+            plain_segments(&recorded),
+            "plain\nstyled\nsegments\nitems ready\ncast\n"
+        );
+        assert!(
+            recorded.iter().any(|segment| {
+                segment.text == "styled" && segment.style.as_ref() == Some(&style)
+            })
+        );
+        live.stop().unwrap();
+    }
+}
+
+#[test]
+fn explicit_writers_bypass_capture_and_pending_batches_without_refreshing_live() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    assert!(console.is_interactive());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls = Arc::clone(&calls);
+    let live = Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+        factory_calls.fetch_add(1, Ordering::SeqCst);
+        Box::new(Text::new("LIVE FRAME"))
+    });
+    live.start(true).unwrap();
+    let rendered = calls.load(Ordering::SeqCst);
+    let physical = buffer.contents();
+    let mut report = Vec::new();
+    console.begin_capture();
+    let captured = console.capture(|c| {
+        c.print_plain("captured");
+        c.batch(|c| {
+            c.print_plain("captured batch");
+            c.print_to(&mut report, "separate batch", &PrintOptions::new())
+                .unwrap();
+            assert_eq!(buffer.contents(), physical);
+            assert_eq!(calls.load(Ordering::SeqCst), rendered);
+        })
+        .unwrap();
+        c.print_to(&mut report, "separate capture", &PrintOptions::new())
+            .unwrap();
+    });
+    assert_eq!(captured, "captured\ncaptured batch\n");
+    assert_eq!(report, b"separate batch\nseparate capture\n");
+    assert_eq!(buffer.contents(), physical);
+    assert_eq!(calls.load(Ordering::SeqCst), rendered);
+    assert_eq!(
+        plain_segments(&console.end_capture()),
+        "separate batch\nseparate capture\n"
+    );
+
+    report.clear();
+    console
+        .batch(|c| {
+            c.print_plain("batched before");
+            assert_eq!(c.capture(|c| c.print_plain("inner")), "inner\n");
+            c.print_to(&mut report, "separate pending batch", &PrintOptions::new())
+                .unwrap();
+            assert_eq!(report, b"separate pending batch\n");
+            assert_eq!(buffer.contents(), physical);
+            assert_eq!(calls.load(Ordering::SeqCst), rendered);
+            c.print_plain("batched after");
+        })
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), rendered + 1);
+    let appended = buffer.contents();
+    let appended = &appended[physical.len()..];
+    assert!(appended.contains("batched before\nbatched after\n"));
+    assert_eq!(appended.matches("LIVE FRAME").count(), 1);
+    assert!(!appended.contains("separate"));
+    live.stop().unwrap();
+}
+
+#[test]
+fn separate_writer_success_and_errors_preserve_the_next_physical_redraw() {
+    use std::sync::atomic::Ordering;
+
+    for (fail_write, fail_flush) in [(false, false), (true, false), (false, true)] {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        assert!(console.is_interactive());
+        console.print_plain("preceding log");
+        let live = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("old row"));
+        live.start(true).unwrap();
+        live.update(Text::new("new first\nnew second\nnew third"), false);
+        let physical = buffer.contents();
+        let mut report = FaultyLiveWriter::new();
+        report.fail_write.store(fail_write, Ordering::SeqCst);
+        report
+            .fail_flush
+            .store(usize::from(fail_flush), Ordering::SeqCst);
+        console.begin_capture();
+        let result = if fail_write {
+            let mut result = None;
+            assert_eq!(
+                console.capture(|c| {
+                    result = Some(c.print_to(&mut report, "report", &PrintOptions::new()));
+                }),
+                ""
+            );
+            result.unwrap()
+        } else if fail_flush {
+            console
+                .batch(|c| c.print_to(&mut report, "report", &PrintOptions::new()))
+                .unwrap()
+        } else {
+            console.print_to(&mut report, "report", &PrintOptions::new())
+        };
+        if fail_write || fail_flush {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+            assert_eq!(
+                error.to_string(),
+                if fail_write {
+                    "injected live write failure"
+                } else {
+                    "injected live flush failure"
+                }
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(buffer.contents(), physical);
+        let recorded = console.end_capture();
+        console.print_plain("ordinary log");
+
+        let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+        terminal.write_str(&buffer.contents());
+        for (row, expected) in [
+            "preceding log",
+            "ordinary log",
+            "new first",
+            "new second",
+            "new third",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                terminal.row_text(row).trim_end(),
+                expected,
+                "fail_write={fail_write}, fail_flush={fail_flush}"
+            );
+        }
+        assert_eq!(
+            report.buffer.contents(),
+            if fail_write { "" } else { "report\n" }
+        );
+        // Recording retains attempted output even when its destination fails.
+        assert_eq!(plain_segments(&recorded), "report\n");
+        live.stop().unwrap();
+    }
+}
+
 #[derive(Clone)]
 struct FaultyLiveWriter {
     buffer: SharedBuffer,

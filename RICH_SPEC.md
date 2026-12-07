@@ -1289,6 +1289,13 @@ ends the current run, receives the per-call layout options, and supplies its
 own segments and line endings. Cropping and base style apply to the assembled
 output, which passes through the hooks and writer once.
 
+Explicit-writer print methods apply ordinary render hooks and recording to the
+supplied destination. They do not prepare active Live frames, invoke Live render
+factories, or update the physical display's cursor geometry. Scoped captures and
+batches continue to route only the Console's own output; explicit destinations
+remain independent and propagate their own write/flush failures. The next Live
+refresh uses the shape of the frame actually written to the Console's writer.
+
 `Pager::show` and `Pager::page` preserve a standard-stream console's destination
 when launching the external pager. A stderr console duplicates that output handle
 for the child's stdout without replacing the parent's descriptors. Failed pager

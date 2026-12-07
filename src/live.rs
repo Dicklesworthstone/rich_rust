@@ -1535,8 +1535,9 @@ impl Drop for StdioRedirect {
 
 impl RenderHook for LiveInner {
     fn process(&self, _console: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
-        // Console replaces the current driver with a prepared hook before
-        // locking its writer. A retired driver is an inert hook.
+        // Only output to Console's own writer replaces the current driver
+        // with a prepared hook. Separate writers and retired drivers keep this
+        // inert hook, leaving factories and physical cursor state untouched.
         segments.to_vec()
     }
 }

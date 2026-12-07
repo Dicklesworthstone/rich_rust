@@ -146,6 +146,12 @@ errors, failed final writes, cursor/screen cleanup, retries, callback-created
 children, and callback restarts. These test the Rust writer/lifecycle contracts
 without changing the Python fixture corpus.
 
+Explicit-writer regressions exercise all five Console `*_to` print APIs during
+an active Live session. They verify destination content, ordinary hooks,
+recording, capture/batch independence, writer errors, and cursor geometry on the
+next physical redraw. Separate writers must not evaluate Live render factories.
+These are Rust output-routing contracts, not additional Python fixtures.
+
 Proxy failure cases also cover accepted-byte accounting on direct writes,
 retrying an unaccepted buffer, immediate `write_all` failures, partial writes,
 retained tails, empty writes, and interrupted flushes without duplicate output.

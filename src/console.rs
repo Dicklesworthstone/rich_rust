@@ -1825,14 +1825,12 @@ impl Console {
         writer: &mut W,
         segments: Vec<Segment<'static>>,
     ) -> io::Result<()> {
-        loop {
-            let prepared = self.prepare_render_hooks();
-            if !self.render_hooks_are_current(&prepared) {
-                continue;
-            }
-            let segments = self.apply_render_hooks(segments, &prepared.hooks);
-            return self.write_segments_raw(writer, &segments, false);
-        }
+        // A separate destination still receives ordinary hooks and recording,
+        // but must not refresh the physical Console's Live display. Stored
+        // Live hooks are inert; only the Console writer prepares their frames.
+        let hooks = lock_recover(&self.render_hooks).clone();
+        let segments = self.apply_render_hooks(segments, &hooks);
+        self.write_segments_raw(writer, &segments, false)
     }
 
     /// Write segments to a writer without invoking render hooks.
@@ -5240,6 +5238,98 @@ mod tests {
         assert_eq!(output, "abc\ndef\n<hook>ghi\njkl\n<hook>");
         assert_eq!(Console::segments_to_plain(&segments), output);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn explicit_writer_preserves_ordinary_hooks_and_recording_with_live_active() {
+        use crate::live::{Live, LiveOptions};
+        use std::sync::atomic::AtomicUsize;
+
+        struct SuffixHook {
+            text: &'static str,
+            calls: Arc<AtomicUsize>,
+        }
+        impl RenderHook for SuffixHook {
+            fn process(
+                &self,
+                _console: &Console,
+                segments: &[Segment<'static>],
+            ) -> Vec<Segment<'static>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut output = segments.to_vec();
+                output.push(Segment::styled(self.text, Style::new().bold()));
+                output
+            }
+        }
+
+        let console = Console::builder()
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .width(40)
+            .markup(false)
+            .highlight(false)
+            .file(Box::new(io::sink()))
+            .build()
+            .shared();
+        assert!(console.is_interactive());
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        console.push_render_hook(Arc::new(SuffixHook {
+            text: "<first>",
+            calls: Arc::clone(&first_calls),
+        }));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&factory_calls);
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .get_renderable(move || {
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            Box::new(Text::new("LIVE FRAME"))
+        });
+        live.start(true).unwrap();
+        console.push_render_hook(Arc::new(SuffixHook {
+            text: "<second>",
+            calls: Arc::clone(&second_calls),
+        }));
+        let first_before = first_calls.load(Ordering::SeqCst);
+        let rendered = factory_calls.load(Ordering::SeqCst);
+        console.begin_capture();
+        let mut report = Vec::new();
+        console
+            .print_to(&mut report, "report", &PrintOptions::new())
+            .unwrap();
+        let style = Style::new().bold();
+        assert_eq!(
+            String::from_utf8(report).unwrap(),
+            format!(
+                "report\n{}{}",
+                style.render("<first>", ColorSystem::TrueColor),
+                style.render("<second>", ColorSystem::TrueColor),
+            )
+        );
+        let recorded = console.end_capture();
+        assert_eq!(
+            Console::segments_to_plain(&recorded),
+            "report\n<first><second>"
+        );
+        for text in ["<first>", "<second>"] {
+            assert!(
+                recorded.iter().any(|segment| {
+                    segment.text == text && segment.style.as_ref() == Some(&style)
+                })
+            );
+        }
+        assert_eq!(first_calls.load(Ordering::SeqCst), first_before + 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(factory_calls.load(Ordering::SeqCst), rendered);
+        live.stop().unwrap();
     }
 
     #[test]
