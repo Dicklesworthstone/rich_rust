@@ -131,7 +131,9 @@ use crate::text::{JustifyMethod, Text};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 use unicase::UniCase;
 
 #[cfg(feature = "syntax")]
@@ -209,12 +211,28 @@ impl MarkdownDocument {
         let mut open_lists = Vec::new();
         for event in Parser::new_ext(&source, options) {
             let mut event = event.into_static();
-            // The parser resolves labels with Unicode case folding, but its
-            // events retain their spelling. Canonicalize both kinds once so
-            // references and definitions share an identity across reflows.
+            // Normalize parsed identities once, independently of viewport or theme.
             match &mut event {
                 Event::FootnoteReference(label) | Event::Start(Tag::FootnoteDefinition(label)) => {
                     *label = UniCase::new(label.as_ref()).to_folded_case().into();
+                }
+                Event::Start(
+                    Tag::Link {
+                        link_type,
+                        dest_url,
+                        ..
+                    }
+                    | Tag::Image {
+                        link_type,
+                        dest_url,
+                        ..
+                    },
+                ) => {
+                    if let Some(target) =
+                        encode_link_destination(dest_url, *link_type == LinkType::Email)
+                    {
+                        *dest_url = target.into();
+                    }
                 }
                 _ => {}
             }
@@ -253,6 +271,35 @@ impl MarkdownDocument {
             list_lengths,
         }
     }
+}
+
+/// Format Markdown destinations for OSC 8, printed suffixes and recorded exports.
+/// Preserve URI delimiters and existing percent escapes. The parser supplies the
+/// address of an email autolink without the scheme, separately from its label.
+fn encode_link_destination(destination: &str, email: bool) -> Option<String> {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let bytes = destination.as_bytes();
+    let mut output = email.then(|| String::from("mailto:"));
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte.is_ascii_alphanumeric()
+            || b"-._~:/?#[]@!$&'()*+,;=".contains(&byte)
+            || (byte == b'%'
+                && bytes
+                    .get(index + 1..index + 3)
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)))
+        {
+            if let Some(target) = &mut output {
+                target.push(char::from(byte));
+            }
+            continue;
+        }
+        // The first encoded byte follows an ASCII-only prefix.
+        let target = output.get_or_insert_with(|| destination[..index].to_owned());
+        target.push('%');
+        target.push(char::from(HEX[usize::from(byte >> 4)]));
+        target.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    output
 }
 
 impl Default for Markdown {
@@ -549,7 +596,7 @@ impl Markdown {
         let mut table_rows_left = 0;
         let mut omitted_row_widths: Vec<usize> = Vec::new();
         let mut table_alignments: &[Alignment] = &[];
-        let mut current_row = Vec::new();
+        let mut current_row: Vec<Text> = Vec::new();
         let mut cell_start = 0;
 
         let combined_style = |stack: &StyleStack| -> Option<Style> {
@@ -995,6 +1042,7 @@ impl Markdown {
                                 append_container_block(
                                     &mut segments,
                                     table.render_prefix(
+                                        console,
                                         width,
                                         (remaining_rows != usize::MAX).then_some(remaining_rows),
                                         &omitted_row_widths,
@@ -1325,7 +1373,9 @@ fn render_heading<'a>(
         tab_size,
     );
     if framed {
-        let mut panel = Panel::new(split_lines(heading.into_iter())).box_style(&HEAVY);
+        let mut panel = Panel::new(split_lines(heading.into_iter()))
+            .box_style(&HEAVY)
+            .safe_box(console.is_some_and(Console::safe_box));
         if let Some(style) =
             console.and_then(|console| console.try_get_style("markdown.h1.border").ok())
         {
@@ -1734,6 +1784,28 @@ mod tests {
     }
 
     #[test]
+    fn active_console_selects_the_boxes_for_headings_and_tables() {
+        use crate::renderables::Renderable;
+
+        let md = Markdown::new("# title\n\n| left | right |\n| --- | --- |\n| 界 | [here](page) |");
+        let render = |safe| {
+            let console = Console::builder().width(30).safe_box(safe).build();
+            Renderable::render(&md, &console, &console.options())
+        };
+        let safe = render(true);
+        let plain: String = safe.iter().map(|s| s.text.as_ref()).collect();
+        assert!(plain.starts_with("+-"));
+        assert!(plain.lines().any(|line| line.starts_with("| left")));
+        assert!(plain.contains('界'));
+        assert!(!plain.contains(['┏', '┃', '┌', '│']));
+        assert!(safe.iter().any(|s| s.text.contains("here")
+            && s.style.as_ref().and_then(|style| style.link.as_deref()) == Some("page")));
+        let unicode: String = render(false).iter().map(|s| s.text.as_ref()).collect();
+        assert!(unicode.starts_with('┏'));
+        assert!(unicode.contains('┌'));
+    }
+
+    #[test]
     fn test_markdown_builder() {
         let md = Markdown::new("test")
             .bullet_char('*')
@@ -2092,6 +2164,43 @@ mod tests {
                 .unwrap();
             assert_eq!(segment.style.as_ref().unwrap().link.as_deref(), Some(url));
         }
+    }
+
+    #[test]
+    fn markdown_targets_preserve_email_schemes_and_uri_escapes_across_modes() {
+        // Targets and suffixes from independently rendering these Markdown inputs
+        // with Python Rich 13.9.4. Only the destination changes, never its label.
+        for (source, label, target) in [
+            (
+                "<dev+team@example.org>",
+                "dev+team@example.org",
+                "mailto:dev+team@example.org",
+            ),
+            (
+                "<mailto:dev@example.org>",
+                "mailto:dev@example.org",
+                "mailto:dev@example.org",
+            ),
+            (
+                "[doc](<docs/Read this №2.md?x=1&y=3#here>)",
+                "doc",
+                "docs/Read%20this%20%E2%84%962.md?x=1&y=3#here",
+            ),
+            ("[doc][ref]\n\n[ref]: <x%2Fy%a0z%2>", "doc", "x%2Fy%a0z%252"),
+        ] {
+            let md = Markdown::new(source);
+            let output = md.render(0);
+            let token = output.iter().find(|s| s.text == label).unwrap();
+            assert_eq!(token.style.as_ref().unwrap().link.as_deref(), Some(target));
+            let plain = md.hyperlinks(false);
+            let output: String = plain.render(0).iter().map(|s| s.text.as_ref()).collect();
+            assert_eq!(output, format!("{label} ({target})"));
+        }
+        let md = Markdown::new("| badge |\n| - |\n| ![map](<图 1.png>) |");
+        let output = md.render(12);
+        assert!(output.iter().any(|s| s.text == "map"
+            && s.style.as_ref().and_then(|style| style.link.as_deref())
+                == Some("%E5%9B%BE%201.png")));
     }
 
     #[test]

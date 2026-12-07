@@ -47,6 +47,11 @@ collapsed markers, fixed guide alphabets, and styled borrowed renderables.
 Nested Markdown tests exercise container order, hanging indents, width bounds,
 and styled content using the Rust renderer's existing visual conventions.
 
+Markdown table tests exercise the active Console's box choice, widths measured
+from offscreen cells, and the allotted height inside a blockquote. Markdown
+link tests cover email autolinks, UTF-8 percent encoding and existing escapes in
+clickable targets and printed destinations.
+
 Markdown footnote regressions exercise the parser's Unicode case-folding rules,
 including multi-scalar folds, distinct labels and retained definition bodies.
 Prose-tab regressions verify literal spaces, exact allocated row widths, nested

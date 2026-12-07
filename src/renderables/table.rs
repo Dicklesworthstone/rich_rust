@@ -1309,29 +1309,33 @@ impl Table {
     /// Render the table to segments.
     #[must_use]
     pub fn render(&self, max_width: usize) -> Vec<Segment<'static>> {
-        self.render_prefix(max_width, None, &[])
+        self.render_prefix(None, max_width, None, &[])
     }
 
     /// Render a visible prefix using the natural widths of any omitted text
     /// rows. Markdown measures the hidden suffix while consuming its events.
     pub(super) fn render_prefix(
         &self,
+        active_console: Option<&Console>,
         max_width: usize,
         height: Option<usize>,
         omitted_row_widths: &[usize],
     ) -> Vec<Segment<'static>> {
-        let console = OnceCell::new();
+        let fallback = OnceCell::new();
+        let resolve_console =
+            || active_console.unwrap_or_else(|| fallback.get_or_init(Console::new));
         self.render_with(
             max_width,
-            self.safe_box.unwrap_or(false),
+            self.safe_box
+                .unwrap_or_else(|| active_console.is_some_and(Console::safe_box)),
             height,
             omitted_row_widths,
             &|child, width| {
-                let console = console.get_or_init(Console::new);
+                let console = resolve_console();
                 Self::measure_child(child, console, &console.options(), width)
             },
             |child, width| {
-                let console = console.get_or_init(Console::new);
+                let console = resolve_console();
                 Self::render_child(child, console, &console.options(), width)
             },
         )
