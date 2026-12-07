@@ -3,12 +3,14 @@
 use std::{
     io,
     ops::{Index, IndexMut},
+    sync::{Arc, Mutex},
 };
 
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length};
+use crate::sync::lock_recover;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
 /// Rectangular region of the screen.
@@ -49,8 +51,13 @@ impl LayoutSplitter {
 }
 
 /// Layout node.
+///
+/// Cloning copies the layout tree and shares its renderable contents. Each
+/// copy can change its geometry or replace a pane independently. Use
+/// [`Self::shared`] for handles that update the same live dashboard.
+#[derive(Clone)]
 pub struct Layout {
-    renderable: Option<Box<dyn Renderable + Send + Sync>>,
+    renderable: Option<Arc<dyn Renderable + Send + Sync>>,
     name: Option<String>,
     size: Option<usize>,
     minimum_size: usize,
@@ -89,9 +96,15 @@ impl Layout {
         R: Renderable + Send + Sync + 'static,
     {
         Self {
-            renderable: Some(Box::new(renderable)),
+            renderable: Some(Arc::new(renderable)),
             ..Self::default()
         }
+    }
+
+    /// Share this dashboard between its renderer and application workers.
+    #[must_use]
+    pub fn shared(self) -> SharedLayout {
+        SharedLayout::new(self)
     }
 
     /// Set the layout name.
@@ -180,7 +193,7 @@ impl Layout {
     where
         R: Renderable + Send + Sync + 'static,
     {
-        self.renderable = Some(Box::new(renderable));
+        self.renderable = Some(Arc::new(renderable));
         self
     }
 
@@ -189,7 +202,7 @@ impl Layout {
     where
         R: Renderable + Send + Sync + 'static,
     {
-        self.renderable = Some(Box::new(renderable));
+        self.renderable = Some(Arc::new(renderable));
     }
 
     /// Split into child layouts with explicit splitter.
@@ -327,6 +340,171 @@ impl Layout {
         }
         let segments = placeholder_segments(self.name.as_deref(), region.width, region.height);
         Console::render_segment_lines(segments, &options, None, true, false)
+    }
+}
+
+/// A thread-safe layout handle for a continuously running dashboard.
+///
+/// Clone the handle into [`Live`](crate::live::Live), then update named panes
+/// through any remaining clone. Mutations apply atomically to the current tree,
+/// using the same first matching name as [`Layout::get_mut`]. A missing name
+/// returns [`io::ErrorKind::NotFound`].
+///
+/// Rendering copies one coherent tree of geometry and renderable references,
+/// then releases the layout lock before calling child renderers. Updates made
+/// during a render appear in later snapshots. Retired content and subtrees are
+/// also dropped after releasing the lock, allowing their destructors to update
+/// another pane. Snapshot copies share renderable objects but do not copy their
+/// underlying content.
+///
+/// Redraw the full layout after changing size, ratio, visibility or splits.
+/// [`Self::refresh_screen`] repaints the named region from its snapshot and
+/// follows the same geometry rules as [`Layout::refresh_screen`].
+///
+/// ```
+/// use rich_rust::prelude::*;
+///
+/// let mut layout = Layout::new().name("dashboard");
+/// layout.split_column(vec![
+///     Layout::from_renderable(Text::new("Starting")).name("status").size(1),
+///     Layout::from_renderable(Text::new("Waiting")).name("body"),
+/// ]);
+/// let dashboard = layout.shared();
+/// let live = Live::new(Console::new().shared()).renderable(dashboard.clone());
+/// dashboard.update("status", Text::new("Ready"))?;
+/// live.start(true)?;
+/// dashboard.update("body", Text::new("Completed"))?;
+/// live.refresh()?;
+/// live.stop()?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct SharedLayout {
+    layout: Arc<Mutex<Layout>>,
+}
+
+impl SharedLayout {
+    /// Create a shared handle from a configured layout tree.
+    #[must_use]
+    pub fn new(layout: Layout) -> Self {
+        Self {
+            layout: Arc::new(Mutex::new(layout)),
+        }
+    }
+
+    /// Copy the current geometry while retaining references to pane contents.
+    ///
+    /// Editing this snapshot affects the copy. Use this handle's named methods
+    /// to update the shared dashboard.
+    #[must_use]
+    pub fn snapshot(&self) -> Layout {
+        lock_recover(&self.layout).clone()
+    }
+
+    // Only library-defined closures enter this helper. Returning replaced
+    // values lets callers drop arbitrary renderables after the guard is gone.
+    fn edit<T>(&self, name: &str, edit: impl FnOnce(&mut Layout) -> T) -> io::Result<T> {
+        let mut layout = lock_recover(&self.layout);
+        let pane = layout.get_mut(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("no layout named {name:?}"))
+        })?;
+        Ok(edit(pane))
+    }
+
+    /// Replace a named pane's contents, retaining its geometry and children.
+    pub fn update<R>(&self, name: &str, renderable: R) -> io::Result<()>
+    where
+        R: Renderable + Send + Sync + 'static,
+    {
+        let renderable = Arc::new(renderable);
+        self.edit(name, |pane| pane.renderable.replace(renderable))
+            .map(drop)
+    }
+
+    /// Set a fixed width or height; `None` restores flexible sizing.
+    pub fn set_size(&self, name: &str, size: Option<usize>) -> io::Result<()> {
+        self.edit(name, |pane| pane.set_size(size))
+    }
+
+    /// Change a minimum size, clamping zero to one cell.
+    pub fn set_minimum_size(&self, name: &str, minimum_size: usize) -> io::Result<()> {
+        self.edit(name, |pane| pane.set_minimum_size(minimum_size))
+    }
+
+    /// Change a flexible allocation ratio, clamping zero to one.
+    pub fn set_ratio(&self, name: &str, ratio: usize) -> io::Result<()> {
+        self.edit(name, |pane| pane.set_ratio(ratio))
+    }
+
+    /// Show or hide a pane while retaining its contents and descendants.
+    pub fn set_visible(&self, name: &str, visible: bool) -> io::Result<()> {
+        self.edit(name, |pane| pane.set_visible(visible))
+    }
+
+    /// Replace a named pane's children and splitting direction.
+    pub fn split(
+        &self,
+        name: &str,
+        layouts: Vec<Layout>,
+        splitter: LayoutSplitter,
+    ) -> io::Result<()> {
+        self.edit(name, |pane| {
+            pane.splitter = splitter;
+            std::mem::replace(&mut pane.children, layouts)
+        })
+        .map(drop)
+    }
+
+    /// Replace a named pane's children with a horizontal split.
+    pub fn split_row(&self, name: &str, layouts: Vec<Layout>) -> io::Result<()> {
+        self.split(name, layouts, LayoutSplitter::Row)
+    }
+
+    /// Replace a named pane's children with a vertical split.
+    pub fn split_column(&self, name: &str, layouts: Vec<Layout>) -> io::Result<()> {
+        self.split(name, layouts, LayoutSplitter::Column)
+    }
+
+    /// Append children using the named pane's existing splitting direction.
+    pub fn add_split(&self, name: &str, layouts: Vec<Layout>) -> io::Result<()> {
+        self.edit(name, |pane| pane.add_split(layouts))
+    }
+
+    /// Remove a pane's children and expose its retained renderable again.
+    pub fn unsplit(&self, name: &str) -> io::Result<()> {
+        self.edit(name, |pane| std::mem::take(&mut pane.children))
+            .map(drop)
+    }
+
+    /// Repaint a named pane from one snapshot of the shared layout.
+    ///
+    /// Redraw the complete layout after geometry changes before refreshing
+    /// individual panes. A concurrent mutation may follow this snapshot;
+    /// subsequent rendering observes that newer state.
+    pub fn refresh_screen(&self, console: &Console, name: &str) -> io::Result<Region> {
+        self.snapshot().refresh_screen(console, name)
+    }
+}
+
+impl From<Layout> for SharedLayout {
+    fn from(layout: Layout) -> Self {
+        Self::new(layout)
+    }
+}
+
+impl Renderable for SharedLayout {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        self.snapshot()
+            .render(console, options)
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect()
+    }
+}
+
+impl RichMeasure for SharedLayout {
+    fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
+        Measurement::exact(options.max_width)
     }
 }
 

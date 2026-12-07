@@ -264,6 +264,12 @@ the documented Markdown correction without changing existing Python fixtures.
 The fixture corpus and its expected ANSI output remain unchanged by these
 rendering-composition additions.
 
+`tests/layout_shared.rs` checks the Rust shared-dashboard API through Live and
+alternate-screen pane updates. It covers exact resized output, retained styles
+and hyperlinks, independent snapshots, concurrent named mutations, and reentrant
+renderers/destructors. These ownership and concurrency checks supplement the
+Python fixtures without changing their expected output.
+
 `table_natural_measurements_match_python_rich_reference` in
 `src/renderables/table.rs` records independent Rich 13.9.4 natural, expanded,
 minimum-width, and explicit-width measurements. Additional tests cover fitting

@@ -1017,6 +1017,26 @@ Hidden panes remain accessible by name. `is_visible()` reports the pane's own
 flag, and showing it again restores its content and children. Ratios and minimum
 sizes clamp zero to one; infeasible minimums are clipped to the available region.
 
+For a running dashboard, turn the configured layout into a `SharedLayout` and
+pass a clone to `Live`. Application threads retain handles to the same panes:
+
+```rust
+let dashboard = layout.shared();
+let live = Live::new(Console::new().shared()).renderable(dashboard.clone());
+live.start(true)?;
+dashboard.update("right", Panel::from_text("Download complete"))?;
+dashboard.set_visible("left", false)?;
+live.refresh()?;
+live.stop()?;
+```
+
+Shared handles support named content, size, ratio, visibility, and split updates.
+Each operation changes the current tree atomically; an unknown name returns
+`io::ErrorKind::NotFound`. Each render uses one snapshot, with child rendering
+and disposal of replaced content outside the layout lock. Updates made during a
+render appear in later snapshots. `snapshot()` returns an independently editable
+layout that shares the pane renderables.
+
 On the alternate screen, `layout.refresh_screen(&console, "right")?` redraws
 the named pane after a content update. Redraw the full layout when the terminal
 size, visibility, or split constraints change. To repaint another renderable,

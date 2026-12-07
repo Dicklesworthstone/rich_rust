@@ -1,0 +1,305 @@
+//! Shared dashboards retain one live tree while rendering immutable snapshots.
+
+use std::io::{self, Write};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::thread;
+use std::time::Duration;
+
+use rich_rust::measure::{Measurement, RichMeasure};
+use rich_rust::prelude::*;
+use rich_rust::renderables::Renderable;
+
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+impl Buffer {
+    fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+    }
+}
+
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn plain(renderable: &impl Renderable, console: &Console, width: usize, height: usize) -> String {
+    renderable
+        .render(console, &console.options().update_dimensions(width, height))
+        .iter()
+        .filter(|segment| !segment.is_control())
+        .map(|segment| segment.text.as_ref())
+        .collect()
+}
+
+fn completes(work: impl FnOnce() + Send + 'static) {
+    let (done, wait) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        work();
+        done.send(()).unwrap();
+    });
+    wait.recv_timeout(Duration::from_secs(10))
+        .expect("a shared layout callback or destructor deadlocked");
+    worker.join().unwrap();
+}
+
+#[test]
+fn shared_dashboard_updates_live_content_geometry_and_individual_panes() {
+    let buffer = Buffer::default();
+    let console = Console::builder()
+        .width(8)
+        .height(2)
+        .force_terminal(true)
+        .no_color()
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    let mut root = Layout::new().name("dashboard");
+    root.split_row(vec![
+        Layout::from_renderable(Text::new("L")).name("left").size(3),
+        Layout::from_renderable(Text::new("old")).name("right"),
+    ]);
+    let dashboard = root.shared();
+    let live = Live::with_options(
+        console.clone(),
+        LiveOptions {
+            screen: true,
+            auto_refresh: false,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        },
+    )
+    .renderable(dashboard.clone());
+    live.start(true).unwrap();
+    assert!(buffer.take().ends_with("\x1b[HL  old  \n        "));
+
+    dashboard
+        .update(
+            "right",
+            Text::styled("界X", Style::new().bold().link("https://example.com")),
+        )
+        .unwrap();
+    assert_eq!(
+        dashboard.refresh_screen(&console, "right").unwrap(),
+        Region::new(3, 0, 5, 2)
+    );
+    assert_eq!(buffer.take(), "\x1b[1;4H界X  \x1b[2;4H     ");
+    let segments = dashboard.render(&console, &console.options());
+    assert!(segments.iter().any(|segment| {
+        segment.text == "界X"
+            && segment
+                .style
+                .as_ref()
+                .and_then(|style| style.link.as_deref())
+                == Some("https://example.com")
+    }));
+
+    dashboard.set_visible("left", false).unwrap();
+    live.refresh().unwrap();
+    assert_eq!(buffer.take(), "\x1b[H界X     \n        ");
+    dashboard.set_visible("left", true).unwrap();
+    dashboard.set_size("left", Some(4)).unwrap();
+    live.refresh().unwrap();
+    assert_eq!(buffer.take(), "\x1b[HL   界X \n        ");
+    live.stop().unwrap();
+    assert!(buffer.take().ends_with("\x1b[?1049l"));
+}
+
+#[test]
+fn snapshots_retain_content_and_geometry_across_resize_and_structural_updates() {
+    let console = Console::builder().width(8).height(1).build();
+    let mut root = Layout::from_renderable(Text::new("fallback")).name("root");
+    root.split_row(vec![
+        Layout::from_renderable(Text::new("aa")).name("a"),
+        Layout::from_renderable(Text::new("bb")).name("b"),
+    ]);
+    let dashboard = SharedLayout::from(root);
+    let original = dashboard.snapshot();
+    dashboard.set_size("a", Some(2)).unwrap();
+    dashboard.set_minimum_size("a", 0).unwrap();
+    dashboard.set_ratio("a", 3).unwrap();
+    dashboard.set_size("a", None).unwrap();
+    dashboard.update("b", Text::new("z")).unwrap();
+    assert_eq!(plain(&original, &console, 8, 1), "aa  bb  ");
+    for (width, expected) in [(8, "aa    z "), (4, "aa z"), (8, "aa    z ")] {
+        assert_eq!(plain(&dashboard, &console, width, 1), expected);
+        assert_eq!(
+            dashboard.rich_measure(&console, &console.options().update_width(width)),
+            Measurement::exact(width)
+        );
+    }
+    dashboard.set_visible("a", false).unwrap();
+    assert_eq!(plain(&dashboard, &console, 8, 1), "z       ");
+    assert_eq!(
+        dashboard
+            .update("missing", Text::new("lost"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(plain(&dashboard, &console, 8, 1), "z       ");
+
+    dashboard.unsplit("root").unwrap();
+    assert_eq!(plain(&dashboard, &console, 8, 1), "fallback");
+    dashboard
+        .split_column(
+            "root",
+            vec![Layout::from_renderable(Text::new("top")).name("top")],
+        )
+        .unwrap();
+    dashboard
+        .add_split(
+            "root",
+            vec![Layout::from_renderable(Text::new("bottom")).name("bottom")],
+        )
+        .unwrap();
+    assert_eq!(plain(&dashboard, &console, 8, 2), "top     \nbottom  ");
+    dashboard
+        .split_row("root", vec![Layout::from_renderable(Text::new("only"))])
+        .unwrap();
+    assert_eq!(plain(&dashboard, &console, 8, 1), "only    ");
+    assert_eq!(plain(&original, &console, 8, 1), "aa  bb  ");
+}
+
+#[test]
+fn reentrant_renderers_update_the_next_snapshot_without_holding_the_layout_lock() {
+    completes(|| {
+        struct UpdateDuringRender(SharedLayout);
+        impl Renderable for UpdateDuringRender {
+            fn render(&self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'_>> {
+                assert_eq!((options.max_width, options.height), (4, Some(1)));
+                self.0.update("body", Text::new("fresh")).unwrap();
+                self.0.set_size("callback", Some(6)).unwrap();
+                self.0.update("callback", Text::new("done")).unwrap();
+                vec![Segment::plain("run")]
+            }
+        }
+        let console = Console::builder().width(12).height(1).build();
+        let mut root = Layout::new().name("root");
+        root.split_row(vec![
+            Layout::new().name("callback").size(4),
+            Layout::from_renderable(Text::new("old")).name("body"),
+        ]);
+        let shared = root.shared();
+        shared
+            .update("callback", UpdateDuringRender(shared.clone()))
+            .unwrap();
+        assert_eq!(plain(&shared, &console, 12, 1), "run old     ");
+        assert_eq!(plain(&shared, &console, 12, 1), "done  fresh ");
+    });
+}
+
+#[test]
+fn retired_renderables_and_rejected_arguments_drop_outside_the_layout_lock() {
+    completes(|| {
+        struct UpdateOnDrop {
+            layout: SharedLayout,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Renderable for UpdateOnDrop {
+            fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+                vec![Segment::plain("retired")]
+            }
+        }
+        impl Drop for UpdateOnDrop {
+            fn drop(&mut self) {
+                self.layout
+                    .update("observer", Text::new("dropped"))
+                    .unwrap();
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for operation in 0..4 {
+            let mut root = Layout::new().name("root");
+            root.split_column(vec![
+                Layout::new().name("observer"),
+                Layout::new().name("branch"),
+            ]);
+            let shared = root.shared();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let content = UpdateOnDrop {
+                layout: shared.clone(),
+                drops: drops.clone(),
+            };
+            match operation {
+                0 => {
+                    shared.update("branch", content).unwrap();
+                    shared.update("branch", Text::new("replacement")).unwrap();
+                }
+                1 | 2 => {
+                    shared
+                        .split_column("branch", vec![Layout::from_renderable(content)])
+                        .unwrap();
+                    if operation == 1 {
+                        shared.unsplit("branch").unwrap();
+                    } else {
+                        shared.split_row("branch", vec![Layout::new()]).unwrap();
+                    }
+                }
+                _ => assert_eq!(
+                    shared.update("missing", content).unwrap_err().kind(),
+                    io::ErrorKind::NotFound
+                ),
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            let console = Console::builder().width(8).height(2).build();
+            assert!(plain(&shared, &console, 8, 2).starts_with("dropped "));
+        }
+    });
+}
+
+#[test]
+fn concurrent_named_updates_keep_every_workers_changes() {
+    let mut root = Layout::new().name("root");
+    root.split_row(
+        (0..4)
+            .map(|index| Layout::new().name(format!("pane-{index}")))
+            .collect(),
+    );
+    let shared = root.shared();
+    let workers: Vec<_> = (0..4)
+        .map(|index| {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                for count in 0..32 {
+                    shared
+                        .update(
+                            &format!("pane-{index}"),
+                            Text::new(format!("{index}:{count}")),
+                        )
+                        .unwrap();
+                    shared
+                        .set_ratio(&format!("pane-{index}"), index + 1)
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let console = Console::builder().width(8).height(1).build();
+    let snapshot = shared.snapshot();
+    for index in 0..4 {
+        assert_eq!(
+            plain(
+                snapshot.get(&format!("pane-{index}")).unwrap(),
+                &console,
+                8,
+                1
+            ),
+            format!("{index}:31    ")
+        );
+    }
+}

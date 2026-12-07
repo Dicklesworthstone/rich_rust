@@ -369,6 +369,14 @@ their content and remain addressable without invoking hidden renderers.
 restored content/styles/links, nested visibility, clamping, and extreme sizes.
 Geometry changes require a full layout redraw before using named-pane refresh.
 
+`Layout::shared()` creates a cloneable `SharedLayout` for ownership by Live while
+application workers retain named-pane updates. Content and geometry changes are
+individually atomic. Rendering snapshots the tree and releases its lock before
+calling children; replaced renderables and removed subtrees are dropped outside
+the lock. Public `layout_shared` regressions exercise Live updates, alternate-screen
+pane refresh, resizing, snapshot isolation, concurrent writers, reentrant renderers,
+and content destructors, including rejected updates to missing names.
+
 | Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs`, `src/console.rs` | Clones share public-handle ownership; only the last handle stops its registration. Nested displays can stop out of order while the original driver retains terminal settings until the last display finishes. Render factories run outside the writer lock; static renderables use unlocked Arc snapshots, and replaced content/factory captures are dropped outside their locks. Immediate static updates reject obsolete prepared content; deferred updates preserve in-flight snapshots. Failed startup rolls back its registration while preserving callback-started children or replacements. Explicit stop propagates I/O errors while attempting all cleanup controls under the writer lock. A shared Console serializes initialization, restores stdio before replacement startup, and publishes workers only while registrations remain active. User rendering and thread joins occur outside lifecycle locks; failed obsolete starts reconcile the worker for surviving displays. Process-wide capture has one exclusive owner: conflicting roots receive WouldBlock before terminal changes, while nested displays share capture. Ten real-PTY scenarios cover stream combinations, late-created Consoles, retries, nested retirement, failed setup, and callback stop/restart. Redirection remains interactive-terminal-only. |

@@ -3893,6 +3893,17 @@ distribution for flexible sizing.
 row/column splitting, named lookup, and placeholder rendering. It does not maintain
 an internal render-map cache or debug tree view.
 
+`Layout::shared()` moves a configured tree into a `SharedLayout`. Cloning the
+handle retains the same tree, so application workers can update named panes
+after a clone has been moved into Live. Named content, geometry and split
+mutations apply atomically and return `NotFound` for unknown names. A render or
+named screen refresh copies the tree geometry and shared renderable references,
+then releases the mutation lock before invoking children. Concurrent changes
+appear in subsequent snapshots. Replaced contents, removed subtrees and rejected
+arguments are dropped outside the lock. `snapshot()` returns an independent
+layout tree whose renderable objects remain shared. Geometry changes still
+require a complete redraw before a named-pane refresh.
+
 ### 17.1 Data Structures
 
 #### Region
