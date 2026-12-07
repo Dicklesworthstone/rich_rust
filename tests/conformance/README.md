@@ -109,6 +109,14 @@ Enter-default hints with styled or literal labels, all three default modes, and
 retry output. They exercise the Rust input/printing API without altering Python
 fixture expectations.
 
+The `prompt_output_failures` module in the same file checks write, partial-write
+and flush failures across string, typed, password, choice and confirmation prompts.
+Input remains unread after failed initial output, and validation-output failure
+leaves the next response available. Recovery, capture and noninteractive defaults
+are covered. Four `password_prompt_terminal` PTY scenarios supply no response and
+verify terminal restoration after failed output, including caller-owned raw mode.
+These are Rust I/O and terminal-lifecycle contracts; Python fixtures are unchanged.
+
 Status regressions in `tests/e2e_interactive.rs` check styled and literal
 messages, links, semantic spinner themes, explicit styles, manual refresh,
 stop/restart, concurrent updates and output failures. Spinner regressions in

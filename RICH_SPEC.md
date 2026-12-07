@@ -3001,6 +3001,14 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Typed prompts | Implemented (`TypedPrompt<T: FromStr>`, `IntPrompt` for `i64`, and `FloatPrompt` for `f64`). Each entered value parses once; typed validation also checks exact cloned defaults. Parsing failures retry without exposing input or parser errors. Noninteractive defaults are validated without I/O; only setting a default requires `Clone + Display`. |
 | Choice prompts | Implemented (`Select`, `Choice`; defaults resolve to canonical values, unknown defaults fail before input/output, and displayed choice/default text remains literal). `Confirm` renders literal `[y/n]`, `[Y/n]`, and `[y/N]` hints alongside its optionally styled label, preserving the visible Enter default through retries. |
 
+Prompt, TypedPrompt, Select and Confirm propagate question, choice-list and
+validation-output failures as `PromptError::Io` before reading the next response.
+Accepted output prefixes are not replayed on a later call. Password failures
+release raw mode only when the prompt enabled it; caller-owned raw mode remains
+active. Scoped capture and noninteractive defaults retain their ordinary Console
+semantics. The public failure matrix covers write, partial-write and flush errors;
+real-PTY cases verify restoration without supplying a response to the failed prompt.
+
 ### 15.3 Implemented (No Longer Excluded)
 
 `Console::use_theme` associates its guard with one specific overlay. Guard

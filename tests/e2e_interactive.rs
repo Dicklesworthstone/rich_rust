@@ -2251,3 +2251,316 @@ fn test_non_interactive_all_defaults() {
         .unwrap();
     assert!(confirmed);
 }
+
+mod prompt_output_failures {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Failure {
+        Write {
+            after_flushes: usize,
+            after_bytes: usize,
+        },
+        Flush {
+            after_flushes: usize,
+        },
+    }
+
+    #[derive(Default)]
+    struct OutputState {
+        bytes: Vec<u8>,
+        completed_flushes: usize,
+        bytes_since_flush: usize,
+        failure: Option<Failure>,
+    }
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<OutputState>>);
+
+    impl Output {
+        fn failing(failure: Failure) -> Self {
+            Self(Arc::new(Mutex::new(OutputState {
+                failure: Some(failure),
+                ..OutputState::default()
+            })))
+        }
+
+        fn repair(&self) {
+            self.0.lock().unwrap().failure = None;
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().bytes.clone()).unwrap()
+        }
+
+        fn console(&self, terminal: bool) -> Console {
+            Console::builder()
+                .width(80)
+                .force_terminal(terminal)
+                .no_color()
+                .markup(false)
+                .highlight(false)
+                .emoji(false)
+                .file(Box::new(self.clone()))
+                .build()
+        }
+    }
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut state = self.0.lock().unwrap();
+            // Exercise legitimate short writes even when the sink is healthy.
+            let mut accepted = bytes.len().min(3);
+            if let Some(Failure::Write {
+                after_flushes,
+                after_bytes,
+            }) = state.failure
+                && state.completed_flushes >= after_flushes
+            {
+                if state.bytes_since_flush >= after_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "prompt output failed",
+                    ));
+                }
+                accepted = accepted.min(after_bytes - state.bytes_since_flush);
+            }
+            state.bytes.extend_from_slice(&bytes[..accepted]);
+            state.bytes_since_flush += accepted;
+            Ok(accepted)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            if let Some(Failure::Flush { after_flushes }) = state.failure
+                && state.completed_flushes >= after_flushes
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "prompt output failed",
+                ));
+            }
+            state.completed_flushes += 1;
+            state.bytes_since_flush = 0;
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Question {
+        Text,
+        Password,
+        Integer,
+        Float,
+        Select,
+        Confirm,
+    }
+
+    const QUESTIONS: [Question; 6] = [
+        Question::Text,
+        Question::Password,
+        Question::Integer,
+        Question::Float,
+        Question::Select,
+        Question::Confirm,
+    ];
+
+    impl Question {
+        fn ask(
+            self,
+            console: &Console,
+            reader: &mut Cursor<Vec<u8>>,
+        ) -> Result<String, PromptError> {
+            match self {
+                Self::Text => Prompt::new("Name").markup(false).ask_from(console, reader),
+                Self::Password => Prompt::new("Secret")
+                    .markup(false)
+                    .password(true)
+                    .ask_from(console, reader),
+                Self::Integer => IntPrompt::new("Count")
+                    .markup(false)
+                    .ask_from(console, reader)
+                    .map(|value| value.to_string()),
+                Self::Float => FloatPrompt::new("Rate")
+                    .markup(false)
+                    .ask_from(console, reader)
+                    .map(|value| value.to_string()),
+                Self::Select => Select::new("Choice")
+                    .markup(false)
+                    .choices(["first", "second"])
+                    .ask_from(console, reader),
+                Self::Confirm => Confirm::new("Proceed")
+                    .markup(false)
+                    .ask_from(console, reader)
+                    .map(|value| value.to_string()),
+            }
+        }
+
+        fn prompt(self) -> &'static str {
+            match self {
+                Self::Text => "Name: ",
+                Self::Password => "Secret: ",
+                Self::Integer => "Count: ",
+                Self::Float => "Rate: ",
+                Self::Select => "  1. first\n  2. second\nChoice: ",
+                Self::Confirm => "Proceed [y/n]: ",
+            }
+        }
+
+        fn accepted(self) -> (&'static str, &'static str) {
+            match self {
+                Self::Text => ("Ada\n", "Ada"),
+                Self::Password => ("  secret  \n", "  secret  "),
+                Self::Integer => ("42\n", "42"),
+                Self::Float => ("1.5\n", "1.5"),
+                Self::Select => ("2\n", "second"),
+                Self::Confirm => ("yes\n", "true"),
+            }
+        }
+
+        fn rejected(self) -> &'static str {
+            match self {
+                Self::Text | Self::Password => "\n",
+                _ => "invalid\n",
+            }
+        }
+
+        fn initial_outputs(self) -> usize {
+            if matches!(self, Self::Select) { 3 } else { 1 }
+        }
+    }
+
+    fn assert_output_error(error: PromptError) {
+        let PromptError::Io(error) = error else {
+            panic!("expected the destination error, got {error:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "prompt output failed");
+    }
+
+    #[test]
+    fn questions_stop_before_input_on_output_failure_and_recover_without_replay() {
+        for question in QUESTIONS {
+            // For Select, independently fail each choice and the question itself.
+            for after_flushes in 0..question.initial_outputs() {
+                for failure in [
+                    Failure::Write {
+                        after_flushes,
+                        after_bytes: 0,
+                    },
+                    Failure::Write {
+                        after_flushes,
+                        after_bytes: 2,
+                    },
+                    Failure::Flush { after_flushes },
+                ] {
+                    let output = Output::failing(failure);
+                    let console = output.console(true);
+                    let (response, expected) = question.accepted();
+                    let mut reader = input(response);
+                    assert_output_error(question.ask(&console, &mut reader).unwrap_err());
+                    assert_eq!(reader.position(), 0, "{question:?}: {failure:?}");
+                    let prefix = output.text();
+                    output.repair();
+                    assert_eq!(question.ask(&console, &mut reader).unwrap(), expected);
+                    assert_eq!(
+                        output.text(),
+                        format!("{prefix}{}", question.prompt()),
+                        "{question:?}: {failure:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_validation_output_leaves_the_next_response_unread() {
+        for question in QUESTIONS {
+            let after_flushes = question.initial_outputs();
+            for failure in [
+                Failure::Write {
+                    after_flushes,
+                    after_bytes: 0,
+                },
+                Failure::Write {
+                    after_flushes,
+                    after_bytes: 2,
+                },
+                Failure::Flush { after_flushes },
+            ] {
+                let output = Output::failing(failure);
+                let console = output.console(true);
+                let (response, expected) = question.accepted();
+                let rejected = question.rejected();
+                let mut reader = input(&format!("{rejected}{response}"));
+                assert_output_error(question.ask(&console, &mut reader).unwrap_err());
+                assert_eq!(
+                    reader.position(),
+                    u64::try_from(rejected.len()).unwrap(),
+                    "{question:?}: {failure:?}"
+                );
+                let prefix = output.text();
+                output.repair();
+                assert_eq!(question.ask(&console, &mut reader).unwrap(), expected);
+                assert_eq!(
+                    output.text(),
+                    format!("{prefix}{}", question.prompt()),
+                    "{question:?}: {failure:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn captures_and_noninteractive_defaults_do_not_use_the_failed_destination() {
+        let output = Output::failing(Failure::Write {
+            after_flushes: 0,
+            after_bytes: 0,
+        });
+        let console = output.console(true);
+        for question in QUESTIONS {
+            let (response, expected) = question.accepted();
+            let mut reader = input(response);
+            let captured = console.capture(|console| {
+                assert_eq!(question.ask(console, &mut reader).unwrap(), expected);
+            });
+            assert_eq!(captured, question.prompt());
+            assert!(output.text().is_empty());
+        }
+
+        let console = output.console(false);
+        let mut reader = input("must stay unread\n");
+        assert_eq!(
+            Prompt::new("Name")
+                .default("Ada")
+                .ask_from(&console, &mut reader)
+                .unwrap(),
+            "Ada"
+        );
+        assert_eq!(
+            IntPrompt::new("Count")
+                .default(42)
+                .ask_from(&console, &mut reader)
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            Select::new("Choice")
+                .choices(["first", "second"])
+                .default("second")
+                .ask_from(&console, &mut reader)
+                .unwrap(),
+            "second"
+        );
+        assert!(
+            Confirm::new("Proceed")
+                .default(true)
+                .ask_from(&console, &mut reader)
+                .unwrap()
+        );
+        assert_eq!(reader.position(), 0);
+        assert!(output.text().is_empty());
+    }
+}

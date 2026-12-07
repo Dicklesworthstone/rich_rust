@@ -471,7 +471,7 @@ pub enum PromptError {
     Eof,
     /// Input did not pass validation.
     Validation(String),
-    /// I/O error while reading input.
+    /// I/O error while displaying the prompt or reading input.
     Io(io::Error),
     /// Input exceeded the maximum allowed length.
     InputTooLong {
@@ -656,6 +656,9 @@ impl Prompt {
     }
 
     /// Ask for input using stdin.
+    ///
+    /// Output errors stop the prompt before reading a response or retrying
+    /// validation. Partial output may already have reached the destination.
     pub fn ask(&self, console: &Console) -> Result<String, PromptError> {
         self.ask_processed(console, |value, _| Ok(value.to_owned()))
     }
@@ -681,7 +684,7 @@ impl Prompt {
                     // start typing as soon as they see it.
                     let mut raw_mode = PasswordRawMode::enter()?;
                     let newline = if raw_mode.owned { "\n" } else { "\r\n" };
-                    self.print_prompt(console, true);
+                    self.print_prompt(console, true)?;
                     let result = read_password_events(self.max_length, event::read);
                     raw_mode.restore()?;
                     console.write_rendered_segments(vec![Segment::plain(newline)])?;
@@ -716,7 +719,7 @@ impl Prompt {
         self.ask_with(
             console,
             || {
-                self.print_prompt(console, false);
+                self.print_prompt(console, false)?;
                 if self.password {
                     // Allow one CRLF terminator without charging it to the secret's
                     // byte budget. Storage remains bounded to at most limit + 2.
@@ -775,7 +778,7 @@ impl Prompt {
 
             match self.process_response(value, uses_default, &mut process) {
                 Ok(value) => return Ok(value),
-                Err(message) => self.print_error(console, &message),
+                Err(message) => self.print_error(console, &message)?,
             }
         }
     }
@@ -802,7 +805,7 @@ impl Prompt {
         process(value, uses_default)
     }
 
-    fn print_prompt(&self, console: &Console, raw_mode: bool) {
+    fn print_prompt(&self, console: &Console, raw_mode: bool) -> io::Result<()> {
         let mut suffix = Text::new("");
         if self.show_default
             && !self.password
@@ -821,7 +824,7 @@ impl Prompt {
         } else {
             self.label.clone()
         };
-        console.print_items_with_options(
+        console.try_print_items_with_options(
             &[label.as_str().into(), (&suffix).into()],
             &PrintOptions::new()
                 .with_sep("")
@@ -829,10 +832,10 @@ impl Prompt {
                 .with_no_newline(true)
                 .with_highlight(self.markup)
                 .with_soft_wrap(raw_mode),
-        );
+        )
     }
 
-    fn print_error(&self, console: &Console, message: &str) {
+    fn print_error(&self, console: &Console, message: &str) -> io::Result<()> {
         let style = Style::parse("bold red").unwrap_or_default();
         let raw_mode = self.password && terminal::is_raw_mode_enabled().unwrap_or(false);
         let message = if raw_mode {
@@ -840,14 +843,14 @@ impl Prompt {
         } else {
             message.to_string()
         };
-        console.print_with_options(
+        console.try_print_with_options(
             &message,
             &PrintOptions::new()
                 .with_markup(false)
                 .with_style(style)
                 .with_soft_wrap(raw_mode)
                 .with_end(if raw_mode { "\r\n" } else { "\n" }),
-        );
+        )
     }
 }
 
@@ -988,8 +991,8 @@ impl<T> TypedPrompt<T> {
 impl<T: FromStr> TypedPrompt<T> {
     /// Ask for a typed value using stdin.
     ///
-    /// Invalid parsed values and validator failures re-prompt. EOF, read errors,
-    /// and byte-limit failures are returned immediately.
+    /// Invalid parsed values and validator failures re-prompt. EOF, input/output
+    /// errors, and byte-limit failures are returned immediately.
     pub fn ask(&self, console: &Console) -> Result<T, PromptError> {
         self.prompt.ask_processed(console, |value, uses_default| {
             self.process_response(value, uses_default)
@@ -1554,8 +1557,8 @@ impl Select {
         }
 
         loop {
-            self.print_choices(console, default);
-            self.print_prompt(console, default);
+            self.print_choices(console, default)?;
+            self.print_prompt(console, default)?;
 
             let line = read_line_limited(reader, self.max_length)?;
             let input = trim_newline(&line).trim();
@@ -1565,7 +1568,7 @@ impl Select {
                 if let Some(choice) = default {
                     return Ok(choice.value.clone());
                 }
-                self.print_error(console, "Please select an option.");
+                self.print_error(console, "Please select an option.")?;
                 continue;
             }
 
@@ -1582,7 +1585,7 @@ impl Select {
                 return Ok(choice.value.clone());
             }
 
-            self.print_error(console, &format!("Invalid choice: {input}"));
+            self.print_error(console, &format!("Invalid choice: {input}"))?;
         }
     }
 
@@ -1593,7 +1596,7 @@ impl Select {
         })
     }
 
-    fn print_choices(&self, console: &Console, default: Option<&Choice>) {
+    fn print_choices(&self, console: &Console, default: Option<&Choice>) -> io::Result<()> {
         for (i, choice) in self.choices.iter().enumerate() {
             let num = i + 1;
             let is_default = default.is_some_and(|default| std::ptr::eq(default, choice));
@@ -1611,11 +1614,12 @@ impl Select {
                 line.append_styled(" (default)", console.get_style("dim"));
             }
 
-            console.print_items(&[(&line).into()]);
+            console.try_print_items(&[(&line).into()])?;
         }
+        Ok(())
     }
 
-    fn print_prompt(&self, console: &Console, default: Option<&Choice>) {
+    fn print_prompt(&self, console: &Console, default: Option<&Choice>) -> io::Result<()> {
         let mut suffix = Text::new("");
         if self.show_default
             && let Some(default) = default
@@ -1626,22 +1630,22 @@ impl Select {
         }
         suffix.append(": ");
 
-        console.print_items_with_options(
+        console.try_print_items_with_options(
             &[self.label.as_str().into(), (&suffix).into()],
             &PrintOptions::new()
                 .with_sep("")
                 .with_markup(self.markup)
                 .with_no_newline(true)
                 .with_highlight(self.markup),
-        );
+        )
     }
 
-    fn print_error(&self, console: &Console, message: &str) {
+    fn print_error(&self, console: &Console, message: &str) -> io::Result<()> {
         let style = Style::parse("bold red").unwrap_or_default();
-        console.print_with_options(
+        console.try_print_with_options(
             message,
             &PrintOptions::new().with_markup(false).with_style(style),
-        );
+        )
     }
 }
 
@@ -1718,7 +1722,7 @@ impl Confirm {
         }
 
         loop {
-            self.print_prompt(console);
+            self.print_prompt(console)?;
 
             let line = read_line_limited(reader, self.max_length)?;
             let input = trim_newline(&line).trim().to_lowercase();
@@ -1727,7 +1731,7 @@ impl Confirm {
                 if let Some(default) = self.default {
                     return Ok(default);
                 }
-                self.print_error(console, "Please enter y or n.");
+                self.print_error(console, "Please enter y or n.")?;
                 continue;
             }
 
@@ -1735,13 +1739,13 @@ impl Confirm {
                 "y" | "yes" | "true" | "1" => return Ok(true),
                 "n" | "no" | "false" | "0" => return Ok(false),
                 _ => {
-                    self.print_error(console, "Please enter y or n.");
+                    self.print_error(console, "Please enter y or n.")?;
                 }
             }
         }
     }
 
-    fn print_prompt(&self, console: &Console) {
+    fn print_prompt(&self, console: &Console) -> io::Result<()> {
         let choices = match self.default {
             Some(true) => "[Y/n]",
             Some(false) => "[y/N]",
@@ -1749,22 +1753,22 @@ impl Confirm {
         };
         let suffix = Text::new(format!(" {choices}: "));
 
-        console.print_items_with_options(
+        console.try_print_items_with_options(
             &[self.label.as_str().into(), (&suffix).into()],
             &PrintOptions::new()
                 .with_sep("")
                 .with_markup(self.markup)
                 .with_no_newline(true)
                 .with_highlight(self.markup),
-        );
+        )
     }
 
-    fn print_error(&self, console: &Console, message: &str) {
+    fn print_error(&self, console: &Console, message: &str) -> io::Result<()> {
         let style = Style::parse("bold red").unwrap_or_default();
-        console.print_with_options(
+        console.try_print_with_options(
             message,
             &PrintOptions::new().with_markup(false).with_style(style),
-        );
+        )
     }
 }
 

@@ -1171,8 +1171,14 @@ fn read_port(console: &Console) -> Result<u16, PromptError> {
 }
 ```
 
-Typed prompts retry parsing and validation failures, while EOF, read errors, and
-input-limit errors return immediately. Ordinary typed input is trimmed at both
+All prompt families return `PromptError::Io` if displaying a question, choice,
+or validation message fails. They stop before consuming the next response;
+partial output may already be visible. Password prompts also restore any raw
+mode they enabled before returning. Scoped capture retains Console's deferred
+delivery behavior, and noninteractive defaults do not require output.
+
+Typed prompts retry parsing and validation failures, while EOF, input/output
+errors, and input-limit errors return immediately. Ordinary typed input is trimmed at both
 ends; password input retains its exact whitespace. Parser errors use a generic
 message that does not expose the input or the parser's error text. Float parsing
 accepts Rust's `f64` syntax, including infinities and NaN; use a validator when

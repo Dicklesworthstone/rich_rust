@@ -528,6 +528,13 @@ Aborting panics and panicking cleanup writers remain outside this contract.
 
 ## Interactive Input
 
+Prompt, TypedPrompt, Select and Confirm use fallible Console output for questions,
+choices and validation feedback. An output failure returns `PromptError::Io`
+before the next response is consumed. The `prompt_output_failures` matrix covers
+write, partial-write and flush failures, repaired writers without replay, scoped
+capture and noninteractive defaults. Four real-PTY scenarios exercise failed
+password output with library-owned and caller-owned raw mode.
+
 `Confirm` composes its label with literal `[y/n]`, `[Y/n]`, or `[y/N]` choice and
 default hints, so markup parsing cannot consume them. Public output regressions
 cover all three defaults, styled and literal labels, selected Enter defaults, and

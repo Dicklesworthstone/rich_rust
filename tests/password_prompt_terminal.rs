@@ -36,6 +36,30 @@ fn receive_control(expected: &str) {
     assert!(input.trim_end() == expected, "unexpected harness control");
 }
 
+struct FailedOutput {
+    fail_flush: bool,
+}
+
+impl Write for FailedOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.fail_flush {
+            Ok(bytes.len())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "password output failed",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "password output failed",
+        ))
+    }
+}
+
 fn run_terminal_child(scenario: &str) {
     if scenario == "pipe" {
         let result = Prompt::new("Password-input-ready")
@@ -62,11 +86,30 @@ fn run_terminal_child(scenario: &str) {
     println!("PTY_INITIAL_READY");
     receive_control("begin");
 
-    let existing_raw = scenario == "existing_raw";
+    let output_failure = scenario.starts_with("output_");
+    let existing_raw = scenario.ends_with("existing_raw");
     if existing_raw {
         enable_raw_mode().expect("establish caller-owned raw mode");
     }
-    let console = test_console();
+    if output_failure && existing_raw {
+        println!("PTY_CALLER_RAW_READY");
+        receive_control("continue");
+    }
+    let console = if output_failure {
+        Console::builder()
+            .force_terminal(true)
+            .width(80)
+            .no_color()
+            .markup(false)
+            .highlight(false)
+            .emoji(false)
+            .file(Box::new(FailedOutput {
+                fail_flush: scenario.starts_with("output_flush"),
+            }))
+            .build()
+    } else {
+        test_console()
+    };
     let limit = if matches!(scenario, "byte_limit" | "overlength") {
         4
     } else {
@@ -93,6 +136,10 @@ fn run_terminal_child(scenario: &str) {
             limit == 4 && received > limit
         }
         ("existing_raw", Ok(value)) => value == "raw-secret-731",
+        (_, Err(PromptError::Io(error))) if output_failure => {
+            error.kind() == io::ErrorKind::BrokenPipe
+                && error.to_string() == "password output failed"
+        }
         _ => false,
     };
     assert!(matched, "unexpected password result in {scenario}");
@@ -228,8 +275,17 @@ def run_case(scenario):
         os.write(master, b'begin\n')
         # Wait for the library's actual prompt, not merely a marker printed
         # before ask(): typing earlier can race with disabling terminal echo.
-        read_until(PROMPT)
-        prompt_mode = assert_secret_mode()
+        if scenario.startswith('output_'):
+            prompt_mode = initial_mode
+            if scenario.endswith('existing_raw'):
+                read_until(b'PTY_CALLER_RAW_READY')
+                prompt_mode = assert_secret_mode()
+                os.write(master, b'continue\n')
+            # No answer is supplied. An ignored output error would block in
+            # event::read instead of reaching PTY_RESULT_READY below.
+        else:
+            read_until(PROMPT)
+            prompt_mode = assert_secret_mode()
 
         if scenario == 'unicode':
             os.write(master, 'typed-secret-731界'.encode() + b'\x7f'
@@ -262,11 +318,13 @@ def run_case(scenario):
             os.write(master, b'next-secret-731\r')
         elif scenario == 'existing_raw':
             os.write(master, b'raw-secret-731\r')
+        elif scenario.startswith('output_'):
+            pass
         else:
             raise AssertionError(f'unknown scenario {scenario}')
 
         read_until(b'PTY_RESULT_READY')
-        expected_mode = prompt_mode if scenario == 'existing_raw' else initial_mode
+        expected_mode = prompt_mode if scenario.endswith('existing_raw') else initial_mode
         assert termios.tcgetattr(master) == expected_mode, (
             f'{scenario}: password operation failed to restore exact terminal settings'
         )
@@ -291,7 +349,8 @@ def run_case(scenario):
 
 
 for scenario in ('unicode', 'default', 'byte_limit', 'interrupt', 'eof',
-                 'overlength', 'existing_raw'):
+                 'overlength', 'existing_raw', 'output_write', 'output_flush',
+                 'output_write_existing_raw', 'output_flush_existing_raw'):
     run_case(scenario)
 
 env = os.environ.copy()
