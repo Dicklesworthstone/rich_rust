@@ -15,6 +15,7 @@ use crate::text::{OverflowMethod, Text};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1342,6 +1343,7 @@ impl ProgressInner {
             armed: true,
         };
         let mut first_error = None;
+        let mut first_panic = None;
         loop {
             let (operation, revision) = {
                 let mut lifecycle = lock_recover(&self.lifecycle);
@@ -1367,47 +1369,59 @@ impl ProgressInner {
             // Neither rendering nor Live's worker joins may hold lifecycle.
             // A callback (including one on the worker being joined) can publish
             // another request; this driver reconciles it after the operation.
-            let result = match operation {
-                ProgressOperation::Start if self.interactive => self.live.start(true),
-                ProgressOperation::Start => Ok(()),
-                ProgressOperation::Stop if self.interactive => self.live.stop(),
-                ProgressOperation::Stop => {
-                    if self.transient {
-                        Ok(())
-                    } else {
-                        let display = lock_recover(&self.state).display();
-                        let segments = display
-                            .render(&self.console, &self.console.options())
-                            .into_iter()
-                            .map(Segment::into_owned)
-                            .collect();
-                        self.console.write_rendered_segments(segments)
-                    }
+            match panic::catch_unwind(AssertUnwindSafe(|| self.perform(operation))) {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
                 }
-                ProgressOperation::Refresh => self.live.refresh(),
-            };
+                Err(payload) => {
+                    first_panic.get_or_insert(payload);
+                }
+            }
 
-            if let Err(error) = result {
-                if matches!(operation, ProgressOperation::Start) {
-                    let _ = self.live.stop();
-                    let mut lifecycle = lock_recover(&self.lifecycle);
-                    lifecycle.active = false;
-                    // Preserve a newer restart requested during failed startup
-                    // or its cleanup; only cancel the attempt that failed.
-                    if lifecycle.revision == revision {
-                        lifecycle.requested = false;
-                    }
+            if matches!(operation, ProgressOperation::Start) {
+                // Live rolls its registration back for both I/O failures and
+                // panics. Cancel only this attempt, preserving a queued restart.
+                let mut lifecycle = lock_recover(&self.lifecycle);
+                lifecycle.active = false;
+                if lifecycle.revision == revision {
+                    lifecycle.requested = false;
                 }
-                first_error.get_or_insert(error);
             }
         }
+        if let Some(payload) = first_panic {
+            panic::resume_unwind(payload);
+        }
         first_error.map_or(Ok(()), Err)
+    }
+
+    fn perform(&self, operation: ProgressOperation) -> io::Result<()> {
+        match operation {
+            ProgressOperation::Start if self.interactive => self.live.start(true),
+            ProgressOperation::Start => Ok(()),
+            ProgressOperation::Stop if self.interactive => self.live.stop(),
+            ProgressOperation::Stop if self.transient => Ok(()),
+            ProgressOperation::Stop => {
+                let display = lock_recover(&self.state).display();
+                let segments = display
+                    .render(&self.console, &self.console.options())
+                    .into_iter()
+                    .map(Segment::into_owned)
+                    .collect();
+                self.console.write_rendered_segments(segments)
+            }
+            ProgressOperation::Refresh => self.live.refresh(),
+        }
     }
 }
 
 impl Drop for ProgressInner {
     fn drop(&mut self) {
-        let _ = self.stop();
+        // Live's destructor restores the terminal without invoking renderers
+        // during unwinding. A second panic from a column would abort cleanup.
+        if !std::thread::panicking() {
+            let _ = self.stop();
+        }
     }
 }
 
@@ -1421,6 +1435,9 @@ impl Drop for ProgressInner {
 /// state without waiting. The operation already in progress applies the latest
 /// start/stop request before returning; redundant refresh requests are coalesced.
 /// This also permits custom columns to stop or restart their own display.
+/// When a lifecycle callback unwinds, pending requests are reconciled before the
+/// panic resumes. Dropping the last handle during an existing unwind restores
+/// the display without rendering a final task snapshot.
 ///
 /// Start and stop control the display, independently of each task's clock.
 /// For files, pipes, and dumb terminals, refreshes are silent and stopping emits
@@ -2587,6 +2604,68 @@ mod tests {
             assert!(!progress.is_started());
             assert_eq!(output.text().matches("recovered work").count(), 1);
         });
+    }
+
+    #[test]
+    fn progress_retries_after_initial_column_panic() {
+        for restart_from_column in [false, true] {
+            let (progress, output) = lifecycle_progress(true, false);
+            let first = AtomicBool::new(true);
+            let weak = Arc::downgrade(&progress.inner);
+            progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                if first.swap(false, Ordering::SeqCst) {
+                    if restart_from_column {
+                        let handle = Progress {
+                            inner: weak.upgrade().unwrap(),
+                        };
+                        handle.stop().unwrap();
+                        handle.start().unwrap();
+                    }
+                    panic!("initial column failed");
+                }
+                Text::new("retry succeeded")
+            })]);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| progress.start()))
+                .expect_err("first startup must propagate the column panic");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"initial column failed"));
+            assert_eq!(progress.is_started(), restart_from_column);
+            assert_eq!(
+                progress.console().live_driver().is_some(),
+                restart_from_column
+            );
+            progress.start().unwrap();
+            assert!(output.text().contains("retry succeeded"));
+            progress.stop().unwrap();
+            assert_eq!(output.text().matches("\x1b[?25h").count(), 2);
+        }
+    }
+
+    #[test]
+    fn dropping_progress_during_unwind_skips_user_columns() {
+        for interactive in [false, true] {
+            let (progress, output) = lifecycle_progress(interactive, false);
+            let console = Arc::clone(progress.console());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            progress.set_columns(vec![Arc::new(move |_: &TaskSnapshot| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Text::new("work")
+            })]);
+            progress.start().unwrap();
+            let before = calls.load(Ordering::SeqCst);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _progress = progress;
+                panic!("application failed");
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"application failed"));
+            assert_eq!(calls.load(Ordering::SeqCst), before);
+            assert!(console.live_driver().is_none());
+            assert_eq!(
+                output.text().matches("\x1b[?25h").count(),
+                usize::from(interactive)
+            );
+        }
     }
 
     fn task_at(now: Instant, total: Option<u64>) -> ProgressTask {
