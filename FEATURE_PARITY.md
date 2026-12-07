@@ -31,6 +31,14 @@ This document is the source of truth. If code or docs change, update this file, 
 
 ## Core Systems
 
+Runtime `Console::set_width`, `set_height`, and `set_size` update shared rendering
+dimensions without replacing the Console. Optional overrides retain zero and
+resume detection when cleared. Size/options reads use coherent pairs; callbacks
+run without holding the dimensions lock. Active Live frames invalidate on changes,
+and prepared region paints reject intervening resize revisions. Six public
+`console_dimensions` regressions cover reset, concurrent pairs, SharedLayout/Live
+reflow, render/writer reentry, repeated identical updates, and resize restoration.
+
 | Area | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Console | Console print/render pipeline | Implemented | `src/console.rs` | `print_items` joins adjacent strings and styled Text before wrapping, forwards per-call layout options to block renderables, and runs output hooks once per call. String and prepared Text printing share width-aware rendering. Default wrapping, narrower per-print widths, tab settings, terminators, soft-wrap overrides, final cropping, and hooks/capture have regression cases in `tests/e2e_text.rs` and inline Console tests. |

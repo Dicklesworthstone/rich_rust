@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use common::e2e_harness::AnsiParser;
 use common::{init_test_logging, log_test_context, test_phase};
 use rich_rust::prelude::*;
 use rich_rust::renderables::progress::Progress;
@@ -2507,7 +2508,11 @@ fn test_progress_clone_drop_keeps_display_and_final_drop_restores_cursor() {
     );
     progress.update(id, 10).unwrap();
     progress.refresh().unwrap();
-    assert!(buffer.contents().contains("10/10 100%"));
+    let output = buffer.contents();
+    assert!(
+        AnsiParser::strip_ansi(&output).contains("10/10 100%"),
+        "completed task was not rendered: {output:?}"
+    );
     drop(progress);
     assert!(
         buffer.contents().contains("\x1b[?25h"),
@@ -2563,14 +2568,16 @@ fn test_progress_auto_refresh_observes_worker_updates() {
     progress.start().unwrap();
     progress.update(id, 7).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !buffer.contents().contains("7/10  70%") && std::time::Instant::now() < deadline {
+    while !AnsiParser::strip_ansi(&buffer.contents()).contains("7/10  70%")
+        && std::time::Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(10));
     }
     let output = buffer.contents();
     progress.stop().unwrap();
     assert!(
-        output.contains("7/10  70%"),
-        "auto-refresh did not observe task updates"
+        AnsiParser::strip_ansi(&output).contains("7/10  70%"),
+        "auto-refresh did not observe task updates: {output:?}"
     );
 }
 

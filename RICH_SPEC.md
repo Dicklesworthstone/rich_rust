@@ -1024,6 +1024,17 @@ regressions in `tests/e2e_text.rs` exercise these contracts.
 
 ### 7.1 ConsoleDimensions
 
+Rust exposes runtime width and height overrides through `Console::set_width`,
+`set_height`, and `set_size`, all callable through a shared Console. An unset
+axis uses current terminal detection or the existing default; zero stays zero.
+`set_size(Some(ConsoleDimensions))` changes both axes atomically and `None`
+clears both. `size` and `options` copy one coherent override pair before terminal
+queries or rendering. Changes invalidate an active Live driver's prepared frames
+after releasing the dimensions lock. Region paints also capture a dimension
+revision and return `Interrupted` after an intervening change, even if the size
+has since been restored. Setters do not write output or refresh automatically.
+Callers redraw the full layout after a viewport change before repainting panes.
+
 ```rust
 struct ConsoleDimensions {
     width: usize,   // Console width in cells

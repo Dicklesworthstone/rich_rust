@@ -296,6 +296,11 @@ and hyperlinks, independent snapshots, concurrent named mutations, and reentrant
 renderers/destructors. These ownership and concurrency checks supplement the
 Python fixtures without changing their expected output.
 
+`tests/console_dimensions.rs` checks shared runtime dimensions, coherent pair
+snapshots, automatic reset, zero overrides, Live reflow and callback resizing.
+Prepared region updates reject intervening changes even when the original size
+is restored. These Rust ownership/concurrency cases leave Python fixtures intact.
+
 The `preferred_column_width_*` inline Columns tests include independently
 captured Python Rich 13.9.4 output at three widths. Additional cases exercise
 responsive unmeasured children, spacing, fitting measurement, Unicode links,

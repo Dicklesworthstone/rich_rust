@@ -121,6 +121,20 @@ impl Default for ConsoleDimensions {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct DimensionOverrides {
+    width: Option<usize>,
+    height: Option<usize>,
+    revision: usize,
+}
+
+/// A prepared region belongs to both a screen session and a viewport revision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScreenSession {
+    screen: usize,
+    dimensions: usize,
+}
+
 /// Options for rendering.
 #[derive(Debug, Clone)]
 pub struct ConsoleOptions {
@@ -487,10 +501,8 @@ pub struct Console {
     highlighter: Arc<dyn Highlighter>,
     /// Theme stack for named styles (Python Rich parity).
     theme_stack: Mutex<ThemeStack>,
-    /// Override width.
-    width: Option<usize>,
-    /// Override height.
-    height: Option<usize>,
+    /// Optional viewport dimensions, copied together before rendering.
+    dimensions: Mutex<DimensionOverrides>,
     /// Use ASCII-safe box characters.
     safe_box: bool,
     /// Whether the Console targets process stderr rather than stdout.
@@ -522,6 +534,7 @@ pub struct Console {
 
 impl std::fmt::Debug for Console {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dimensions = *lock_recover(&self.dimensions);
         f.debug_struct("Console")
             .field("color_system", &self.color_system)
             .field("force_terminal", &self.force_terminal)
@@ -530,8 +543,8 @@ impl std::fmt::Debug for Console {
             .field("markup", &self.markup)
             .field("emoji", &self.emoji)
             .field("highlight", &self.highlight)
-            .field("width", &self.width)
-            .field("height", &self.height)
+            .field("width", &dimensions.width)
+            .field("height", &dimensions.height)
             .field("safe_box", &self.safe_box)
             .field("file", &"<dyn Write>")
             .field("buffer_len", &lock_recover(&self.buffer).len())
@@ -576,8 +589,7 @@ impl Console {
             highlight: true,
             highlighter: Arc::new(ReprHighlighter::default()),
             theme_stack: Mutex::new(ThemeStack::new(Theme::default())),
-            width: None,
-            height: None,
+            dimensions: Mutex::new(DimensionOverrides::default()),
             safe_box: false,
             stderr,
             uses_standard_stream: true,
@@ -614,25 +626,92 @@ impl Console {
     /// Get the console width.
     #[must_use]
     pub fn width(&self) -> usize {
-        self.width.unwrap_or_else(|| self.terminal_size().width)
+        let width = lock_recover(&self.dimensions).width;
+        width.unwrap_or_else(|| self.terminal_size().width)
     }
 
     /// Get the console height.
     #[must_use]
     pub fn height(&self) -> usize {
-        self.height.unwrap_or_else(|| self.terminal_size().height)
+        let height = lock_recover(&self.dimensions).height;
+        height.unwrap_or_else(|| self.terminal_size().height)
     }
 
-    /// Get the console dimensions.
+    /// Get a consistent snapshot of the console dimensions.
+    ///
+    /// Unset axes use the current detected terminal size, or the default size
+    /// when detection is unavailable. A concurrent [`Self::set_size`] is
+    /// observed as one complete pair.
     #[must_use]
     pub fn size(&self) -> ConsoleDimensions {
-        if let (Some(width), Some(height)) = (self.width, self.height) {
+        let dimensions = *lock_recover(&self.dimensions);
+        if let (Some(width), Some(height)) = (dimensions.width, dimensions.height) {
             return ConsoleDimensions { width, height };
         }
         let detected = self.terminal_size();
         ConsoleDimensions {
-            width: self.width.unwrap_or(detected.width),
-            height: self.height.unwrap_or(detected.height),
+            width: dimensions.width.unwrap_or(detected.width),
+            height: dimensions.height.unwrap_or(detected.height),
+        }
+    }
+
+    /// Set the width override, or use `None` to resume terminal detection.
+    ///
+    /// This can be called through a shared `Console`, including from a render
+    /// or writer callback. Zero is preserved, just as in [`ConsoleBuilder::width`].
+    /// The new size takes effect on subsequent renders; call `Live::refresh`
+    /// to repaint a display whose automatic refresh is disabled.
+    pub fn set_width(&self, width: Option<usize>) {
+        self.update_dimension_overrides(|dimensions| dimensions.width = width);
+    }
+
+    /// Set the height override, or use `None` to resume terminal detection.
+    ///
+    /// Zero is preserved, just as in [`ConsoleBuilder::height`]. See
+    /// [`Self::set_width`] for refresh and shared-console behavior.
+    pub fn set_height(&self, height: Option<usize>) {
+        self.update_dimension_overrides(|dimensions| dimensions.height = height);
+    }
+
+    /// Replace both dimension overrides atomically.
+    ///
+    /// `Some(size)` fixes both axes, including zero dimensions. `None` resets
+    /// both axes to terminal detection. Each [`Self::size`] or [`Self::options`]
+    /// call sees a complete pair; a render already in progress owns its prior
+    /// options. A resize during Live frame preparation retries the frame, while
+    /// a resize during screen-region preparation returns
+    /// [`io::ErrorKind::Interrupted`].
+    ///
+    /// ```
+    /// use rich_rust::{Console, console::ConsoleDimensions};
+    ///
+    /// let console = Console::new().shared();
+    /// console.set_size(Some(ConsoleDimensions { width: 100, height: 30 }));
+    /// console.set_width(None); // Detect width while retaining height 30.
+    /// console.set_size(None); // Resume detection for both axes.
+    /// ```
+    pub fn set_size(&self, size: Option<ConsoleDimensions>) {
+        self.update_dimension_overrides(|dimensions| {
+            dimensions.width = size.map(|size| size.width);
+            dimensions.height = size.map(|size| size.height);
+        });
+    }
+
+    fn update_dimension_overrides(&self, update: impl FnOnce(&mut DimensionOverrides)) {
+        {
+            let mut dimensions = lock_recover(&self.dimensions);
+            let previous = (dimensions.width, dimensions.height);
+            update(&mut dimensions);
+            if previous == (dimensions.width, dimensions.height) {
+                return;
+            }
+            dimensions.revision = dimensions.revision.wrapping_add(1);
+        }
+        // Never take Live locks or call application code with dimensions held.
+        // Invalidating rather than refreshing also permits writer callbacks
+        // to resize this Console without reacquiring its writer lock.
+        if let Some(driver) = self.live_driver() {
+            driver.invalidate_render();
         }
     }
 
@@ -1012,10 +1091,13 @@ impl Console {
         self.write_segments_raw(&mut *file, &segments, true)
     }
 
-    pub(crate) fn screen_session(&self) -> io::Result<usize> {
+    pub(crate) fn screen_session(&self) -> io::Result<ScreenSession> {
         let generation = self.screen_generation.load(Ordering::Acquire);
         if generation % 2 == 1 && self.is_terminal() {
-            Ok(generation)
+            Ok(ScreenSession {
+                screen: generation,
+                dimensions: lock_recover(&self.dimensions).revision,
+            })
         } else {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1061,7 +1143,7 @@ impl Console {
 
     pub(crate) fn paint_screen_region(
         &self,
-        session: usize,
+        session: ScreenSession,
         size: ConsoleDimensions,
         region: Region,
         render: impl FnOnce() -> Vec<Vec<Segment<'static>>>,
@@ -1082,7 +1164,7 @@ impl Console {
             frame.extend(line.into_iter().filter(|segment| !segment.is_control()));
         }
         let mut file = lock_recover(&self.file);
-        if self.screen_generation.load(Ordering::Acquire) != session || self.size() != size {
+        if self.size() != size || self.screen_session().ok() != Some(session) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "screen changed while rendering the region",
@@ -3058,12 +3140,11 @@ impl ConsoleBuilder {
         if let Some(highlighter) = self.highlighter {
             console.highlighter = highlighter;
         }
-        if let Some(w) = self.width {
-            console.width = Some(w);
-        }
-        if let Some(h) = self.height {
-            console.height = Some(h);
-        }
+        console.dimensions = Mutex::new(DimensionOverrides {
+            width: self.width,
+            height: self.height,
+            revision: 0,
+        });
         if let Some(sb) = self.safe_box {
             console.safe_box = sb;
         }

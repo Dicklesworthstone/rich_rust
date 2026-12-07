@@ -519,6 +519,27 @@ wrapping and may scan a complete visible or lookahead word, keeping only its
 needed prefix. `Ignore` retains each complete visible logical line. Ordinary
 scrolling output and the public `Text::wrap` method retain their full output.
 
+### Runtime Console Dimensions
+
+The dimensions used for rendering can change through a shared Console:
+
+```rust
+use rich_rust::{Console, console::ConsoleDimensions};
+
+let console = Console::builder().width(80).height(24).build().shared();
+console.set_size(Some(ConsoleDimensions { width: 100, height: 30 }));
+console.set_width(None); // Detect width while retaining the fixed height.
+console.set_size(None); // Resume detection for both axes.
+```
+
+`set_width`, `set_height`, and `set_size` preserve zero dimensions. Setting both
+axes through `set_size` is atomic, so rendering options see a complete pair.
+These methods work through `Arc<Console>` and from render or writer callbacks.
+Active Live displays use the updated dimensions on subsequent refreshes; call
+`live.refresh()` when automatic refresh is disabled. After resizing, redraw the
+full layout before refreshing individual panes. A resize during region rendering
+returns `io::ErrorKind::Interrupted` before writing the prepared region.
+
 ### Themes (Named Styles)
 
 Python Rich defines many named styles (e.g. `rule.line`, `table.header`). `rich_rust`
