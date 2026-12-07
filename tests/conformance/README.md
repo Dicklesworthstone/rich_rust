@@ -170,6 +170,13 @@ Debug presentation API: depth and entry elision, decoded string scalar counts,
 escape preservation, unchanged custom output, measurement, and per-field Inspect
 behavior. They are separate from Python output conformance.
 
+JSON measurement regressions in `tests/e2e_json_formatting.rs` cover exact
+formatted-word and natural-line widths, Unicode and ASCII escaping, sorted key
+punctuation, custom indentation, extreme tab stops, explicit-height independence,
+and measured Panel/Group/Columns/Table composition with token styles and links.
+The existing 512-level small-stack case also measures the document. These are
+Rust composition regressions; the Python JSON fixtures remain unchanged.
+
 Live failure-injection regressions in `tests/e2e_live.rs` exercise setup flush
 errors, failed final writes, cursor/screen cleanup, retries, callback-created
 children, and callback restarts. These test the Rust writer/lifecycle contracts

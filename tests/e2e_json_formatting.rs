@@ -10,9 +10,10 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use rich_rust::color::ColorSystem;
+use rich_rust::measure::RichMeasure;
 use rich_rust::prelude::*;
-use rich_rust::renderables::Renderable;
 use rich_rust::renderables::json::{Json, JsonTheme};
+use rich_rust::renderables::{Group, Renderable};
 use rich_rust::sync::lock_recover;
 
 // ============================================================================
@@ -73,6 +74,166 @@ fn render_json_no_color(json: &Json) -> String {
     console.print_renderable(json);
     let guard = lock_recover(&buf);
     String::from_utf8_lossy(&guard).into_owned()
+}
+
+#[test]
+fn json_measurement_counts_formatted_words_and_natural_lines() {
+    let console = Console::builder().width(80).build();
+    for (json, expected) in [
+        (Json::new(serde_json::Value::Null), Measurement::exact(4)),
+        (Json::new(serde_json::json!([])), Measurement::exact(2)),
+        (Json::new(serde_json::json!({})), Measurement::exact(2)),
+        (Json::new(serde_json::json!("a bb")), Measurement::new(3, 6)),
+        (
+            Json::new(serde_json::json!({"a": "x"})),
+            Measurement::new(4, 10),
+        ),
+        (
+            Json::new(serde_json::json!(["界 x"])).compact(),
+            Measurement::new(4, 8),
+        ),
+        (Json::new(serde_json::json!("界")), Measurement::exact(4)),
+        (
+            Json::new(serde_json::json!("界")).ensure_ascii(true),
+            Measurement::exact(8),
+        ),
+        (
+            Json::new(serde_json::json!("😀")).ensure_ascii(true),
+            Measurement::exact(14),
+        ),
+        (Json::new(serde_json::json!("a\nb")), Measurement::exact(6)),
+        (
+            Json::new(serde_json::json!("\"\\\u{7}")),
+            Measurement::exact(12),
+        ),
+        (
+            Json::from_str(r#"{"z":"longvalue","a":1}"#).unwrap(),
+            Measurement::new(12, 19),
+        ),
+        (
+            Json::from_str(r#"{"z":"longvalue","a":1}"#)
+                .unwrap()
+                .sort_keys(true),
+            Measurement::new(11, 18),
+        ),
+    ] {
+        for width in [0, 1, 3, 80, usize::MAX] {
+            for height in [0, 1, 2] {
+                assert_eq!(
+                    json.rich_measure(
+                        &console,
+                        &console.options().update_dimensions(width, height)
+                    ),
+                    expected.with_maximum(width),
+                    "width {width}, height {height}: {json:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn json_measurement_uses_console_tab_stops_and_bounds_extreme_indentation() {
+    for tab_size in [4, 8] {
+        let console = Console::builder().tab_size(tab_size).width(80).build();
+        for (json, expected) in [
+            (
+                Json::new(serde_json::json!([0])).indent_str("\t"),
+                Measurement::new(1, tab_size + 1),
+            ),
+            (
+                Json::new(serde_json::json!([[1]])).indent_str("\t."),
+                Measurement::new(2, tab_size * 2 + 2),
+            ),
+            (
+                Json::new(serde_json::json!([[1]])).indent_str("界\t"),
+                Measurement::new(2, tab_size * 2 + 1),
+            ),
+            (
+                Json::new(serde_json::json!([[1]])).indent_str("\n."),
+                Measurement::exact(2),
+            ),
+        ] {
+            assert_eq!(json.rich_measure(&console, &console.options()), expected);
+        }
+    }
+
+    let console = Console::builder()
+        .tab_size(usize::MAX)
+        .width(usize::MAX)
+        .build();
+    for json in [
+        Json::new(serde_json::json!([false])).indent(usize::MAX),
+        Json::new(serde_json::json!([[false]])).indent_str("\t"),
+    ] {
+        assert_eq!(
+            json.rich_measure(&console, &console.options().update_width(40)),
+            Measurement::new(5, 40)
+        );
+        assert_eq!(
+            json.rich_measure(&console, &console.options().update_width(usize::MAX)),
+            Measurement::new(5, usize::MAX)
+        );
+    }
+}
+
+#[test]
+fn measured_json_reports_fit_panels_and_reflow_columns_and_groups() {
+    let console = Console::builder().width(40).build();
+    let json = Json::new(serde_json::json!("界 x")).theme(JsonTheme {
+        string: Style::new().bold().link("https://example.org/value"),
+        ..JsonTheme::default()
+    });
+    let group = Group::new()
+        .push_measurable(json.clone())
+        .push_measurable(Text::new("ready"));
+    assert_eq!(console.measure(&group, None), Measurement::new(5, 6));
+    let panel = Panel::default()
+        .padding(0)
+        .box_style(&rich_rust::r#box::ASCII)
+        .expand(false)
+        .with_measurable(group);
+    assert_eq!(console.measure(&panel, None), Measurement::exact(8));
+    assert_eq!(
+        console.export_renderable_text(&panel),
+        "+------+\n|\"界 x\"|\n|ready |\n+------+\n"
+    );
+
+    let table = Table::grid().with_row_cells([
+        TableEntry::measurable(json.clone()),
+        TableEntry::from(Text::new("OK")),
+    ]);
+    assert_eq!(console.measure(&table, None), Measurement::new(5, 8));
+    assert_eq!(console.export_renderable_text(&table), "\"界 x\"OK\n");
+
+    let columns = Columns::default()
+        .expand(false)
+        .gutter(1)
+        .push_measurable(json)
+        .push_measurable(Text::new("OK"));
+    for width in [9, 8, 9] {
+        let segments =
+            Renderable::render(&columns, &console, &console.options().update_width(width));
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain.lines().count(), if width == 9 { 1 } else { 2 });
+        if width == 9 {
+            assert_eq!(plain, "\"界 x\" OK");
+        }
+        let linked: String = segments
+            .iter()
+            .filter(|segment| {
+                segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.link.as_deref() == Some("https://example.org/value"))
+            })
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(linked, "\"界 x\"");
+    }
 }
 
 #[test]
@@ -517,14 +678,19 @@ fn deeply_nested_json_renders_on_a_small_call_stack() {
         };
     }
     let json = Json::new(value).compact();
+    let console = Arc::new(Console::builder().width(usize::MAX).build());
+    let options = console.options();
+    let thread_console = Arc::clone(&console);
 
-    // Construct the fixture on the caller's stack, and return it to the caller
-    // for destruction: serde_json's Value destructor is itself recursive.
-    let (_json, rendered) = std::thread::Builder::new()
+    // Construct the fixture and Console on the caller's stack. Only JSON
+    // rendering and measurement run on the constrained stack; return the
+    // fixture for destruction because serde_json's Value destructor is recursive.
+    let (_json, rendered, measured) = std::thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(move || {
             let rendered = json.to_plain_string();
-            (json, rendered)
+            let measured = json.rich_measure(&thread_console, &options);
+            (json, rendered, measured)
         })
         .unwrap()
         .join()
@@ -539,6 +705,7 @@ fn deeply_nested_json_renders_on_a_small_call_stack() {
         expected.push(if level % 2 == 0 { ']' } else { '}' });
     }
     assert_eq!(rendered, expected);
+    assert_eq!(measured, Measurement::new(depth + 5, expected.len()));
 }
 
 // ============================================================================

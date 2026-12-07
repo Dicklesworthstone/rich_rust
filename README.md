@@ -1519,6 +1519,28 @@ storage still cover the document, and tables still measure offscreen cells to
 allocate stable column widths.
 Decoded line breaks preserve empty rows and repeat nested container prefixes.
 
+### JSON
+
+With the `json` feature, `Json` formats parsed or serialized values with the
+active Console's token styles. It also implements `RichMeasure`, so JSON can
+keep its natural width inside fitting panels, Groups, Columns, and table cells:
+
+```rust
+use rich_rust::prelude::*;
+use rich_rust::renderables::Json;
+
+let console = Console::new();
+let payload = Json::from_str(r#"{"status":"ready","count":3}"#).unwrap();
+let card = Panel::default().expand(false).with_measurable(payload);
+console.print_renderable(&card);
+```
+
+Measurement follows the formatted JSON, including quotes, escapes, punctuation,
+sorted keys, indentation, and the Console's Unicode-aware tab stops. It reports
+the longest word and natural line within the available width, even when the
+visible height is limited. The iterative pass shares formatting tokens with
+rendering without creating styled segments or expanding huge indentation strings.
+
 ### Pretty / Inspect
 
 Rust doesn't have Python-style runtime reflection, so rich_rust's equivalents are

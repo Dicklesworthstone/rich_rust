@@ -391,6 +391,14 @@ parsed, constructed, and serialized key order; recursive sorting leaves the
 stored value unchanged. Indentation tabs use Unicode cell stops, and a zero tab
 size preserves the original tabs.
 
+JSON implements `RichMeasure` using the same formatting tokens and escaping.
+Natural widths include quoted words, punctuation, sorting, indentation, Unicode
+and ASCII escapes, and active Console tab stops, independently of explicit height.
+Measurement does not construct styled segments or expanded indentation strings.
+Three public regressions cover exact bounds, extreme indentation/tab values and
+styled fitting Panel/Group/Columns/Table composition. The existing 512-level
+small-stack regression also measures the value. Python fixtures are unchanged.
+
 Through `Console`, JSON resolves the active `json.*` theme styles. An explicit
 `Json::theme` takes precedence, standalone rendering retains its own palette,
 and `highlight(false)` suppresses token styles. Scoped-theme and override

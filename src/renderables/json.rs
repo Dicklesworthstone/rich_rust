@@ -126,6 +126,8 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::console::{Console, ConsoleOptions};
+use crate::measure::{Measurement, RichMeasure};
 use crate::segment::Segment;
 use crate::style::Style;
 
@@ -250,6 +252,85 @@ struct JsonLayout {
     width: usize,
     max_indent_spaces: usize,
     height: usize,
+}
+
+/// Formatting tokens shared by styled rendering and intrinsic measurement.
+enum JsonToken<'a> {
+    Null,
+    Bool(bool),
+    Number(&'a serde_json::Number),
+    String(&'a str),
+    Key(&'a str),
+    Bracket(&'static str),
+    Punctuation(&'static str),
+    Line,
+    Indent(usize),
+}
+
+/// Widths of formatted words and logical lines, without storing formatted text.
+struct JsonMeasurement {
+    bounds: Measurement,
+    line: usize,
+    word: usize,
+    width: usize,
+    tab_size: usize,
+}
+
+impl JsonMeasurement {
+    fn saturated(&self) -> bool {
+        self.bounds.minimum == self.width && self.bounds.maximum == self.width
+    }
+
+    fn spaces(&mut self, count: usize) {
+        if count > 0 {
+            self.line = self.line.saturating_add(count).min(self.width);
+            self.bounds.maximum = self.bounds.maximum.max(self.line);
+            self.word = 0;
+        }
+    }
+
+    fn indent(&mut self, indent: &JsonIndent, depth: usize) {
+        match indent {
+            JsonIndent::None => {}
+            JsonIndent::Spaces(spaces) => self.spaces(spaces.saturating_mul(depth)),
+            JsonIndent::String(unit) => {
+                if !unit.is_empty() {
+                    for _ in 0..depth {
+                        if self.write_str(unit).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Write for JsonMeasurement {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        for ch in text.chars() {
+            if ch == '\n' {
+                self.line = 0;
+                self.word = 0;
+            } else if ch == '\t' && self.tab_size > 0 {
+                self.spaces(self.tab_size - self.line % self.tab_size);
+            } else {
+                let cells = crate::cells::get_character_cell_size(ch);
+                self.line = self.line.saturating_add(cells).min(self.width);
+                self.bounds.maximum = self.bounds.maximum.max(self.line);
+                self.word = if ch.is_whitespace() {
+                    0
+                } else {
+                    self.word.saturating_add(cells).min(self.width)
+                };
+                self.bounds.minimum = self.bounds.minimum.max(self.word);
+            }
+            if self.saturated() {
+                return Err(std::fmt::Error);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A physical viewport can contain at most width * height cells and at most
@@ -426,40 +507,8 @@ impl Json {
         }
     }
 
-    fn render_item_prefix(
-        &self,
-        segments: &mut Vec<Segment<'static>>,
-        depth: usize,
-        first: bool,
-        layout: JsonLayout,
-        theme: &JsonTheme,
-    ) {
-        if !first {
-            let separator = if self.is_compact() { ", " } else { "," };
-            segments.push(Segment::new(separator, self.style(&theme.punctuation)));
-        }
-        if !self.is_compact() {
-            segments.push(Segment::line());
-            segments.push(Segment::new(self.indent_prefix(depth + 1, layout), None));
-        }
-    }
-
-    fn render_container_end(
-        &self,
-        segments: &mut Vec<Segment<'static>>,
-        depth: usize,
-        closing: &'static str,
-        layout: JsonLayout,
-        theme: &JsonTheme,
-    ) {
-        if !self.is_compact() {
-            segments.push(Segment::line());
-            segments.push(Segment::new(self.indent_prefix(depth, layout), None));
-        }
-        segments.push(Segment::new(closing, self.style(&theme.bracket)));
-    }
-
-    fn render_values(&self, layout: JsonLayout, theme: &JsonTheme) -> Vec<Segment<'_>> {
+    /// Visit in formatting order, stopping when the consumer has enough output.
+    fn visit_tokens<'a>(&'a self, mut visit: impl FnMut(JsonToken<'a>) -> bool) {
         enum Frame<'a> {
             Value(&'a Value, usize),
             Array(std::slice::Iter<'a, Value>, usize, bool),
@@ -468,52 +517,29 @@ impl Json {
                 usize,
                 bool,
             ),
+            Token(JsonToken<'a>),
         }
 
-        let mut segments = Vec::new();
         let mut stack = vec![Frame::Value(&self.value, 0)];
-        let mut budget = (layout.height != usize::MAX).then(|| ViewportBudget::new(layout));
-        'traverse: while let Some(frame) = stack.pop() {
-            let first_new = segments.len();
-            match frame {
+        while let Some(frame) = stack.pop() {
+            let token = match frame {
+                Frame::Token(token) => Some(token),
                 Frame::Value(value, depth) => match value {
-                    Value::Null => {
-                        segments.push(Segment::new("null", self.style(&theme.null)));
-                    }
-                    Value::Bool(value) => {
-                        let (text, style) = if *value {
-                            ("true", &theme.bool_true)
-                        } else {
-                            ("false", &theme.bool_false)
-                        };
-                        segments.push(Segment::new(text, self.style(style)));
-                    }
-                    Value::Number(value) => {
-                        segments.push(Segment::new(value.to_string(), self.style(&theme.number)));
-                    }
-                    Value::String(value) => {
-                        let escaped = escape_json_string(
-                            value,
-                            self.ensure_ascii,
-                            layout.width,
-                            budget.as_ref(),
-                        );
-                        segments.push(Segment::new(
-                            format!("\"{escaped}\""),
-                            self.style(&theme.string),
-                        ));
-                    }
+                    Value::Null => Some(JsonToken::Null),
+                    Value::Bool(value) => Some(JsonToken::Bool(*value)),
+                    Value::Number(value) => Some(JsonToken::Number(value)),
+                    Value::String(value) => Some(JsonToken::String(value)),
                     Value::Array(items) => {
                         if items.is_empty() {
-                            segments.push(Segment::new("[]", self.style(&theme.bracket)));
+                            Some(JsonToken::Bracket("[]"))
                         } else {
-                            segments.push(Segment::new("[", self.style(&theme.bracket)));
                             stack.push(Frame::Array(items.iter(), depth, true));
+                            Some(JsonToken::Bracket("["))
                         }
                     }
                     Value::Object(items) => {
                         if items.is_empty() {
-                            segments.push(Segment::new("{}", self.style(&theme.bracket)));
+                            Some(JsonToken::Bracket("{}"))
                         } else {
                             let entries: Box<dyn Iterator<Item = _>> = if self.sort_keys {
                                 let mut entries: Vec<_> = items.iter().collect();
@@ -522,51 +548,102 @@ impl Json {
                             } else {
                                 Box::new(items.iter())
                             };
-                            segments.push(Segment::new("{", self.style(&theme.bracket)));
                             stack.push(Frame::Object(entries, depth, true));
+                            Some(JsonToken::Bracket("{"))
                         }
                     }
                 },
                 Frame::Array(mut items, depth, first) => {
                     if let Some(value) = items.next() {
-                        self.render_item_prefix(&mut segments, depth, first, layout, theme);
                         stack.push(Frame::Array(items, depth, false));
                         stack.push(Frame::Value(value, depth + 1));
+                        if !self.is_compact() {
+                            stack.push(Frame::Token(JsonToken::Indent(depth + 1)));
+                            stack.push(Frame::Token(JsonToken::Line));
+                        }
+                        if !first {
+                            stack.push(Frame::Token(JsonToken::Punctuation(
+                                if self.is_compact() { ", " } else { "," },
+                            )));
+                        }
                     } else {
-                        self.render_container_end(&mut segments, depth, "]", layout, theme);
+                        stack.push(Frame::Token(JsonToken::Bracket("]")));
+                        if !self.is_compact() {
+                            stack.push(Frame::Token(JsonToken::Indent(depth)));
+                            stack.push(Frame::Token(JsonToken::Line));
+                        }
                     }
+                    None
                 }
                 Frame::Object(mut items, depth, first) => {
                     if let Some((key, value)) = items.next() {
-                        self.render_item_prefix(&mut segments, depth, first, layout, theme);
-                        let escaped_key = escape_json_string(
-                            key,
-                            self.ensure_ascii,
-                            layout.width,
-                            budget.as_ref(),
-                        );
-                        segments.push(Segment::new(
-                            format!("\"{escaped_key}\""),
-                            self.style(&theme.key),
-                        ));
-                        segments.push(Segment::new(": ", self.style(&theme.punctuation)));
                         stack.push(Frame::Object(items, depth, false));
                         stack.push(Frame::Value(value, depth + 1));
+                        stack.push(Frame::Token(JsonToken::Punctuation(": ")));
+                        stack.push(Frame::Token(JsonToken::Key(key)));
+                        if !self.is_compact() {
+                            stack.push(Frame::Token(JsonToken::Indent(depth + 1)));
+                            stack.push(Frame::Token(JsonToken::Line));
+                        }
+                        if !first {
+                            stack.push(Frame::Token(JsonToken::Punctuation(
+                                if self.is_compact() { ", " } else { "," },
+                            )));
+                        }
                     } else {
-                        self.render_container_end(&mut segments, depth, "}", layout, theme);
+                        stack.push(Frame::Token(JsonToken::Bracket("}")));
+                        if !self.is_compact() {
+                            stack.push(Frame::Token(JsonToken::Indent(depth)));
+                            stack.push(Frame::Token(JsonToken::Line));
+                        }
                     }
+                    None
                 }
-            }
-            if let Some(budget) = &mut budget {
-                for index in first_new..segments.len() {
-                    if let Some(end) = budget.take(&segments[index].text) {
-                        segments[index].text.to_mut().truncate(end);
-                        segments.truncate(index + 1);
-                        break 'traverse;
-                    }
-                }
+            };
+            if let Some(token) = token
+                && !visit(token)
+            {
+                break;
             }
         }
+    }
+
+    fn render_values(&self, layout: JsonLayout, theme: &JsonTheme) -> Vec<Segment<'_>> {
+        let mut segments = Vec::new();
+        let mut budget = (layout.height != usize::MAX).then(|| ViewportBudget::new(layout));
+        self.visit_tokens(|token| {
+            let mut segment = match token {
+                JsonToken::Null => Segment::new("null", self.style(&theme.null)),
+                JsonToken::Bool(true) => Segment::new("true", self.style(&theme.bool_true)),
+                JsonToken::Bool(false) => Segment::new("false", self.style(&theme.bool_false)),
+                JsonToken::Number(value) => {
+                    Segment::new(value.to_string(), self.style(&theme.number))
+                }
+                JsonToken::String(value) | JsonToken::Key(value) => {
+                    let style = if matches!(token, JsonToken::Key(_)) {
+                        &theme.key
+                    } else {
+                        &theme.string
+                    };
+                    let escaped =
+                        escape_json_string(value, self.ensure_ascii, layout.width, budget.as_ref());
+                    Segment::new(format!("\"{escaped}\""), self.style(style))
+                }
+                JsonToken::Bracket(text) => Segment::new(text, self.style(&theme.bracket)),
+                JsonToken::Punctuation(text) => Segment::new(text, self.style(&theme.punctuation)),
+                JsonToken::Line => Segment::line(),
+                JsonToken::Indent(depth) => Segment::new(self.indent_prefix(depth, layout), None),
+            };
+            if let Some(budget) = &mut budget
+                && let Some(end) = budget.take(&segment.text)
+            {
+                segment.text.to_mut().truncate(end);
+                segments.push(segment);
+                return false;
+            }
+            segments.push(segment);
+            true
+        });
         segments
     }
 
@@ -629,6 +706,48 @@ impl Json {
     }
 }
 
+impl RichMeasure for Json {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if options.max_width == 0 {
+            return Measurement::zero();
+        }
+        let mut measured = JsonMeasurement {
+            bounds: Measurement::zero(),
+            line: 0,
+            word: 0,
+            width: options.max_width,
+            tab_size: console.tab_size(),
+        };
+        self.visit_tokens(|token| {
+            let _ = match token {
+                JsonToken::Null => measured.write_str("null"),
+                JsonToken::Bool(true) => measured.write_str("true"),
+                JsonToken::Bool(false) => measured.write_str("false"),
+                JsonToken::Number(value) => write!(measured, "{value}"),
+                JsonToken::String(value) | JsonToken::Key(value) => measured
+                    .write_char('"')
+                    .and_then(|()| {
+                        write_json_escaped(
+                            &mut measured,
+                            value,
+                            self.ensure_ascii,
+                            options.max_width,
+                        )
+                    })
+                    .and_then(|()| measured.write_char('"')),
+                JsonToken::Bracket(text) | JsonToken::Punctuation(text) => measured.write_str(text),
+                JsonToken::Line => measured.write_char('\n'),
+                JsonToken::Indent(depth) => {
+                    measured.indent(&self.indent, depth);
+                    Ok(())
+                }
+            };
+            !measured.saturated()
+        });
+        measured.bounds
+    }
+}
+
 /// Escape special characters in a JSON string.
 fn escape_json_string(
     s: &str,
@@ -658,15 +777,25 @@ fn escape_json_string(
         s
     };
     let mut result = String::with_capacity(s.len());
+    let _ = write_json_escaped(&mut result, s, ensure_ascii, width);
+    result
+}
+
+fn write_json_escaped(
+    result: &mut impl std::fmt::Write,
+    s: &str,
+    ensure_ascii: bool,
+    width: usize,
+) -> std::fmt::Result {
     for c in s.chars() {
         match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\u{0008}' => result.push_str("\\b"),
-            '\u{000c}' => result.push_str("\\f"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
+            '"' => result.write_str("\\\"")?,
+            '\\' => result.write_str("\\\\")?,
+            '\u{0008}' => result.write_str("\\b")?,
+            '\u{000c}' => result.write_str("\\f")?,
+            '\n' => result.write_str("\\n")?,
+            '\r' => result.write_str("\\r")?,
+            '\t' => result.write_str("\\t")?,
             // A double-width glyph cannot fit in a one-cell layout. Its JSON
             // escape preserves the value across several display rows.
             c if (ensure_ascii && !c.is_ascii())
@@ -674,7 +803,7 @@ fn escape_json_string(
             {
                 let code = c as u32;
                 if code <= 0xFFFF {
-                    let _ = write!(result, "\\u{code:04x}");
+                    write!(result, "\\u{code:04x}")?;
                 } else {
                     // Encode as UTF-16 surrogate pair.
                     let n = code - 0x1_0000;
@@ -682,16 +811,16 @@ fn escape_json_string(
                     let low_bits = u16::try_from(n & 0x03FF).unwrap_or_default();
                     let high = 0xD800u16 | high_bits;
                     let low = 0xDC00u16 | low_bits;
-                    let _ = write!(result, "\\u{high:04x}\\u{low:04x}");
+                    write!(result, "\\u{high:04x}\\u{low:04x}")?;
                 }
             }
             c if c.is_control() => {
-                let _ = write!(result, "\\u{:04x}", c as u32);
+                write!(result, "\\u{:04x}", c as u32)?;
             }
-            c => result.push(c),
+            c => result.write_char(c)?,
         }
     }
-    result
+    Ok(())
 }
 
 fn expand_indent(unit: &str, depth: usize, layout: JsonLayout) -> String {
