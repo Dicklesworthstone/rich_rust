@@ -700,7 +700,7 @@ impl Text {
     /// Materialize disjoint visual rows in source order. Track the remaining
     /// UTF-8 suffix so skipping a break or finding a row end never rescans a
     /// previously consumed character.
-    fn slice_rows(&self, ranges: impl IntoIterator<Item = Range<usize>>) -> Vec<Self> {
+    pub(crate) fn slice_rows(&self, ranges: impl IntoIterator<Item = Range<usize>>) -> Vec<Self> {
         let mut chars = self.plain.chars();
         let mut previous_end = 0;
         self.copy_rows(ranges.into_iter().map(|range| {

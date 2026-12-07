@@ -1072,14 +1072,16 @@ impl Syntax {
         }
 
         // Process each physical line (including an optional trailing newline per line).
-        for (idx, line) in LinesWithEndings::from(code.as_ref())
+        let mut lines = code
+            .split_inclusive('\n')
             .chain(trailing_blank.then_some(""))
             .take(source_lines.end)
-            .enumerate()
-        {
-            if completed_rows == max_height {
+            .enumerate();
+        let mut blank_run_indent = None;
+        while completed_rows < max_height {
+            let Some((idx, line)) = lines.next() else {
                 break;
-            }
+            };
             let line_num = self.start_line.saturating_add(idx);
 
             let had_newline = line.ends_with('\n');
@@ -1089,19 +1091,6 @@ impl Syntax {
                 continue;
             }
 
-            let mut line_text = Text::new("");
-            tokenize(line, Some(&mut line_text));
-            let source_indent = line_text
-                .plain()
-                .bytes()
-                .take_while(|byte| matches!(byte, b' ' | b'\t'))
-                .fold(0usize, |column, byte| {
-                    column.saturating_add(if byte == b'\t' {
-                        self.tab_size - column % self.tab_size
-                    } else {
-                        1
-                    })
-                });
             let remaining_rows = max_height - completed_rows;
             let display_cells = match wrap_width {
                 Some(width) if max_height < usize::MAX => {
@@ -1122,22 +1111,48 @@ impl Syntax {
                         .saturating_sub(line_prefix_width)
                 }),
             };
-            line_text = expand_tabs_for_display(&line_text, self.tab_size, display_cells);
-            if self.indent_guides {
-                line_text =
-                    apply_indent_guides(&line_text, self.tab_size, source_indent, &guide_style);
-            }
+            let indent = if self.indent_guides {
+                source_indent(line, self.tab_size)
+            } else {
+                Some(0)
+            };
+            let (text, guide_width) = if let Some(width) = indent {
+                blank_run_indent = None;
+                let mut text = Text::new("");
+                tokenize(line, Some(&mut text));
+                (
+                    expand_tabs_for_display(&text, self.tab_size, display_cells),
+                    width,
+                )
+            } else {
+                // Blank rows continue the next statement's guides within the
+                // excerpt. Feed the original line to the lexer, and scan ahead
+                // only once per blank run, even when the viewport ends in it.
+                tokenize(line, None);
+                let width = *blank_run_indent.get_or_insert_with(|| {
+                    lines
+                        .clone()
+                        .find_map(|(_, next)| source_indent(next, self.tab_size))
+                        .unwrap_or(0)
+                });
+                let visible = display_cells.map_or(width, |cap| cap.min(width));
+                (
+                    Text::styled(" ".repeat(visible), guide_style.clone()),
+                    width,
+                )
+            };
+            let mut line_text = apply_indent_guides(text, self.tab_size, guide_width, &guide_style);
             for mark in &ranges {
                 mark.apply(idx + 1, &mut line_text);
             }
 
             let visual_lines: Vec<Text> = if let Some(wrap_width) = wrap_width {
-                wrap_text_preserving_whitespace(&line_text, wrap_width, remaining_rows)
+                wrap_text_preserving_whitespace(line_text, wrap_width, remaining_rows)
             } else {
                 vec![line_text]
             };
 
-            for (visual_idx, visual_line) in visual_lines.iter().cloned().enumerate() {
+            for (visual_idx, visual_line) in visual_lines.iter().enumerate() {
                 // Left padding (styled with background so the block background is continuous).
                 if horizontal_padding > 0 {
                     segments.push(Segment::new(
@@ -1208,6 +1223,7 @@ impl Syntax {
                     || had_newline
                     || self.source_lines.is_some()
                     || self.padding.0 > 0
+                    || (indent.is_none() && viewport_width.is_some())
                 {
                     segments.push(Segment::line());
                 }
@@ -2023,16 +2039,30 @@ fn expand_tabs_for_display(line: &Text, tab_size: usize, max_cells: Option<usize
     expanded
 }
 
+// None denotes a whitespace-only physical line, including an empty EOF row.
+fn source_indent(line: &str, tab_size: usize) -> Option<usize> {
+    let mut width = 0usize;
+    for byte in line.strip_suffix('\n').unwrap_or(line).bytes() {
+        width = width.saturating_add(match byte {
+            b' ' => 1,
+            b'\t' => tab_size - width % tab_size,
+            _ => return Some(width),
+        });
+    }
+    None
+}
+
 fn apply_indent_guides(
-    line: &Text,
+    line: Text,
     tab_size: usize,
     source_indent: usize,
     guide_style: &Style,
 ) -> Text {
-    let leading_spaces = line.plain().bytes().take_while(|c| *c == b' ').count();
     if tab_size == 0 || source_indent < tab_size {
-        return line.clone();
+        return line;
     }
+    let leading_spaces = line.plain().bytes().take_while(|c| *c == b' ').count();
+    let guide_cells = leading_spaces.min(source_indent - source_indent % tab_size);
 
     // Guides replace one space with one character, so every syntax span keeps
     // its original character indices. Never feed guide glyphs to the lexer.
@@ -2041,7 +2071,7 @@ fn apply_indent_guides(
         .chars()
         .enumerate()
         .map(|(col, ch)| {
-            if col < leading_spaces && col.is_multiple_of(tab_size) {
+            if col < guide_cells && col.is_multiple_of(tab_size) {
                 '│'
             } else {
                 ch
@@ -2053,71 +2083,65 @@ fn apply_indent_guides(
     for span in line.spans() {
         out.stylize(span.start, span.end, span.style.clone());
     }
-    for col in (0..leading_spaces).step_by(tab_size) {
+    for col in (0..guide_cells).step_by(tab_size) {
         out.stylize(col, col + 1, guide_style.clone());
     }
     out
 }
 
-fn wrap_text_preserving_whitespace(line: &Text, width: usize, max_lines: usize) -> Vec<Text> {
+fn wrap_text_preserving_whitespace(line: Text, width: usize, max_lines: usize) -> Vec<Text> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
     if width == 0 {
         return vec![Text::new("")];
     }
 
     if line.cell_len() <= width {
-        return vec![line.clone()];
+        return vec![line];
     }
 
     let chars: Vec<char> = line.plain().chars().collect();
-    let mut out = Vec::new();
+    let mut ranges = Vec::new();
     let mut start = 0usize;
 
-    while start < chars.len() && out.len() < max_lines {
+    while start < chars.len() && ranges.len() < max_lines {
         let mut cell_width = 0usize;
         let mut i = start;
-        let mut last_whitespace: Option<usize> = None;
+        let mut word_break = None;
 
         while i < chars.len() {
             let w = cells::get_character_cell_size(chars[i]);
-            if cell_width + w > width {
+            if w > width - cell_width {
                 break;
             }
             cell_width += w;
-            if chars[i].is_whitespace() {
-                last_whitespace = Some(i);
+            if chars[i].is_whitespace() || (w == 0 && word_break == Some(i)) {
+                word_break = Some(i + 1);
             }
             i += 1;
         }
 
-        if i == start {
-            // Can't fit even a single character in the width (e.g. width=1, wide char),
-            // so we force progress by taking 1 char.
-            out.push(line.slice(start, (start + 1).min(chars.len())));
-            start = (start + 1).min(chars.len());
-            continue;
-        }
-
-        if i >= chars.len() {
-            out.push(line.slice(start, chars.len()));
-            break;
-        }
-
-        if let Some(ws) = last_whitespace.filter(|ws| *ws >= start) {
-            // Wrap after whitespace, keeping the whitespace at the end of the previous line.
-            let end = (ws + 1).min(chars.len());
-            out.push(line.slice(start, end));
-            start = end;
+        let end = if i == chars.len() {
+            i
+        } else if i == start {
+            // Even a glyph wider than the viewport gets a row, along with its
+            // combining marks. The final cell cropper handles its width.
+            i += 1;
+            while i < chars.len() && cells::get_character_cell_size(chars[i]) == 0 {
+                i += 1;
+            }
+            i
         } else {
-            out.push(line.slice(start, i));
-            start = i;
-        }
+            word_break.unwrap_or(i)
+        };
+        ranges.push(start..end);
+        start = end;
     }
 
-    if out.is_empty() {
-        out.push(Text::new(""));
-    }
-
-    out
+    // Slice the visible character ranges together. Row-by-row Text::slice
+    // would walk each preceding UTF-8 prefix and revisit every token span.
+    line.slice_rows(ranges)
 }
 
 fn fit_syntax_line(

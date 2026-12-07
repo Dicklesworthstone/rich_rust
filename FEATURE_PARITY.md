@@ -236,6 +236,11 @@ multiline string. Inline regressions check source preservation, lexical styles,
 CRLF, Unicode, raw delimiters, and repeated rendering. The established palette
 and ANSI fixtures remain unchanged; this does not imply complete Pygments parity.
 
+Syntax indentation guides extend through blank rows to the next statement in
+the selected excerpt. Only complete indentation levels get a guide. Wrapped
+source is divided at ordered character offsets so token styles and hyperlinks
+survive row breaks without rescanning the whole source for each row.
+
 Syntax also preserves original tabs and line endings for newline-aware Syntect
 grammars before expanding styled tabs and adding indentation guides.
 `Syntax::dedent(true)` removes common indentation while retaining source numbers

@@ -50,6 +50,75 @@ fn syntax_style_at(text: &Text, needle: &str) -> Style {
 }
 
 #[test]
+fn indent_guides_follow_the_next_statement_across_blank_lines() {
+    // Rich 13.9.4, tab_size=4. A partial indent level contributes only spaces.
+    let console = Console::builder().width(25).build();
+    let syntax = Syntax::new("one\n \n\n     five\n       seven\n    \n     ", "text")
+        .theme("ansi_dark")
+        .indent_guides(true);
+    assert_eq!(
+        console.export_renderable_text(&syntax),
+        "one\n│    \n│    \n│    five\n│      seven\n\n\n"
+    );
+    let numbered = syntax.line_numbers(true);
+    assert_eq!(
+        console.export_renderable_text(&numbered),
+        "  1 one\n  2 │    \n  3 │    \n  4 │    five\n  5 │      seven\n  6 \n  7 \n"
+    );
+    for (end, expected) in [(2, "  2 \n"), (4, "  2 │    \n  3 │    \n  4 │    five\n")] {
+        assert_eq!(
+            console.export_renderable_text(&numbered.clone().line_range(2..=end)),
+            expected
+        );
+    }
+}
+
+#[test]
+fn clipped_blank_guide_rows_preserve_tabs_styles_and_lexer_context() {
+    use rich_rust::renderables::Renderable;
+
+    let console = Console::builder().width(12).build();
+    let syntax = Syntax::new("/* open\r\n\t\r\n\t\tinside */", "rust")
+        .line_range(2..=3)
+        .indent_guides(true)
+        .word_wrap(Some(4))
+        .stylize_range(
+            Style::new().link("https://example.org/indent"),
+            (2, 0)..(2, 8),
+        );
+    let segments = Renderable::render(&syntax, &console, &console.options().update_height(2));
+    let marked: String = segments
+        .iter()
+        .filter(|s| {
+            s.style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.org/indent"))
+        })
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(marked, "│   │   ");
+    let full = syntax.render(Some(12)).unwrap();
+    let inside = full.iter().find(|s| s.text == "insi").unwrap();
+    assert_eq!(
+        inside.style.as_ref().unwrap().color,
+        Some(Color::from_rgb(117, 113, 94))
+    );
+
+    let huge_indent = Syntax::new("\n\tx", "text")
+        .tab_size(usize::MAX)
+        .indent_guides(true);
+    let segments = Renderable::render(
+        &huge_indent,
+        &console,
+        &console.options().update_dimensions(2, 1),
+    );
+    assert_eq!(
+        segments.iter().map(|s| s.text.as_ref()).collect::<String>(),
+        "│ "
+    );
+}
+
+#[test]
 fn default_syntax_theme_keeps_operators_inside_strings_in_their_lexical_class() {
     // Independently checked with Python Rich 13.9.4 / Pygments 2.21.0:
     // string contents remain yellow even when their text consists entirely
@@ -746,6 +815,50 @@ fn fixed_code_column_crops_or_wraps_independently_of_line_numbers() {
         console.export_renderable_text(&zero.line_numbers(true)),
         "  1 \n  2 \n"
     );
+}
+
+#[test]
+fn wrapped_syntax_keeps_combining_marks_on_their_source_row() {
+    for (source, width, expected) in [
+        ("x \u{301}yz", 3, "x \u{301}\nyz"),
+        ("界\u{301}x", 1, "界\u{301}\nx"),
+    ] {
+        let syntax = Syntax::new(source, "text").word_wrap(Some(width));
+        let segments = syntax.render(None).unwrap();
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, expected);
+    }
+}
+
+#[test]
+fn long_wrapped_source_preserves_every_token_and_cross_row_style() {
+    let statement = "let x = 42; ";
+    let syntax = Syntax::new(statement.repeat(2048), "rust")
+        .word_wrap(Some(statement.len()))
+        .stylize_range(
+            Style::new().link("https://example.org/mark"),
+            (1, 10)..(1, 14),
+        );
+    let segments = syntax.render(None).unwrap();
+    let output: String = segments.iter().map(|s| s.text.as_ref()).collect();
+    assert_eq!(output.lines().count(), 2048);
+    assert!(output.lines().all(|row| row == statement));
+    let numbers = segments.iter().filter(|s| {
+        s.text == "42"
+            && s.style.as_ref().and_then(|style| style.color.as_ref())
+                == Some(&Color::from_rgb(174, 129, 255))
+    });
+    assert_eq!(numbers.count(), 2048);
+    let linked: String = segments
+        .iter()
+        .filter(|s| {
+            s.style
+                .as_ref()
+                .is_some_and(|style| style.link.as_deref() == Some("https://example.org/mark"))
+        })
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(linked, "; le");
 }
 
 #[test]
