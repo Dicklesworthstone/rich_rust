@@ -539,6 +539,7 @@ impl Markdown {
         let mut images = Vec::new();
         let mut prose_start = None;
         let mut heading_start = None;
+        let mut separate_next_block = false;
 
         // Table state
         let mut table: Option<Table> = None;
@@ -584,28 +585,50 @@ impl Markdown {
                     tab_size,
                 );
             }
+            // Paragraphs, lists, tables, and fences each terminate differently.
+            // Let their parent own the space between blocks. A document inserts
+            // a blank row except after a rule; nested blocks share a gutter and
+            // simply begin on the next physical line.
+            if matches!(
+                event,
+                Event::Rule
+                    | Event::Start(
+                        Tag::Paragraph
+                            | Tag::Heading { .. }
+                            | Tag::CodeBlock(_)
+                            | Tag::BlockQuote(_)
+                            | Tag::List(_)
+                            | Tag::Table(_)
+                            | Tag::FootnoteDefinition(_)
+                    )
+            ) {
+                if matches!(event, Event::Start(Tag::List(_)))
+                    && containers.last().is_some_and(MarkdownContainer::marker_pending)
+                {
+                    ensure_prefix!(segments);
+                }
+                finish_line(&mut segments);
+                if containers.is_empty() {
+                    if separate_next_block && !segments.is_empty() {
+                        segments.push(Segment::line());
+                    }
+                    separate_next_block = !matches!(event, Event::Rule);
+                }
+            }
             match event {
                 Event::Start(tag) => {
                     match tag {
                         Tag::FootnoteDefinition(label) => {
                             // Use an item container to retain a hanging indent for
                             // long definitions and preserve inline formatting.
-                            if !segments.is_empty() {
-                                finish_line(&mut segments);
-                            }
                             let number = self.document.footnotes[label.as_ref()];
                             containers.push(MarkdownContainer::Item {
                                 marker: format!("[{number}] "),
                                 marker_style: None,
                                 marker_pending: true,
-                                first_paragraph: true,
                             });
                         }
                         Tag::Heading { level, .. } => {
-                            // Add newline before heading if not at start
-                            if !segments.is_empty() {
-                                segments.push(Segment::new("\n\n", None));
-                            }
                             heading_start = Some(segments.len());
                             let style = match level {
                                 HeadingLevel::H1 => resolve(
@@ -639,19 +662,6 @@ impl Markdown {
                         }
                         Tag::Paragraph => {
                             style_stack.push(resolve("markdown.paragraph", None, "none"));
-                            if let Some(container) = containers.last() {
-                                if !container.first_paragraph() {
-                                    finish_line(&mut segments);
-                                }
-                                // An outer item's first paragraph may be contained in a quote.
-                                // Mark every enclosing container, retaining each one's state
-                                // when an inner quote or list item ends.
-                                for container in &mut containers {
-                                    container.mark_paragraph();
-                                }
-                            } else if !segments.is_empty() && table.is_none() {
-                                segments.push(Segment::new("\n\n", None));
-                            }
                         }
                         Tag::Emphasis => {
                             style_stack.push(resolve(
@@ -675,10 +685,6 @@ impl Markdown {
                             code_block_text.clear();
                             code_block_language.clear();
                             code_block_style_pushed = false;
-
-                            if !segments.is_empty() {
-                                segments.push(Segment::new("\n", None));
-                            }
 
                             // If this is a fenced code block with a language info string, and the
                             // `syntax` feature is enabled, render through `Syntax` for parity with
@@ -723,24 +729,10 @@ impl Markdown {
                             images.push((segments.len(), dest_url, push_link));
                         }
                         Tag::BlockQuote(_) => {
-                            if !segments.is_empty() {
-                                finish_line(&mut segments);
-                            }
-                            containers.push(MarkdownContainer::Quote {
-                                first_paragraph: true,
-                            });
+                            containers.push(MarkdownContainer::Quote);
                             style_stack.push(quote_style.clone());
                         }
                         Tag::List(start_num) => {
-                            if containers
-                                .last()
-                                .is_some_and(MarkdownContainer::marker_pending)
-                            {
-                                ensure_prefix!(segments);
-                            }
-                            if !segments.is_empty() {
-                                finish_line(&mut segments);
-                            }
                             let count = *list_lengths.next().expect("one count per parsed list");
                             let numbering = start_num.map(|first| {
                                 let last = first.saturating_add(count.saturating_sub(1));
@@ -768,7 +760,6 @@ impl Markdown {
                                     marker_style: console
                                         .and_then(|console| console.try_get_style(style_name).ok()),
                                     marker_pending: true,
-                                    first_paragraph: true,
                                 });
                             }
                         }
@@ -784,9 +775,6 @@ impl Markdown {
                                     )),
                             );
                             table_alignments = alignments;
-                            if !segments.is_empty() {
-                                segments.push(Segment::new("\n", None));
-                            }
                         }
                         Tag::TableCell => {
                             // Inline events use the same rendering path as prose. Capture
@@ -1051,7 +1039,6 @@ impl Markdown {
                         40
                     };
                     let rule_width = rule_width.max(1);
-                    segments.push(Segment::new("\n", None));
                     ensure_prefix!(segments);
                     segments.push(Segment::new(
                         "─".repeat(rule_width),
@@ -1134,36 +1121,15 @@ impl Markdown {
 /// Prefixes follow the nesting order in the document. A quote inside a list
 /// therefore has a different gutter from a list inside a quote.
 enum MarkdownContainer {
-    Quote {
-        first_paragraph: bool,
-    },
+    Quote,
     Item {
         marker: String,
         marker_style: Option<Style>,
         marker_pending: bool,
-        first_paragraph: bool,
     },
 }
 
 impl MarkdownContainer {
-    const fn first_paragraph(&self) -> bool {
-        match self {
-            Self::Quote { first_paragraph }
-            | Self::Item {
-                first_paragraph, ..
-            } => *first_paragraph,
-        }
-    }
-
-    const fn mark_paragraph(&mut self) {
-        match self {
-            Self::Quote { first_paragraph }
-            | Self::Item {
-                first_paragraph, ..
-            } => *first_paragraph = false,
-        }
-    }
-
     const fn marker_pending(&self) -> bool {
         matches!(
             self,
@@ -1176,7 +1142,7 @@ impl MarkdownContainer {
 
     fn width(&self) -> usize {
         match self {
-            Self::Quote { .. } => 2,
+            Self::Quote => 2,
             Self::Item { marker, .. } => cells::cell_len(marker),
         }
     }
@@ -1200,7 +1166,7 @@ fn container_prefix(
     containers
         .iter()
         .map(|container| match container {
-            MarkdownContainer::Quote { .. } => Segment::styled("│ ", quote_style.clone()),
+            MarkdownContainer::Quote => Segment::styled("│ ", quote_style.clone()),
             MarkdownContainer::Item {
                 marker,
                 marker_pending,
@@ -1248,7 +1214,6 @@ fn ensure_container_prefix(
     }
     segments.extend(prefix);
     for container in containers {
-        container.mark_paragraph();
         if let MarkdownContainer::Item { marker_pending, .. } = container {
             *marker_pending = false;
         }
@@ -1573,6 +1538,41 @@ mod tests {
     fn test_markdown_new() {
         let md = Markdown::new("# Hello");
         assert_eq!(md.source(), "# Hello");
+    }
+
+    #[test]
+    fn document_block_separators_follow_python_rich() {
+        // Plain output from Rich 13.9.4 at twelve columns. Only right-hand
+        // padding is omitted so empty rows, including code padding, stay visible.
+        for (source, expected) in [
+            ("---", vec!["────────────"]),
+            ("---\n\n---", vec!["────────────", "────────────"]),
+            ("first\n\n---\n\nsecond", vec!["first", "", "────────────", "second"]),
+            ("first\n\n### h\n\nafter", vec!["first", "", "     h", "", "after"]),
+            ("before\n\n```\nx\n```\n\nafter", vec!["before", "", "", " x", "", "", "after"]),
+        ] {
+            let md = Markdown::new(source);
+            let output: String = md.render(12).iter().map(|s| s.text.as_ref()).collect();
+            let rows: Vec<_> = output.lines().map(str::trim_end).collect();
+            assert_eq!(rows, expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn nested_blocks_keep_separators_outside_their_gutters() {
+        let md = Markdown::new(
+            "before\n\n> first\n>\n> ---\n>\n> last\n\n- item\n\n  continued\n\n- next\n\nafter",
+        );
+        let output: String = md.render(14).iter().map(|s| s.text.as_ref()).collect();
+        let rows: Vec<_> = output.lines().map(str::trim_end).collect();
+        assert_eq!(
+            rows,
+            [
+                "before", "", "│ first", "│ ────────────", "│ last", "",
+                "  • item", "    continued", "  • next", "", "after"
+            ]
+        );
+        assert!(output.lines().all(|row| cells::cell_len(row) == 14));
     }
 
     #[test]
