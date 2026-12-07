@@ -3038,15 +3038,34 @@ checked `u64` arithmetic, and task identifiers are never reused. Noninteractive
 output receives one final snapshot when the display stops, unless transient
 output was requested.
 
+Default shared rows reserve complete `completed/total` and percentage fields
+before assigning description width. If the full status cannot fit, the row uses
+a complete percentage; widths of one to three cells use a determinate bar.
+Unknown-total rows retain the complete count or replace it with a spinner when
+the count cannot fit. Descriptions flatten CR/LF and tabs, retain styled Unicode
+spans and hyperlinks, and stay within the allocated cell width.
+
+Console-rendered bars resolve `bar.complete`, `bar.finished`, `bar.back`, and
+`bar.pulse` at render time. Built-in text, spinner, time, file-size, download, and
+transfer-speed columns resolve their applicable `progress.*` styles from that
+same active Console. Explicit component style builders, including empty styles,
+replace the corresponding defaults; Text styles and spans remain effective.
+Standalone rendering keeps its original palettes. Default task bars and
+`BarColumn` use exact integer counts for completion, so `u64::MAX - 1` remains
+unfinished when the total is `u64::MAX`, even if floating-point display values
+round to completion.
+
 `Progress::with_columns` and `set_columns` select shared column configurations;
 `reset_columns` restores the compact default display. `ProgressColumn` receives
 an immutable `TaskSnapshot` outside the task mutex and returns a text or renderable
 table entry. Visible tasks share the table's column allocations; renderable cells
 receive the active console. `with_table_column` controls width, ratio, alignment,
-and wrapping. Closures `Fn(&TaskSnapshot) -> Text` are also columns. Callbacks run
-outside the lifecycle lock and may stop or restart their display. Requests made
-during an active lifecycle operation return after publishing the desired state;
-the active operation reconciles the latest request before finishing.
+and wrapping. `render_with_console` lets custom columns inspect the rendering
+Console and its current theme; its default calls `render`, and configured column
+wrappers forward the hook. Closures `Fn(&TaskSnapshot) -> Text` are also columns.
+Callbacks run outside the lifecycle lock and may stop or restart their display.
+Requests made during an active lifecycle operation return after publishing the
+desired state; the active operation reconciles the latest request before finishing.
 
 Snapshots include `fields: BTreeMap<String, Text>`. `set_field`, `update_fields`,
 and `remove_field` change metadata without altering counts or timing; multi-field

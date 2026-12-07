@@ -2,7 +2,7 @@
 
 use super::{
     BarStyle, DownloadColumn, FileSizeColumn, ProgressBar, Spinner, TaskSnapshot,
-    TotalFileSizeColumn, TransferSpeedColumn,
+    TotalFileSizeColumn, TransferSpeedColumn, progress_style,
 };
 use crate::console::{Console, ConsoleOptions};
 use crate::renderables::{Column, Renderable, TableEntry};
@@ -46,6 +46,14 @@ pub trait ProgressColumn: Send + Sync {
     /// Render one task cell from an immutable snapshot.
     fn render(&self, task: &TaskSnapshot) -> TableEntry;
 
+    /// Render using the Console that owns the current output, including its
+    /// active theme. Built-in columns resolve their semantic defaults here.
+    /// Custom columns retain their existing callback unless they override this
+    /// hook. Like [`Self::render`], this runs without holding the task mutex.
+    fn render_with_console(&self, task: &TaskSnapshot, _console: &Console) -> TableEntry {
+        self.render(task)
+    }
+
     /// Configure this column's width, ratio, style, alignment, and overflow.
     fn table_column(&self) -> Column {
         Column::default()
@@ -87,6 +95,10 @@ impl<C: ProgressColumn> ProgressColumn for ConfiguredColumn<C> {
         self.inner.render(task)
     }
 
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        self.inner.render_with_console(task, console)
+    }
+
     fn table_column(&self) -> Column {
         self.column.clone()
     }
@@ -96,9 +108,22 @@ impl<C: ProgressColumn> ProgressColumn for ConfiguredColumn<C> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DescriptionColumn;
 
+fn themed_cell(mut entry: TableEntry, console: &Console, name: &str) -> TableEntry {
+    if let TableEntry::Text(cell) = &mut entry {
+        cell.content.set_style(
+            progress_style(None, Some(console), name, "none").combine(cell.content.style()),
+        );
+    }
+    entry
+}
+
 impl ProgressColumn for DescriptionColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
         task.description.clone().into()
+    }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        themed_cell(self.render(task), console, "progress.description")
     }
 }
 
@@ -114,6 +139,10 @@ impl ProgressColumn for TaskProgressColumn {
                 |_| format!("{:3.0}%", task.percentage()),
             )
             .into()
+    }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        themed_cell(self.render(task), console, "progress.percentage")
     }
 
     fn table_column(&self) -> Column {
@@ -231,10 +260,14 @@ struct TaskBar {
 }
 
 impl Renderable for TaskBar {
-    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = options.max_width;
         let Some(elapsed) = self.pulse_time else {
-            return self.bar.clone().width(width).render(width);
+            return self
+                .bar
+                .clone()
+                .width(width)
+                .render_with_theme(width, Some(console));
         };
         if width == 0 {
             return Vec::new();
@@ -251,18 +284,26 @@ impl Renderable for TaskBar {
             usize::try_from(tick.min(period - tick)).expect("pulse offset fits its column")
         };
         let bar_style = self.bar.bar_style;
+        let remaining_style = progress_style(
+            self.bar.remaining_style.as_ref(),
+            Some(console),
+            "bar.back",
+            "bright_black",
+        );
+        let pulse_style = progress_style(
+            self.bar.pulse_style.as_ref(),
+            Some(console),
+            "bar.pulse",
+            "cyan",
+        );
         let mut segments = Vec::with_capacity(4);
         for (length, glyph, style) in [
-            (
-                offset,
-                bar_style.remaining_char(),
-                &self.bar.remaining_style,
-            ),
-            (pulse_width, bar_style.pulse_char(), &self.bar.pulse_style),
+            (offset, bar_style.remaining_char(), &remaining_style),
+            (pulse_width, bar_style.pulse_char(), &pulse_style),
             (
                 travel - offset,
                 bar_style.remaining_char(),
-                &self.bar.remaining_style,
+                &remaining_style,
             ),
         ] {
             if length > 0 {
@@ -277,7 +318,7 @@ impl Renderable for TaskBar {
 impl ProgressColumn for BarColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
         let mut bar = self.bar.clone();
-        bar.set_progress(task.percentage() / 100.0);
+        task.configure_bar(&mut bar);
         TableEntry::renderable(TaskBar {
             bar,
             pulse_time: task
@@ -332,7 +373,29 @@ impl ProgressColumn for SpinnerColumn {
             spinner.frame_index =
                 usize::try_from(ticks % spinner.frames.len() as u128).unwrap_or(0);
         }
-        Text::styled(spinner.current_frame(), spinner.style.clone()).into()
+        Text::styled(
+            spinner.current_frame(),
+            spinner.style.clone().unwrap_or_default(),
+        )
+        .into()
+    }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        if task.finished {
+            return themed_cell(
+                self.finished_text.clone().into(),
+                console,
+                "progress.spinner",
+            );
+        }
+        let mut column = self.clone();
+        column.spinner.style = Some(progress_style(
+            self.spinner.style.as_ref(),
+            Some(console),
+            "progress.spinner",
+            "none",
+        ));
+        column.render(task)
     }
 }
 
@@ -345,6 +408,10 @@ impl ProgressColumn for TimeElapsedColumn {
         task.elapsed
             .map_or_else(|| "--".to_string(), ProgressBar::format_duration)
             .into()
+    }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        themed_cell(self.render(task), console, "progress.elapsed")
     }
 }
 
@@ -366,6 +433,10 @@ impl ProgressColumn for TimeRemainingColumn {
             )
             .into()
     }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        themed_cell(self.render(task), console, "progress.remaining")
+    }
 }
 
 fn as_text(segments: Vec<Segment<'static>>) -> TableEntry {
@@ -382,16 +453,48 @@ impl ProgressColumn for FileSizeColumn {
         column.set_size(task.completed);
         as_text(column.render())
     }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        let mut column = self.clone();
+        column.set_size(task.completed);
+        column.style = Some(progress_style(
+            self.style.as_ref(),
+            Some(console),
+            "progress.filesize",
+            "green",
+        ));
+        as_text(column.render())
+    }
 }
 
 impl ProgressColumn for TotalFileSizeColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
         let Some(total) = task.total else {
-            return Text::styled("?", self.inner.style.clone()).into();
+            return Text::styled(
+                "?",
+                progress_style(
+                    self.inner.style.as_ref(),
+                    None,
+                    "progress.filesize.total",
+                    "green",
+                ),
+            )
+            .into();
         };
         let mut column = self.clone();
         column.inner.set_size(total);
         as_text(column.render())
+    }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        let mut column = self.clone();
+        column.inner.style = Some(progress_style(
+            self.inner.style.as_ref(),
+            Some(console),
+            "progress.filesize.total",
+            "green",
+        ));
+        ProgressColumn::render(&column, task)
     }
 }
 
@@ -401,16 +504,41 @@ impl ProgressColumn for DownloadColumn {
         column.set_current(task.completed);
         as_text(column.render_with_total(task.total))
     }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        let mut column = self.clone();
+        column.set_current(task.completed);
+        let theme = progress_style(None, Some(console), "progress.download", "green");
+        column.current_style = Some(self.current_style.clone().unwrap_or_else(|| theme.clone()));
+        column.total_style = Some(self.total_style.clone().unwrap_or_else(|| theme.clone()));
+        column.separator_style = theme.combine(&self.separator_style);
+        as_text(column.render_with_total(task.total))
+    }
 }
 
 impl ProgressColumn for TransferSpeedColumn {
     fn render(&self, task: &TaskSnapshot) -> TableEntry {
         let Some(speed) = task.speed else {
-            return Text::styled("?", self.style.clone()).into();
+            return Text::styled(
+                "?",
+                progress_style(self.style.as_ref(), None, "progress.data.speed", "red"),
+            )
+            .into();
         };
         let mut column = self.clone();
         column.set_speed(speed);
         as_text(column.render())
+    }
+
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+        let mut column = self.clone();
+        column.style = Some(progress_style(
+            self.style.as_ref(),
+            Some(console),
+            "progress.data.speed",
+            "red",
+        ));
+        ProgressColumn::render(&column, task)
     }
 }
 
@@ -422,6 +550,7 @@ mod tests {
         Progress, ProgressError, ProgressTask, TaskId, TaskOptions,
     };
     use crate::style::Attributes;
+    use crate::theme::Theme;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -437,6 +566,321 @@ mod tests {
             panic!("expected a measured text cell");
         };
         cell.content
+    }
+
+    fn themed_text_cell(
+        column: &dyn ProgressColumn,
+        task: &TaskSnapshot,
+        console: &Console,
+    ) -> Text {
+        let TableEntry::Text(cell) = column.render_with_console(task, console) else {
+            panic!("expected a measured text cell");
+        };
+        cell.content
+    }
+
+    #[test]
+    fn builtins_resolve_semantic_styles_for_known_and_unknown_values() {
+        let console = Console::builder()
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("progress.description", "bold cyan"),
+                        ("progress.percentage", "underline red"),
+                        ("progress.elapsed", "italic blue"),
+                        ("progress.remaining", "dim green"),
+                        ("progress.spinner", "bold yellow"),
+                        ("progress.filesize", "underline magenta"),
+                        ("progress.filesize.total", "italic white"),
+                        ("progress.download", "blue on yellow"),
+                        ("progress.data.speed", "red on white"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let now = Instant::now();
+        let mut task = ProgressTask::new(
+            TaskId(0),
+            Text::new("work"),
+            TaskOptions {
+                total: Some(10_000),
+                ..TaskOptions::default()
+            },
+            now,
+        );
+        task.set_completed(2_000, now + Duration::from_secs(2));
+        let known = task.snapshot_at(now + Duration::from_secs(2));
+        let mut unknown = known.clone();
+        unknown.total = None;
+        unknown.elapsed = None;
+        unknown.speed = None;
+        unknown.time_remaining = None;
+        let columns: Vec<(Box<dyn ProgressColumn>, &str)> = vec![
+            (Box::new(DescriptionColumn), "progress.description"),
+            (Box::new(TaskProgressColumn), "progress.percentage"),
+            (Box::new(TimeElapsedColumn), "progress.elapsed"),
+            (Box::new(TimeRemainingColumn), "progress.remaining"),
+            (Box::new(SpinnerColumn::default()), "progress.spinner"),
+            (Box::new(FileSizeColumn::default()), "progress.filesize"),
+            (
+                Box::new(TotalFileSizeColumn::default()),
+                "progress.filesize.total",
+            ),
+            (Box::new(DownloadColumn::default()), "progress.download"),
+            (
+                Box::new(TransferSpeedColumn::default()),
+                "progress.data.speed",
+            ),
+        ];
+        for (column, role) in columns {
+            for snapshot in [&known, &unknown] {
+                let text = themed_text_cell(column.as_ref(), snapshot, &console);
+                assert!(!text.is_empty());
+                for segment in text.render("") {
+                    assert_eq!(
+                        segment.style,
+                        Some(console.get_style(role)),
+                        "{role}: {segment:?}"
+                    );
+                }
+                assert_eq!(text.plain(), text_cell(column.as_ref(), snapshot).plain());
+            }
+        }
+        assert_eq!(
+            FileSizeColumn::default().render()[0].style,
+            Some(Style::parse("green").unwrap())
+        );
+        assert_eq!(
+            TransferSpeedColumn::default().render()[0].style,
+            Some(Style::parse("red").unwrap())
+        );
+        assert_eq!(Spinner::dots().render().style, Some(Style::new()));
+    }
+
+    #[test]
+    fn explicit_column_styles_replace_semantic_defaults_including_empty_styles() {
+        let console = Console::builder()
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("progress.spinner", "bold red"),
+                        ("progress.filesize", "bold red"),
+                        ("progress.filesize.total", "bold red"),
+                        ("progress.download", "bold red"),
+                        ("progress.data.speed", "bold red"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let now = Instant::now();
+        let task = ProgressTask::new(
+            TaskId(0),
+            Text::new("work"),
+            TaskOptions {
+                total: Some(10),
+                completed: 4,
+                ..TaskOptions::default()
+            },
+            now,
+        )
+        .snapshot_at(now);
+        let explicit = Style::parse("not bold blue link https://example.org/transfer").unwrap();
+        for style in [Style::new(), explicit.clone()] {
+            let columns: Vec<Box<dyn ProgressColumn>> = vec![
+                Box::new(FileSizeColumn::default().style(style.clone())),
+                Box::new(TotalFileSizeColumn::default().style(style.clone())),
+                Box::new(TransferSpeedColumn::default().style(style.clone())),
+                Box::new(SpinnerColumn::new(Spinner::simple().style(style.clone()))),
+            ];
+            for column in columns {
+                let text = themed_text_cell(column.as_ref(), &task, &console);
+                assert!(
+                    text.render("")
+                        .iter()
+                        .all(|segment| segment.style.as_ref() == Some(&style))
+                );
+            }
+        }
+        let download = DownloadColumn::default()
+            .current_style(Style::new())
+            .total_style(explicit.clone());
+        let text = themed_text_cell(&download, &task, &console);
+        let runs = text.render("");
+        assert_eq!(runs[0].text, "4");
+        assert_eq!(runs[0].style, Some(Style::new()));
+        assert_eq!(runs[1].text, "/");
+        assert_eq!(runs[1].style, Some(console.get_style("progress.download")));
+        assert_eq!(runs[2].text, "10 bytes");
+        assert_eq!(runs[2].style, Some(explicit.clone()));
+        let mut finished = task;
+        finished.finished = true;
+        let marker = SpinnerColumn::default().finished_text(Text::styled("done", explicit.clone()));
+        let text = themed_text_cell(&marker, &finished, &console);
+        assert_eq!(text.plain(), "done");
+        assert_eq!(text.render("")[0].style, Some(explicit));
+    }
+
+    #[test]
+    fn configured_columns_follow_scoped_themes_and_call_custom_hooks_unlocked() {
+        struct ConsoleColumn {
+            state: Arc<Mutex<super::super::ProgressState>>,
+        }
+        impl ProgressColumn for ConsoleColumn {
+            fn render(&self, _: &TaskSnapshot) -> TableEntry {
+                Text::new("standalone").into()
+            }
+            fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry {
+                let state = self
+                    .state
+                    .try_lock()
+                    .expect("column callbacks must not hold the task mutex");
+                assert_eq!(state.tasks[&task.id].completed, task.completed);
+                Text::styled("aware", console.get_style("progress.description")).into()
+            }
+        }
+        let owner = Console::builder().force_terminal(false).build().shared();
+        let progress = Progress::new(owner);
+        let mut label = Text::styled("job", Style::new().italic().link("https://example.org/job"));
+        label.stylize(0, 1, Style::parse("not bold yellow").unwrap());
+        let id = progress.add_task(label.clone(), Some(10));
+        progress.update(id, 4).unwrap();
+        progress.set_columns(vec![
+            Arc::new(DescriptionColumn.with_table_column(Column::default().width(4))),
+            Arc::new(TaskProgressColumn.with_table_column(Column::default().width(4))),
+            Arc::new(
+                ConsoleColumn {
+                    state: Arc::clone(&progress.inner.state),
+                }
+                .with_table_column(Column::default().width(5)),
+            ),
+            Arc::new(|_: &TaskSnapshot| Text::styled("legacy", Style::new().underline())),
+        ]);
+        let console = Console::builder()
+            .width(35)
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("progress.description", "bold red"),
+                        ("progress.percentage", "blue"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let verify = |description: &str, percentage: &str| {
+            let segments = Renderable::render(&progress, &console, &console.options());
+            assert!(plain(&segments).contains("aware"));
+            assert!(
+                segments
+                    .iter()
+                    .any(|segment| segment.text.contains("legacy")
+                        && segment.style == Some(Style::new().underline()))
+            );
+            assert!(segments.iter().any(|segment| {
+                segment.text == "j"
+                    && segment.style
+                        == Some(
+                            Style::parse("not bold italic yellow link https://example.org/job")
+                                .unwrap(),
+                        )
+            }));
+            assert!(segments.iter().any(|segment| segment.text == "ob"
+                && segment.style == Some(Style::parse(description).unwrap())));
+            assert!(segments.iter().any(|segment| segment.text.contains('%')
+                && segment.style == Some(Style::parse(percentage).unwrap())));
+        };
+        verify("bold italic red link https://example.org/job", "blue");
+        {
+            let _guard = console.use_theme(
+                Theme::from_style_definitions(
+                    [
+                        ("progress.description", "bold green"),
+                        ("progress.percentage", "magenta"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+                true,
+            );
+            verify("bold italic green link https://example.org/job", "magenta");
+        }
+        verify("bold italic red link https://example.org/job", "blue");
+        assert_eq!(progress.task(id).unwrap().description, label);
+    }
+
+    #[test]
+    fn task_bar_themes_preserve_pulses_and_distinguish_integer_completion() {
+        let console = Console::builder()
+            .width(8)
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("bar.complete", "red"),
+                        ("bar.finished", "green"),
+                        ("bar.pulse", "yellow"),
+                        ("bar.back", "blue"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let now = Instant::now();
+        let mut task = ProgressTask::new(
+            TaskId(0),
+            Text::new("work"),
+            TaskOptions {
+                total: Some(u64::MAX),
+                completed: u64::MAX - 1,
+                ..TaskOptions::default()
+            },
+            now,
+        );
+        let column = BarColumn::new().bar_style(BarStyle::Ascii);
+        let render = |column: &BarColumn, task: &TaskSnapshot| {
+            let TableEntry::Renderable(child) = column.render_with_console(task, &console) else {
+                panic!("bar must remain responsive");
+            };
+            child
+                .render(&console, &console.options())
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect::<Vec<_>>()
+        };
+        let incomplete = render(&column, &task.snapshot_at(now));
+        assert_eq!(plain(&incomplete), "#######>\n");
+        assert_eq!(incomplete[0].style, Some(console.get_style("bar.complete")));
+        assert_eq!(incomplete[1].style, Some(console.get_style("bar.pulse")));
+        task.set_completed(u64::MAX, now + Duration::from_secs(1));
+        let finished = render(&column, &task.snapshot_at(now + Duration::from_secs(1)));
+        assert_eq!(plain(&finished), "########\n");
+        assert_eq!(finished[0].style, Some(console.get_style("bar.finished")));
+        task.set_counts(None, 0, now + Duration::from_secs(1));
+        let unknown = task.snapshot_at(now + Duration::from_secs(1));
+        let pulse = render(&column, &unknown);
+        assert!(pulse.iter().any(|segment| segment.text.contains('>')
+            && segment.style == Some(console.get_style("bar.pulse"))));
+        assert!(pulse.iter().any(|segment| segment.text.contains('-')
+            && segment.style == Some(console.get_style("bar.back"))));
+        let explicit = column
+            .completed_style(Style::new())
+            .pulse_style(Style::new())
+            .remaining_style(Style::new());
+        assert!(
+            render(&explicit, &unknown)
+                .iter()
+                .filter(|segment| segment.text != "\n")
+                .all(|segment| segment.style == Some(Style::new()))
+        );
+        task.set_counts(Some(0), 0, now + Duration::from_secs(1));
+        let empty = render(&explicit, &task.snapshot_at(now + Duration::from_secs(1)));
+        assert_eq!(plain(&empty), "########\n");
+        assert_eq!(empty[0].style, Some(Style::new()));
     }
 
     #[test]
@@ -839,7 +1283,10 @@ mod tests {
                 .map(Segment::into_owned)
                 .collect::<Vec<_>>()
         };
-        assert!(render(task.snapshot_at(now), 0).is_empty());
+        assert_eq!(
+            render(task.snapshot_at(now), 0),
+            Vec::<Segment<'static>>::new()
+        );
         assert_eq!(plain(&render(task.snapshot_at(now), 1)), ">\n");
         assert_eq!(plain(&render(task.snapshot_at(now), 8)), ">>------\n");
         let moved = now + Duration::from_millis(480);

@@ -591,7 +591,14 @@ They keep the percentage or a visible bar ahead of long descriptions and optiona
 transfer metrics. Styled Unicode descriptions and links survive cropping; tabs
 and newlines flatten to one row. Count advances saturate instead of overflowing,
 unrepresentable ETA estimates return `None`, and updating a completed bar below
-its total returns it to active progress.
+its total returns it to active progress. Count-based completion uses exact
+integers, even when adjacent large counts have the same floating-point representation.
+
+Through `Console`, bars and built-in progress columns resolve their `bar.*` and
+`progress.*` defaults from the active theme on every render. Explicit component
+style builders, including an empty `Style`, replace the corresponding defaults;
+styled descriptions retain their spans and hyperlinks. Standalone rendering
+retains its original palettes.
 
 ### Multiple Progress Tasks
 
@@ -626,6 +633,12 @@ columns use the same immutable task snapshot and share column widths across all
 visible tasks. Built-in columns include descriptions, bars, spinners,
 percentages, counts, elapsed/remaining time, file sizes, and transfer rates.
 
+Default rows reserve complete counts and percentages before allocating space to
+the description. If the counts cannot fit, they show a complete percentage;
+rows one to three cells wide use a small bar. Unknown totals show the complete
+count or a spinner when that count cannot fit. Narrow panels therefore keep
+useful status without cropping digits into a different count.
+
 ### Custom Columns and Tracking
 
 Use `with_columns` to choose a display, `set_field` for plain or styled task
@@ -658,6 +671,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `ProgressColumn::with_table_column` sets width, alignment, and wrapping. Implement
 `ProgressColumn` or pass a `Fn(&TaskSnapshot) -> Text` closure for custom cells.
+Custom columns can override `render_with_console` to use the active Console's
+theme; its default implementation calls the existing `render` method.
 Use `set_columns` to replace a running display's column configuration.
 Callbacks run outside the task and lifecycle locks, so a custom column may stop
 or restart its own display. Uncontended lifecycle calls finish synchronously.

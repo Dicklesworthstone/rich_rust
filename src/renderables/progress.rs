@@ -3,7 +3,6 @@
 //! This module provides progress bar components for displaying task progress
 //! in the terminal with various styles and features.
 
-use crate::cells;
 use crate::console::{Console, ConsoleOptions};
 use crate::filesize::{self, SizeUnit, binary, binary_speed, decimal, decimal_speed};
 use crate::live::{Live, LiveOptions};
@@ -26,6 +25,26 @@ pub use column::{
     SpinnerColumn, TaskFieldColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn,
 };
 pub use tracking::{ProgressIter, ProgressIterator, ProgressReader, ProgressWriter};
+
+/// Resolve semantic defaults only at rendering time. An explicitly supplied
+/// style, including an empty style, takes precedence over the active theme.
+fn progress_style(
+    explicit: Option<&Style>,
+    console: Option<&Console>,
+    name: &str,
+    standalone: &str,
+) -> Style {
+    explicit.cloned().unwrap_or_else(|| {
+        console.map_or_else(
+            || Style::parse(standalone).unwrap_or_default(),
+            |console| console.get_style(name),
+        )
+    })
+}
+
+fn progress_text(text: impl Into<String>, console: Option<&Console>, name: &str) -> Text {
+    Text::styled(text, progress_style(None, console, name, "none"))
+}
 
 /// Bar style variants for the progress bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,7 +108,7 @@ pub struct Spinner {
     /// Current frame index.
     frame_index: usize,
     /// Style for the spinner.
-    style: Style,
+    style: Option<Style>,
 }
 
 impl Default for Spinner {
@@ -105,7 +124,7 @@ impl Spinner {
         Self {
             frames: vec!["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
@@ -115,7 +134,7 @@ impl Spinner {
         Self {
             frames: vec!["⎺", "⎻", "⎼", "⎽", "⎼", "⎻"],
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
@@ -125,7 +144,7 @@ impl Spinner {
         Self {
             frames: vec!["|", "/", "-", "\\"],
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
@@ -135,7 +154,7 @@ impl Spinner {
         Self {
             frames: vec!["⠁", "⠂", "⠄", "⠂"],
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
@@ -145,7 +164,7 @@ impl Spinner {
         Self {
             frames: vec!["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"],
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
@@ -155,7 +174,7 @@ impl Spinner {
         Self {
             frames: vec!["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"],
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
@@ -167,7 +186,7 @@ impl Spinner {
                 "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚", "🕛",
             ],
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
@@ -177,14 +196,14 @@ impl Spinner {
         Self {
             frames,
             frame_index: 0,
-            style: Style::new(),
+            style: None,
         }
     }
 
     /// Set the spinner style.
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
-        self.style = style;
+        self.style = Some(style);
         self
     }
 
@@ -210,7 +229,10 @@ impl Spinner {
     /// Render the current spinner frame as a segment.
     #[must_use]
     pub fn render(&self) -> Segment<'static> {
-        Segment::new(self.current_frame(), Some(self.style.clone()))
+        Segment::new(
+            self.current_frame(),
+            Some(self.style.clone().unwrap_or_default()),
+        )
     }
 }
 
@@ -228,11 +250,11 @@ pub struct ProgressBar {
     /// Bar style.
     bar_style: BarStyle,
     /// Style for completed portion.
-    completed_style: Style,
+    completed_style: Option<Style>,
     /// Style for remaining portion.
-    remaining_style: Style,
+    remaining_style: Option<Style>,
     /// Style for the pulse character.
-    pulse_style: Style,
+    pulse_style: Option<Style>,
     /// Show percentage.
     show_percentage: bool,
     /// Show ETA.
@@ -271,9 +293,9 @@ impl Default for ProgressBar {
             current: 0,
             width: 40,
             bar_style: BarStyle::default(),
-            completed_style: Style::new().color_str("green").unwrap_or_default(),
-            remaining_style: Style::new().color_str("bright_black").unwrap_or_default(),
-            pulse_style: Style::new().color_str("cyan").unwrap_or_default(),
+            completed_style: None,
+            remaining_style: None,
+            pulse_style: None,
             show_percentage: true,
             show_eta: false,
             show_elapsed: false,
@@ -324,24 +346,24 @@ impl ProgressBar {
         self
     }
 
-    /// Set the completed portion style.
+    /// Set the completed portion style, overriding the active Console theme.
     #[must_use]
     pub fn completed_style(mut self, style: Style) -> Self {
-        self.completed_style = style;
+        self.completed_style = Some(style);
         self
     }
 
-    /// Set the remaining portion style.
+    /// Set the remaining portion style, overriding the active Console theme.
     #[must_use]
     pub fn remaining_style(mut self, style: Style) -> Self {
-        self.remaining_style = style;
+        self.remaining_style = Some(style);
         self
     }
 
-    /// Set the pulse character style.
+    /// Set the pulse character style, overriding the active Console theme.
     #[must_use]
     pub fn pulse_style(mut self, style: Style) -> Self {
-        self.pulse_style = style;
+        self.pulse_style = Some(style);
         self
     }
 
@@ -673,17 +695,43 @@ impl ProgressBar {
     /// Narrow rows keep a complete percentage or visible bar ahead of the
     /// description and optional metrics. Descriptions and finished messages
     /// occupy one row, with tabs expanded and line breaks replaced by spaces.
+    /// This direct method uses the standalone palette. Rendering through a
+    /// [`Console`] resolves the active `bar.*` and `progress.*` theme styles.
     #[must_use]
     pub fn render(&self, available_width: usize) -> Vec<Segment<'static>> {
+        self.render_with_theme(available_width, None)
+    }
+
+    fn render_with_theme(
+        &self,
+        available_width: usize,
+        console: Option<&Console>,
+    ) -> Vec<Segment<'static>> {
         if available_width == 0 {
             return Vec::new();
         }
+        let completed_style = progress_style(
+            self.completed_style.as_ref(),
+            console,
+            if self.is_finished {
+                "bar.finished"
+            } else {
+                "bar.complete"
+            },
+            "green",
+        );
+        let remaining_style = progress_style(
+            self.remaining_style.as_ref(),
+            console,
+            "bar.back",
+            "bright_black",
+        );
+        let pulse_style = progress_style(self.pulse_style.as_ref(), console, "bar.pulse", "cyan");
 
         // If finished and has a finished message, show that
         if self.is_finished
             && let Some(ref msg) = self.finished_message
         {
-            let style = Style::new().color_str("green").unwrap_or_default();
             let message = if available_width == 1 {
                 "✓".to_string()
             } else {
@@ -691,34 +739,55 @@ impl ProgressBar {
                 message.truncate(available_width - 2, OverflowMethod::Ellipsis, false);
                 format!("✓ {}", message.plain())
             };
-            return vec![Segment::new(message, Some(style)), Segment::line()];
+            return vec![
+                Segment::new(message, Some(completed_style)),
+                Segment::line(),
+            ];
         }
 
         let mut description = self.description.as_ref().map(Self::single_line_text);
+        if let Some(description) = &mut description {
+            description.set_style(
+                progress_style(None, console, "progress.description", "none")
+                    .combine(description.style()),
+            );
+        }
         let description_width = description
             .as_ref()
             .map_or(0, |text| text.cell_len().saturating_add(1));
 
         // Calculate bar width
-        let mut suffix_parts: Vec<String> = Vec::new();
+        let mut suffix_parts: Vec<Text> = Vec::new();
 
         if self.show_percentage {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let pct = (self.completed * 100.0) as u32;
-            suffix_parts.push(format!("{pct:3}%"));
+            suffix_parts.push(progress_text(
+                format!("{pct:3}%"),
+                console,
+                "progress.percentage",
+            ));
         }
 
         if self.show_elapsed
             && let Some(elapsed) = self.elapsed()
         {
-            suffix_parts.push(Self::format_duration(elapsed));
+            suffix_parts.push(progress_text(
+                Self::format_duration(elapsed),
+                console,
+                "progress.elapsed",
+            ));
         }
 
         if self.show_eta
             && !self.is_finished
             && let Some(eta) = self.eta()
         {
-            suffix_parts.push(format!("ETA {}", Self::format_duration(eta)));
+            suffix_parts.push(progress_text(
+                format!("ETA {}", Self::format_duration(eta)),
+                console,
+                "progress.remaining",
+            ));
         }
 
         if self.show_speed
@@ -727,9 +796,17 @@ impl ProgressBar {
             if speed >= 1.0 {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let speed_int = speed as u64;
-                suffix_parts.push(format!("{speed_int}/s"));
+                suffix_parts.push(progress_text(
+                    format!("{speed_int}/s"),
+                    console,
+                    "progress.data.speed",
+                ));
             } else {
-                suffix_parts.push(format!("{speed:.2}/s"));
+                suffix_parts.push(progress_text(
+                    format!("{speed:.2}/s"),
+                    console,
+                    "progress.data.speed",
+                ));
             }
         }
 
@@ -737,9 +814,13 @@ impl ProgressBar {
         if self.show_file_size {
             let current_size = self.format_file_size();
             if let Some(total_size) = self.format_total_size() {
-                suffix_parts.push(format!("{current_size}/{total_size}"));
+                suffix_parts.push(progress_text(
+                    format!("{current_size}/{total_size}"),
+                    console,
+                    "progress.download",
+                ));
             } else {
-                suffix_parts.push(current_size);
+                suffix_parts.push(progress_text(current_size, console, "progress.filesize"));
             }
         }
 
@@ -747,15 +828,15 @@ impl ProgressBar {
         if self.show_transfer_speed
             && let Some(speed_str) = self.format_transfer_speed()
         {
-            suffix_parts.push(speed_str);
+            suffix_parts.push(progress_text(speed_str, console, "progress.data.speed"));
         }
 
-        let mut suffix = if suffix_parts.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", suffix_parts.join(" "))
-        };
-        let suffix_width = cells::cell_len(&suffix);
+        let mut suffix = Text::new("");
+        if !suffix_parts.is_empty() {
+            suffix.append(" ");
+            suffix.append_text(&Text::new(" ").join(suffix_parts.iter()));
+        }
+        let suffix_width = suffix.cell_len();
 
         let mut show_brackets = self.show_brackets;
         let bracket_width = if show_brackets { 2 } else { 0 };
@@ -794,10 +875,7 @@ impl ProgressBar {
         // Completed portion
         if completed_width > 0 {
             let completed_chars = self.bar_style.completed_char().repeat(completed_width);
-            segments.push(Segment::new(
-                completed_chars,
-                Some(self.completed_style.clone()),
-            ));
+            segments.push(Segment::new(completed_chars, Some(completed_style)));
         }
 
         // Pulse character (at the edge)
@@ -808,27 +886,18 @@ impl ProgressBar {
         if show_pulse {
             // Replace first remaining char with pulse
             let remaining_after_pulse = remaining_width.saturating_sub(1);
-            segments.push(Segment::new(
-                self.bar_style.pulse_char(),
-                Some(self.pulse_style.clone()),
-            ));
+            segments.push(Segment::new(self.bar_style.pulse_char(), Some(pulse_style)));
 
             if remaining_after_pulse > 0 {
                 let remaining_chars = self
                     .bar_style
                     .remaining_char()
                     .repeat(remaining_after_pulse);
-                segments.push(Segment::new(
-                    remaining_chars,
-                    Some(self.remaining_style.clone()),
-                ));
+                segments.push(Segment::new(remaining_chars, Some(remaining_style)));
             }
         } else if remaining_width > 0 {
             let remaining_chars = self.bar_style.remaining_char().repeat(remaining_width);
-            segments.push(Segment::new(
-                remaining_chars,
-                Some(self.remaining_style.clone()),
-            ));
+            segments.push(Segment::new(remaining_chars, Some(remaining_style)));
         }
 
         if show_brackets {
@@ -837,7 +906,7 @@ impl ProgressBar {
 
         // Suffix (percentage, ETA, etc.)
         if !suffix.is_empty() {
-            segments.push(Segment::new(suffix, None));
+            segments.extend(suffix.render("").into_iter().map(Segment::into_owned));
         }
 
         segments.push(Segment::line());
@@ -850,21 +919,29 @@ impl ProgressBar {
         &self,
         width: usize,
         description: &mut Option<Text>,
-        suffix_parts: &[String],
-    ) -> (usize, bool, String) {
+        suffix_parts: &[Text],
+    ) -> (usize, bool, Text) {
         let mut status = if self.show_percentage {
-            suffix_parts.first().map_or_else(String::new, |percentage| {
-                let percentage = percentage.trim_start();
-                if cells::cell_len(percentage) <= width {
-                    percentage.to_string()
-                } else {
-                    String::new()
-                }
-            })
+            suffix_parts.first().map_or_else(
+                || Text::new(""),
+                |percentage| {
+                    let leading = percentage
+                        .plain()
+                        .chars()
+                        .take_while(|character| character.is_whitespace())
+                        .count();
+                    let percentage = percentage.slice(leading, percentage.len());
+                    if percentage.cell_len() <= width {
+                        percentage
+                    } else {
+                        Text::new("")
+                    }
+                },
+            )
         } else {
-            String::new()
+            Text::new("")
         };
-        let status_width = cells::cell_len(&status);
+        let status_width = status.cell_len();
         let bar_space = width
             .saturating_sub(status_width)
             .saturating_sub(usize::from(!status.is_empty()));
@@ -895,25 +972,28 @@ impl ProgressBar {
             .saturating_sub(usize::from(bar_reserve > 0));
 
         for part in suffix_parts.iter().skip(usize::from(self.show_percentage)) {
-            let candidate_width = cells::cell_len(&status)
+            let candidate_width = status
+                .cell_len()
                 .saturating_add(usize::from(!status.is_empty()))
-                .saturating_add(cells::cell_len(part));
+                .saturating_add(part.cell_len());
             if candidate_width <= suffix_budget {
                 if !status.is_empty() {
-                    status.push(' ');
+                    status.append(" ");
                 }
-                status.push_str(part);
+                status.append_text(part);
             }
         }
 
         let bar_width = width
             .saturating_sub(description_width)
-            .saturating_sub(cells::cell_len(&status))
+            .saturating_sub(status.cell_len())
             .saturating_sub(usize::from(!status.is_empty()))
             .saturating_sub(bracket_width)
             .min(self.width);
         if bar_width > 0 && !status.is_empty() {
-            status.insert(0, ' ');
+            let mut spaced = Text::new(" ");
+            spaced.append_text(&status);
+            status = spaced;
         }
         (bar_width, show_brackets, status)
     }
@@ -952,14 +1032,14 @@ impl ProgressBar {
 }
 
 impl Renderable for ProgressBar {
-    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         if options
             .height
             .is_some_and(|height| height.min(options.max_height) == 0)
         {
             return Vec::new();
         }
-        self.render(options.max_width).into_iter().collect()
+        self.render_with_theme(options.max_width, Some(console))
     }
 }
 
@@ -1070,8 +1150,17 @@ impl TaskSnapshot {
     pub fn percentage(&self) -> f64 {
         match self.total {
             None => 0.0,
-            Some(0) => 100.0,
-            Some(total) => (self.completed as f64 / total as f64 * 100.0).min(100.0),
+            Some(total) if self.completed >= total => 100.0,
+            Some(total) => (self.completed as f64 / total as f64 * 100.0)
+                .min(f64::from_bits(100.0_f64.to_bits() - 1)),
+        }
+    }
+
+    fn configure_bar(&self, bar: &mut ProgressBar) {
+        if self.total == Some(0) {
+            bar.finish();
+        } else {
+            bar.set_count_progress(self.completed, self.total);
         }
     }
 
@@ -1838,52 +1927,105 @@ struct ProgressDisplay {
 }
 
 impl ProgressDisplay {
-    fn render_row(task: &TaskSnapshot, width: usize) -> Vec<Segment<'static>> {
-        let description_lines = task.description.split_lines();
-        let mut description = Text::new(" ")
-            .join(description_lines.iter())
-            .expand_tabs(task.description.tab_size);
-        description.set_style(task.description.style().clone());
-        let status = task.total.map_or_else(
-            || task.completed.to_string(),
-            |total| format!("{}/{total} {:3.0}%", task.completed, task.percentage()),
-        );
-        let status_width = cells::cell_len(&status);
-        let description_width = description.cell_len().min(width / 3);
-        description.truncate(description_width, OverflowMethod::Ellipsis, false);
-        let mut row: Vec<_> = description
-            .render("")
-            .into_iter()
-            .map(Segment::into_owned)
-            .collect();
-        let description_width = description.cell_len();
-        if description_width > 0 {
-            row.push(Segment::new(" ", None));
+    fn render_row(
+        task: &TaskSnapshot,
+        width: usize,
+        console: Option<&Console>,
+    ) -> Vec<Segment<'static>> {
+        if width == 0 {
+            return Vec::new();
         }
-        let bar_width = width
-            .saturating_sub(description_width)
-            .saturating_sub(status_width)
-            .saturating_sub(2);
-        if task.total.is_some() && bar_width >= 3 {
+        let mut description = ProgressBar::single_line_text(&task.description);
+        description.set_style(
+            progress_style(None, console, "progress.description", "none")
+                .combine(task.description.style()),
+        );
+        let status = task.total.map_or_else(
+            || Text::new(task.completed.to_string()),
+            |total| {
+                let mut status = Text::new(format!("{}/{total} ", task.completed));
+                status.append_text(&progress_text(
+                    format!("{:3.0}%", task.percentage()),
+                    console,
+                    "progress.percentage",
+                ));
+                status
+            },
+        );
+        // A clipped count can misstate the denominator. Select a complete
+        // status before allowing the description to consume any cells.
+        let status = if status.cell_len() <= width {
+            status
+        } else if task.total.is_some() && width >= 4 {
+            progress_text(
+                format!("{:.0}%", task.percentage()),
+                console,
+                "progress.percentage",
+            )
+        } else {
+            Text::new("")
+        };
+        let status_width = status.cell_len();
+        let description_budget = if task.total.is_some() && status.is_empty() {
+            // One to three cells cannot always show a percentage. Use all of
+            // them for a determinate bar instead of a partial number.
+            0
+        } else {
+            width
+                .saturating_sub(status_width.max(1))
+                .saturating_sub(1)
+                .min(width / 3)
+        };
+        description.truncate(description_budget, OverflowMethod::Ellipsis, false);
+        let description_width = description.cell_len();
+        let mut row: Vec<_> = if description_width > 0 {
+            description
+                .render("")
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bar_width = if status.is_empty() {
+            width
+                .saturating_sub(description_width)
+                .saturating_sub(usize::from(description_width > 0))
+        } else {
+            width
+                .saturating_sub(description_width)
+                .saturating_sub(status_width)
+                .saturating_sub(2)
+        };
+        if task.total.is_some() && (bar_width >= 3 || status.is_empty()) {
+            if !row.is_empty() {
+                row.push(Segment::new(" ", None));
+            }
             let mut bar = ProgressBar::new()
                 .width(bar_width)
                 .show_brackets(false)
                 .show_percentage(false);
-            bar.set_progress(task.percentage() / 100.0);
-            let mut bar_segments = bar.render(bar_width);
+            task.configure_bar(&mut bar);
+            let mut bar_segments = bar.render_with_theme(bar_width, console);
             bar_segments.pop(); // The row supplies its own final newline.
             row.extend(bar_segments);
-            row.push(Segment::new(" ", None));
         } else if task.total.is_none() && bar_width > 0 {
+            if !row.is_empty() {
+                row.push(Segment::new(" ", None));
+            }
             let mut spinner =
-                Spinner::dots().style(Style::new().color_str("cyan").unwrap_or_default());
+                Spinner::dots().style(progress_style(None, console, "progress.spinner", "cyan"));
             let ticks = task.elapsed.unwrap_or_default().as_millis() / 80;
             spinner.frame_index =
                 usize::try_from(ticks % spinner.frames.len() as u128).unwrap_or(0);
             row.push(spinner.render());
-            row.push(Segment::new(" ", None));
         }
-        row.push(Segment::new(status, None));
+        if !status.is_empty() {
+            if !row.is_empty() {
+                row.push(Segment::new(" ", None));
+            }
+            row.extend(status.render("").into_iter().map(Segment::into_owned));
+        }
         let mut row = crate::segment::adjust_line_length(row, width, None, false);
         row.push(Segment::line());
         row
@@ -1905,7 +2047,9 @@ impl Renderable for ProgressDisplay {
             }
             for task in self.tasks.iter().filter(|task| task.visible) {
                 table.add_row_entries(crate::renderables::Row::from_entries(
-                    columns.iter().map(|column| column.render(task)),
+                    columns
+                        .iter()
+                        .map(|column| column.render_with_console(task, console)),
                 ));
             }
             Renderable::render(&table, console, options)
@@ -1916,7 +2060,7 @@ impl Renderable for ProgressDisplay {
             self.tasks
                 .iter()
                 .filter(|task| task.visible)
-                .flat_map(|task| Self::render_row(task, options.max_width))
+                .flat_map(|task| Self::render_row(task, options.max_width, Some(console)))
                 .collect::<Vec<_>>()
         };
         // A custom column can return multiline content or enforce a minimum
@@ -1991,7 +2135,7 @@ pub struct FileSizeColumn {
     size: u64,
     unit: SizeUnit,
     precision: usize,
-    style: Style,
+    style: Option<Style>,
 }
 
 impl FileSizeColumn {
@@ -2001,7 +2145,7 @@ impl FileSizeColumn {
             size,
             unit: SizeUnit::Decimal,
             precision: 1,
-            style: Style::new().color_str("green").unwrap_or_default(),
+            style: None,
         }
     }
 
@@ -2019,7 +2163,7 @@ impl FileSizeColumn {
 
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
-        self.style = style;
+        self.style = Some(style);
         self
     }
 
@@ -2039,7 +2183,15 @@ impl FileSizeColumn {
 
     #[must_use]
     pub fn render(&self) -> Vec<Segment<'static>> {
-        vec![Segment::new(self.render_plain(), Some(self.style.clone()))]
+        vec![Segment::new(
+            self.render_plain(),
+            Some(progress_style(
+                self.style.as_ref(),
+                None,
+                "progress.filesize",
+                "green",
+            )),
+        )]
     }
 }
 
@@ -2106,23 +2258,22 @@ pub struct DownloadColumn {
     total: u64,
     unit: SizeUnit,
     precision: usize,
-    current_style: Style,
+    current_style: Option<Style>,
     separator_style: Style,
-    total_style: Style,
+    total_style: Option<Style>,
 }
 
 impl DownloadColumn {
     #[must_use]
     pub fn new(current: u64, total: u64) -> Self {
-        let green_style = Style::new().color_str("green").unwrap_or_default();
         Self {
             current,
             total,
             unit: SizeUnit::Decimal,
             precision: 1,
-            current_style: green_style.clone(),
+            current_style: None,
             separator_style: Style::new(),
-            total_style: green_style,
+            total_style: None,
         }
     }
 
@@ -2140,13 +2291,13 @@ impl DownloadColumn {
 
     #[must_use]
     pub fn current_style(mut self, style: Style) -> Self {
-        self.current_style = style;
+        self.current_style = Some(style);
         self
     }
 
     #[must_use]
     pub fn total_style(mut self, style: Style) -> Self {
-        self.total_style = style;
+        self.total_style = Some(style);
         self
     }
 
@@ -2194,9 +2345,25 @@ impl DownloadColumn {
     fn render_with_total(&self, total: Option<u64>) -> Vec<Segment<'static>> {
         let (current, total) = self.render_parts(total);
         vec![
-            Segment::new(current, Some(self.current_style.clone())),
+            Segment::new(
+                current,
+                Some(progress_style(
+                    self.current_style.as_ref(),
+                    None,
+                    "progress.download",
+                    "green",
+                )),
+            ),
             Segment::new("/", Some(self.separator_style.clone())),
-            Segment::new(total, Some(self.total_style.clone())),
+            Segment::new(
+                total,
+                Some(progress_style(
+                    self.total_style.as_ref(),
+                    None,
+                    "progress.download",
+                    "green",
+                )),
+            ),
         ]
     }
 }
@@ -2213,7 +2380,7 @@ pub struct TransferSpeedColumn {
     speed: f64,
     unit: SizeUnit,
     precision: usize,
-    style: Style,
+    style: Option<Style>,
 }
 
 impl TransferSpeedColumn {
@@ -2223,7 +2390,7 @@ impl TransferSpeedColumn {
             speed,
             unit: SizeUnit::Decimal,
             precision: 1,
-            style: Style::new().color_str("red").unwrap_or_default(),
+            style: None,
         }
     }
 
@@ -2249,7 +2416,7 @@ impl TransferSpeedColumn {
 
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
-        self.style = style;
+        self.style = Some(style);
         self
     }
 
@@ -2277,7 +2444,15 @@ impl TransferSpeedColumn {
 
     #[must_use]
     pub fn render(&self) -> Vec<Segment<'static>> {
-        vec![Segment::new(self.render_plain(), Some(self.style.clone()))]
+        vec![Segment::new(
+            self.render_plain(),
+            Some(progress_style(
+                self.style.as_ref(),
+                None,
+                "progress.data.speed",
+                "red",
+            )),
+        )]
     }
 }
 
@@ -2290,7 +2465,9 @@ impl Default for TransferSpeedColumn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cells;
     use crate::style::Attributes;
+    use crate::theme::Theme;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Clone, Default)]
@@ -2681,6 +2858,210 @@ mod tests {
     }
 
     #[test]
+    fn progress_bar_resolves_active_themes_and_retains_standalone_styles() {
+        let console = Console::builder()
+            .width(50)
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("bar.complete", "bold red"),
+                        ("bar.back", "dim blue"),
+                        ("bar.pulse", "underline yellow"),
+                        ("bar.finished", "italic magenta"),
+                        ("progress.description", "bold cyan"),
+                        ("progress.percentage", "underline white"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let mut label = Text::styled(
+            "work",
+            Style::parse("italic link https://example.org/job").unwrap(),
+        );
+        label.stylize(0, 1, Style::parse("not bold green").unwrap());
+        let mut bar = ProgressBar::with_total(100)
+            .description(label.clone())
+            .width(8)
+            .show_brackets(false)
+            .show_eta(false);
+        bar.update(50);
+        let assert_style = |segments: &[Segment<'_>], text: &str, style: &str| {
+            assert!(
+                segments.iter().any(|segment| segment.text == text
+                    && segment.style == Some(Style::parse(style).unwrap())),
+                "missing {text:?} / {style}: {segments:?}"
+            );
+        };
+        let standalone = bar.render(50);
+        let themed = Renderable::render(&bar, &console, &console.options());
+        assert_style(&standalone, "████", "green");
+        assert_style(&themed, "████", "bold red");
+        assert_style(&themed, "░░░", "dim blue");
+        assert_style(&themed, "▓", "underline yellow");
+        assert_style(
+            &themed,
+            "w",
+            "not bold italic green link https://example.org/job",
+        );
+        for text in ["ork", " "] {
+            assert_style(
+                &themed,
+                text,
+                "bold italic cyan link https://example.org/job",
+            );
+        }
+        assert_style(&themed, " 50%", "underline white");
+        assert_eq!(bar.description.as_ref(), Some(&label));
+        {
+            let _guard = console.use_theme(
+                Theme::from_style_definitions([("bar.complete", "blue")], true).unwrap(),
+                true,
+            );
+            assert_style(
+                &Renderable::render(&bar, &console, &console.options()),
+                "████",
+                "blue",
+            );
+        }
+        assert_style(
+            &Renderable::render(&bar, &console, &console.options()),
+            "████",
+            "bold red",
+        );
+        bar.finish();
+        assert_style(
+            &Renderable::render(&bar, &console, &console.options()),
+            "████████",
+            "italic magenta",
+        );
+        bar.finished_message = Some("Complete".to_string());
+        assert_style(
+            &Renderable::render(&bar, &console, &console.options()),
+            "✓ Complete",
+            "italic magenta",
+        );
+        assert_style(&bar.render(50), "✓ Complete", "green");
+        let explicit = bar.completed_style(Style::new());
+        let segments = Renderable::render(&explicit, &console, &console.options());
+        assert_eq!(segments[0].text, "✓ Complete");
+        assert_eq!(
+            segments[0].style,
+            Some(Style::new()),
+            "an explicitly empty style must suppress the theme default",
+        );
+    }
+
+    #[test]
+    fn themed_progress_metrics_keep_styles_when_compact_layout_selects_fields() {
+        let console = Console::builder()
+            .width(120)
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("progress.percentage", "red"),
+                        ("progress.elapsed", "blue"),
+                        ("progress.remaining", "green"),
+                        ("progress.data.speed", "magenta"),
+                        ("progress.download", "yellow"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let mut bar = ProgressBar::with_total(100)
+            .show_elapsed(true)
+            .show_speed(true)
+            .show_file_size(true)
+            .total_bytes(1_000)
+            .width(12);
+        bar.start_time = Some(Instant::now().checked_sub(Duration::from_secs(2)).unwrap());
+        bar.update(25);
+        for (role, expected) in [
+            ("progress.percentage", "%"),
+            ("progress.elapsed", "s"),
+            ("progress.remaining", "ETA"),
+            ("progress.data.speed", "/s"),
+            ("progress.download", "bytes"),
+        ] {
+            assert!(
+                Renderable::render(&bar, &console, &console.options())
+                    .iter()
+                    .any(|segment| segment.text.contains(expected)
+                        && segment.style.as_ref() == Some(&console.get_style(role))),
+                "missing semantic field {role}"
+            );
+        }
+        for width in [1, 2, 3, 4, 8, 12, 20, 30] {
+            let themed = Renderable::render(&bar, &console, &console.options().update_width(width));
+            let plain: String = themed.iter().map(|segment| segment.text.as_ref()).collect();
+            assert!(cells::cell_len(plain.trim_end_matches('\n')) <= width);
+            assert_eq!(plain, bar.render_plain(width));
+            if let Some(percentage) = themed.iter().find(|segment| segment.text.contains('%')) {
+                assert_eq!(
+                    percentage.style,
+                    Some(console.get_style("progress.percentage"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_progress_rows_use_the_rendering_console_and_exact_completion() {
+        let owner = Console::builder().force_terminal(false).build().shared();
+        let progress = Progress::new(owner);
+        let label = Text::styled(
+            "work",
+            Style::new().italic().link("https://example.org/work"),
+        );
+        let id = progress.add_task(label, Some(10));
+        progress.update(id, 5).unwrap();
+        progress.add_task("waiting", None);
+        let console = Console::builder()
+            .width(50)
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("progress.description", "bold cyan"),
+                        ("progress.percentage", "red"),
+                        ("progress.spinner", "underline blue"),
+                        ("bar.complete", "green"),
+                        ("bar.finished", "magenta"),
+                    ],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let segments = Renderable::render(&progress, &console, &console.options());
+        assert!(segments.iter().any(|segment| segment.text == "work"
+            && segment.style
+                == Some(Style::parse("bold italic cyan link https://example.org/work").unwrap())));
+        assert!(segments.iter().any(|segment| segment.text.contains('%')
+            && segment.style == Some(console.get_style("progress.percentage"))));
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment.style == Some(console.get_style("progress.spinner")))
+        );
+        progress.set_total(id, Some(u64::MAX)).unwrap();
+        progress.update(id, u64::MAX - 1).unwrap();
+        let snapshot = progress.task(id).unwrap();
+        assert!(!snapshot.finished);
+        assert!(snapshot.percentage() < 100.0);
+        let mut bar = ProgressBar::new();
+        snapshot.configure_bar(&mut bar);
+        assert!(!bar.is_finished());
+        assert!(bar.progress() < 1.0);
+        progress.advance(id, 1).unwrap();
+        progress.task(id).unwrap().configure_bar(&mut bar);
+        assert!(bar.is_finished());
+        assert_eq!(bar.progress(), 1.0);
+    }
+
+    #[test]
     fn test_progress_task_pauses_resumes_and_freezes_completion() {
         let start = Instant::now();
         let mut task = task_at(start, Some(100));
@@ -2952,11 +3333,11 @@ mod tests {
         task.description.stylize(0, 2, Style::new().underline());
         let early = task.snapshot_at(now);
         let late = task.snapshot_at(now + Duration::from_millis(160));
-        let first: String = ProgressDisplay::render_row(&early, 40)
+        let first: String = ProgressDisplay::render_row(&early, 40, None)
             .iter()
             .map(|segment| segment.text.as_ref())
             .collect();
-        let next: String = ProgressDisplay::render_row(&late, 40)
+        let next: String = ProgressDisplay::render_row(&late, 40, None)
             .iter()
             .map(|segment| segment.text.as_ref())
             .collect();
@@ -2967,7 +3348,7 @@ mod tests {
         task.paused = true;
         task.reconcile_clock(now + Duration::from_millis(160));
         let paused = task.snapshot_at(now + Duration::from_secs(50));
-        let paused_line: String = ProgressDisplay::render_row(&paused, 40)
+        let paused_line: String = ProgressDisplay::render_row(&paused, 40, None)
             .iter()
             .map(|segment| segment.text.as_ref())
             .collect();
@@ -2976,7 +3357,7 @@ mod tests {
             "pausing must freeze the current spinner frame"
         );
         for width in 1..=45 {
-            let segments = ProgressDisplay::render_row(&late, width);
+            let segments = ProgressDisplay::render_row(&late, width, None);
             let plain: String = segments
                 .iter()
                 .map(|segment| segment.text.as_ref())
@@ -2988,7 +3369,7 @@ mod tests {
             );
         }
         assert!(
-            ProgressDisplay::render_row(&late, 40)
+            ProgressDisplay::render_row(&late, 40, None)
                 .iter()
                 .any(|segment| {
                     segment.text.contains('下')

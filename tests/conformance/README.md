@@ -98,6 +98,18 @@ Progress regressions in `src/renderables/progress/column.rs` exercise frozen
 snapshots, unlocked callbacks, styled fields, and shared column allocations;
 `tests/e2e_live.rs` covers custom-column reconfiguration and final pipe output.
 Other Progress tests cover clock behavior and concurrent updates.
+
+Semantic-style regressions in `src/renderables/progress.rs` and `column.rs`
+specify active and scoped Console themes, explicit empty style overrides,
+standalone palettes, metadata retention, the custom `render_with_console` hook,
+unlocked callbacks, and exact integer completion for task bars.
+
+The 17 public API cases in `tests/progress_bar_viewport.rs` cover standalone
+viewport/numeric behavior and shared rows that retain complete counts or use a
+percentage, tiny bar, or unknown-total spinner. They also check wide-format
+stability, semantic styles, Unicode descriptions and links, and narrow Panels.
+These Rust regressions do not alter Python fixture expectations.
+
 `src/renderables/progress/tracking.rs` exercises consumed items, short transfers,
 buffered/vectored I/O, seeks, errors, interruptions, task removal, counter overflow,
 and concurrent accounting. Tracking counts consumed items or transferred bytes,

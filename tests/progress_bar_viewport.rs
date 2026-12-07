@@ -1,10 +1,12 @@
-//! Standalone progress bars must stay useful inside allocated terminal cells.
+//! Progress displays must stay useful inside allocated terminal cells.
 
 use std::time::{Duration, Instant};
 
 use rich_rust::cells::cell_len;
+use rich_rust::renderables::progress::Progress;
 use rich_rust::renderables::{BarStyle, Panel, ProgressBar, Renderable};
 use rich_rust::style::Attributes;
+use rich_rust::theme::Theme;
 use rich_rust::{Console, Segment, Style, Text};
 
 fn console(width: usize) -> Console {
@@ -80,6 +82,206 @@ fn a_narrow_panel_retains_the_progress_status() {
     assert!(
         output.contains("50%"),
         "status lost inside panel: {output:?}"
+    );
+    assert_eq!(output.lines().count(), 3);
+    assert!(output.lines().all(|line| cell_len(line) <= 12));
+}
+
+#[test]
+fn shared_progress_reserves_whole_counts_before_the_description() {
+    let console = console(80).shared();
+    for (completed, total, percentage) in [
+        (0, 100, "0%"),
+        (50, 100, "50%"),
+        (100, 100, "100%"),
+        (u64::MAX / 2, u64::MAX, "50%"),
+    ] {
+        let progress = Progress::new(console.clone());
+        let task = progress.add_task("Download", Some(total));
+        progress.update(task, completed).unwrap();
+        let full_status = format!("{completed}/{total} {percentage:>4}");
+
+        for width in 4..=60 {
+            let options = console.options().update_width(width);
+            let output = plain(&Renderable::render(&progress, &console, &options));
+            assert_single_bounded_row(&output, width);
+            let expected = if full_status.len() <= width {
+                full_status.as_str()
+            } else {
+                assert!(!output.contains('/'), "partial count: {output:?}");
+                percentage
+            };
+            assert!(
+                output.trim_end_matches('\n').ends_with(expected),
+                "status lost at width={width}: {output:?}; expected {expected:?}"
+            );
+        }
+
+        if completed == 50 {
+            let options = console.options().update_width(40);
+            assert_eq!(
+                plain(&Renderable::render(&progress, &console, &options)),
+                format!("Download {}▓{} 50/100  50%\n", "█".repeat(9), "░".repeat(9)),
+                "the existing wide layout should remain unchanged"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_progress_tiny_bars_keep_their_semantic_styles() {
+    let console = console(80).shared();
+    console.push_theme(
+        Theme::from_style_definitions(
+            [
+                ("bar.complete", "bold green"),
+                ("bar.finished", "magenta"),
+                ("bar.back", "dim red"),
+                ("bar.pulse", "cyan"),
+            ],
+            true,
+        )
+        .unwrap(),
+        true,
+    );
+    let progress = Progress::new(console.clone());
+    let task = progress.add_task("Download a long file", Some(100));
+    assert!(Renderable::render(&progress, &console, &console.options().update_width(0)).is_empty());
+
+    for (completed, expected) in [
+        (0, ["░\n", "░░\n", "░░░\n"]),
+        (50, ["▓\n", "█▓\n", "█▓░\n"]),
+        (100, ["█\n", "██\n", "███\n"]),
+    ] {
+        progress.update(task, completed).unwrap();
+        for (width, expected) in (1..=3).zip(expected) {
+            let options = console.options().update_width(width);
+            let segments = Renderable::render(&progress, &console, &options);
+            assert_eq!(plain(&segments), expected);
+            for segment in segments {
+                let role = if segment.text.contains('█') {
+                    if completed == 100 {
+                        "bar.finished"
+                    } else {
+                        "bar.complete"
+                    }
+                } else if segment.text.contains('▓') {
+                    "bar.pulse"
+                } else if segment.text.contains('░') {
+                    "bar.back"
+                } else {
+                    continue;
+                };
+                assert_eq!(segment.style, Some(console.get_style(role)));
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_progress_replaces_oversized_unknown_counts_with_a_spinner() {
+    let console = console(80).shared();
+    console.push_theme(
+        Theme::from_style_definitions([("progress.spinner", "underline blue")], true).unwrap(),
+        true,
+    );
+    let progress = Progress::new(console.clone());
+    let task = progress.add_task("Waiting for a stream", None);
+    progress.update(task, u64::MAX).unwrap();
+    let count = u64::MAX.to_string();
+
+    for width in 1..=30 {
+        let options = console.options().update_width(width);
+        let segments = Renderable::render(&progress, &console, &options);
+        let output = plain(&segments);
+        assert_single_bounded_row(&output, width);
+        if width < count.len() {
+            assert!(
+                !output.chars().any(|character| character.is_ascii_digit()),
+                "partial count: {output:?}"
+            );
+            assert!(
+                segments.iter().any(|segment| {
+                    segment.style == Some(console.get_style("progress.spinner"))
+                        && segment
+                            .text
+                            .chars()
+                            .any(|character| matches!(character, '\u{2800}'..='\u{28ff}'))
+                }),
+                "spinner missing at width={width}: {output:?}"
+            );
+        } else {
+            assert!(output.trim_end_matches('\n').ends_with(&count));
+        }
+    }
+}
+
+#[test]
+fn shared_progress_clipped_descriptions_keep_unicode_styles_and_links() {
+    let console = console(80).shared();
+    console.push_theme(
+        Theme::from_style_definitions(
+            [
+                ("progress.description", "italic blue"),
+                ("progress.percentage", "underline magenta"),
+            ],
+            true,
+        )
+        .unwrap(),
+        true,
+    );
+    let link = "https://example.com/download";
+    let base_style = Style::new().bold().color_str("red").unwrap().link(link);
+    let mut description = Text::styled(
+        "界e\u{301}\ttransfer\r\nsecond line\rlast line",
+        base_style.clone(),
+    );
+    description.stylize(0, 1, Style::new().underline());
+    let progress = Progress::new(console.clone());
+    let task = progress.add_task(description, Some(100));
+    progress.update(task, 50).unwrap();
+
+    for width in 4..=80 {
+        let options = console.options().update_width(width);
+        let segments = Renderable::render(&progress, &console, &options);
+        let output = plain(&segments);
+        assert_single_bounded_row(&output, width);
+        assert!(!output.contains('\r'));
+        assert!(output.contains("50%"));
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains('%')
+                && segment.style == Some(console.get_style("progress.percentage"))
+        }));
+    }
+    let options = console.options().update_width(32);
+    let segments = Renderable::render(&progress, &console, &options);
+    assert!(segments.iter().any(|segment| {
+        segment.text.contains('界')
+            && segment.style.as_ref().is_some_and(|style| {
+                style
+                    .attributes
+                    .contains(Attributes::BOLD | Attributes::ITALIC | Attributes::UNDERLINE)
+                    && style.color == base_style.color
+                    && style.link.as_deref() == Some(link)
+            })
+    }));
+}
+
+#[test]
+fn shared_progress_inside_a_narrow_panel_retains_complete_percentage() {
+    let console = console(12).shared();
+    let progress = Progress::new(console.clone());
+    let task = progress.add_task("Downloading 界界 a long file", Some(100));
+    progress.update(task, 50).unwrap();
+    let panel = Panel::default().with_renderable(progress);
+    let output = console.export_renderable_text(&panel);
+    assert!(
+        output.contains("50%"),
+        "status lost inside panel: {output:?}"
+    );
+    assert!(
+        !output.contains('/'),
+        "partial count inside panel: {output:?}"
     );
     assert_eq!(output.lines().count(), 3);
     assert!(output.lines().all(|line| cell_len(line) <= 12));
