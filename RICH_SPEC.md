@@ -1316,14 +1316,21 @@ refresh uses the shape of the frame actually written to the Console's writer.
 
 `Console::try_print`, `try_print_with_options`, `try_print_text`,
 `try_print_segments`, `try_print_renderable`, `try_print_items`,
-`try_print_items_with_options`, `try_print_cast`, and
-`try_print_cast_with_options` return `io::Result<()>` for the Console's own
+`try_print_items_with_options`, `try_print_cast`, `try_print_cast_with_options`,
+`try_print_exception`, and `try_print_error` return `io::Result<()>` for the Console's own
 destination. They use the same formatting and physical-output path as the
 infallible convenience methods, which delegate to them. Writer and flush failures
 propagate after the existing hook, recording and Live handling. Scoped captures
 return success after accepting segments without touching the physical writer;
 batched prints return success after buffering, while the outermost `batch`
 reports delivery failure. These methods do not change explicit-writer routing.
+
+Error reports preserve the normal literal-text and source-chain behavior,
+including borrowed error values. A failed print is not automatically replayed
+by a later call, even if a writer accepted a prefix before failing. Renderable
+printing and plain-text export accept unsized `Renderable` implementations,
+including trait objects. Printing moves owned rendered segments into the output
+pipeline and makes borrowed segments owned once, without rerendering the child.
 
 `Pager::show` and `Pager::page` preserve a standard-stream console's destination
 when launching the external pager. A stderr console duplicates that output handle

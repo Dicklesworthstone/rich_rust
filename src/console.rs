@@ -1430,17 +1430,21 @@ impl Console {
         self.write_rendered_segments_to(writer, owned)
     }
 
-    /// Print any object implementing the Renderable trait.
-    pub fn print_renderable(&self, renderable: &impl Renderable) {
+    /// Print any object implementing the Renderable trait, including trait objects.
+    pub fn print_renderable(&self, renderable: &(impl Renderable + ?Sized)) {
         let _ = self.try_print_renderable(renderable);
     }
 
     /// Fallible [`Self::print_renderable`] using this console's destination.
     /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
-    pub fn try_print_renderable(&self, renderable: &impl Renderable) -> io::Result<()> {
+    pub fn try_print_renderable(&self, renderable: &(impl Renderable + ?Sized)) -> io::Result<()> {
         let options = self.options();
-        let segments = renderable.render(self, &options);
-        self.try_print_segments(&segments)
+        let segments = renderable
+            .render(self, &options)
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect();
+        self.write_rendered_segments(segments)
     }
 
     fn render_rich_cast_segments(
@@ -1501,7 +1505,13 @@ impl Console {
     ///
     /// This is a convenience wrapper mirroring Python Rich's `Console.print_exception`.
     pub fn print_exception(&self, traceback: &crate::renderables::Traceback) {
-        self.print_renderable(traceback);
+        let _ = self.try_print_exception(traceback);
+    }
+
+    /// Fallible [`Self::print_exception`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_exception(&self, traceback: &crate::renderables::Traceback) -> io::Result<()> {
+        self.try_print_renderable(traceback)
     }
 
     /// Print a Rust error and its source chain without capturing an unrelated stack.
@@ -1509,7 +1519,13 @@ impl Console {
     /// Use `Traceback::from_error` when an owned report or an explicit type label
     /// is needed. Errors and causes are rendered as literal text.
     pub fn print_error(&self, error: &dyn std::error::Error) {
-        self.print_exception(&crate::renderables::Traceback::from_error(error));
+        let _ = self.try_print_error(error);
+    }
+
+    /// Fallible [`Self::print_error`] using this console's destination.
+    /// See [`Self::try_print`] for capture, batch, and partial-write behavior.
+    pub fn try_print_error(&self, error: &dyn std::error::Error) -> io::Result<()> {
+        self.try_print_exception(&crate::renderables::Traceback::from_error(error))
     }
 
     /// Print with custom options.
@@ -1554,9 +1570,9 @@ impl Console {
         Self::segments_to_plain(&segments)
     }
 
-    /// Export a renderable to plain text (no ANSI).
+    /// Export a renderable to plain text (no ANSI), including trait objects.
     #[must_use]
-    pub fn export_renderable_text(&self, renderable: &impl Renderable) -> String {
+    pub fn export_renderable_text(&self, renderable: &(impl Renderable + ?Sized)) -> String {
         let options = self.options();
         let segments = renderable.render(self, &options);
         Self::segments_to_plain(&segments)

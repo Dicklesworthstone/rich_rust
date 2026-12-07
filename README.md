@@ -1268,11 +1268,18 @@ fn report(console: &Console) -> std::io::Result<()> {
 ```
 
 The same fallible path is available for renderables, segments, mixed print
-items, and rich casts, including the existing per-call options. Ordinary
+items, rich casts, tracebacks, and Rust error reports, including the existing
+per-call options. `try_print_error(&error)` formats the error and its source
+chain; `try_print_exception(&traceback)` prints an existing report. Ordinary
 `print` methods retain their convenience behavior. A scoped capture accepts
 output without writing it; a batch reports delivery errors when the outermost
 `batch` call writes the complete report. The `*_to` methods remain useful for
 writing to an independently supplied destination.
+
+`print_renderable`, `try_print_renderable`, and `export_renderable_text` also
+accept unsized values such as `str` and `dyn Renderable` directly. Each call
+renders the child once and preserves its styled output through the Console
+pipeline.
 
 ### Printing a report as a batch
 
@@ -1635,6 +1642,10 @@ use rich_rust::Console;
 let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "settings.toml");
 Console::new().print_error(&error);
 ```
+
+Use `try_print_error` or `try_print_exception` when the caller needs to handle
+writer or flush failures while reporting a diagnostic. They share the same
+capture, batch, recording, and active Live behavior as other fallible prints.
 
 `Traceback::from_error(&error)` creates an owned report that can outlive the error.
 Use `.exception_type("ConfigError")` to supply a known application type name, or

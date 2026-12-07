@@ -314,6 +314,76 @@ fn fallible_console_prints_return_live_destination_write_and_flush_errors() {
 }
 
 #[test]
+fn fallible_error_reports_refresh_live_once_and_recover_without_replay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for explicit in [false, true] {
+        for fail_flush in [false, true] {
+            let buffer = SharedBuffer::new();
+            let failure = Arc::new(Mutex::new(None));
+            let console = failing_live_console(&buffer, &failure);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let factory_calls = Arc::clone(&calls);
+            let live = Live::with_options(console.clone(), lifecycle_options()).get_renderable(
+                move || {
+                    factory_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::new(Text::new("LIVE FRAME"))
+                },
+            );
+            live.start(true).unwrap();
+            let initial_calls = calls.load(Ordering::SeqCst);
+            let diagnostic = std::io::Error::other("failed diagnostic");
+            let report = Traceback::from_error(&diagnostic).exception_type("ReportError");
+            let print = |c: &Console| {
+                if explicit {
+                    c.try_print_exception(&report)
+                } else {
+                    c.try_print_error(&diagnostic)
+                }
+            };
+            let expected = if explicit {
+                "ReportError: failed diagnostic\n"
+            } else {
+                "Error: failed diagnostic\n"
+            };
+            *failure.lock().unwrap() = Some(if fail_flush {
+                LiveWriteFailure::Flush
+            } else {
+                LiveWriteFailure::Text("failed diagnostic")
+            });
+            let physical = buffer.contents();
+            let captured = console.capture(|c| print(c).unwrap());
+            assert_eq!(AnsiParser::strip_ansi(&captured), expected);
+            assert_eq!(buffer.contents(), physical);
+            assert_eq!(calls.load(Ordering::SeqCst), initial_calls);
+            assert!(failure.lock().unwrap().is_some());
+
+            console.begin_capture();
+            assert_eq!(
+                print(&console).unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 1);
+            assert!(failure.lock().unwrap().is_none());
+            buffer.clear();
+            console
+                .try_print_error(&std::io::Error::other("recovered diagnostic"))
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), initial_calls + 2);
+            let recovered = AnsiParser::strip_ansi(&buffer.contents());
+            assert_eq!(recovered.matches("recovered diagnostic").count(), 1);
+            assert!(!recovered.contains("failed diagnostic"));
+            assert_eq!(
+                plain_segments(&console.end_capture()),
+                format!("{expected}LIVE FRAMEError: recovered diagnostic\nLIVE FRAME")
+            );
+            live.stop().unwrap();
+            assert!(buffer.contents().contains("\x1b[?25h"));
+        }
+    }
+}
+
+#[test]
 fn explicit_writers_keep_live_frames_and_factories_on_the_console() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

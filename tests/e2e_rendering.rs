@@ -1010,3 +1010,293 @@ fn e2e_panic_hook_handles_concurrent_threads() {
     }
     assert_eq!(stderr.matches("Traceback").count(), 4);
 }
+
+mod fallible_reports {
+    use std::error::Error;
+    use std::fmt;
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rich_rust::color::ColorSystem;
+    use rich_rust::console::{Console, ConsoleOptions};
+    use rich_rust::renderables::{Renderable, Traceback};
+    use rich_rust::segment::Segment;
+    use rich_rust::style::Style;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DeliveryFailure(&'static str);
+
+    impl fmt::Display for DeliveryFailure {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(self.0)
+        }
+    }
+
+    impl Error for DeliveryFailure {}
+
+    #[derive(Default)]
+    struct OutputState {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+        fail_after: Option<usize>,
+        fail_flush: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<OutputState>>);
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut state = self.0.lock().unwrap();
+            state.writes += 1;
+            let remaining = state
+                .fail_after
+                .map_or(bytes.len(), |limit| limit.saturating_sub(state.bytes.len()));
+            let length = bytes.len().min(remaining).min(3);
+            if length == 0 && !bytes.is_empty() {
+                state.fail_after = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    DeliveryFailure("write"),
+                ));
+            }
+            state.bytes.extend_from_slice(&bytes[..length]);
+            Ok(length)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.flushes += 1;
+            if std::mem::take(&mut state.fail_flush) {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    DeliveryFailure("flush"),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn console(output: &Output) -> Console {
+        Console::builder()
+            .width(80)
+            .force_terminal(false)
+            .no_color()
+            .highlight(false)
+            .record(true)
+            .file(Box::new(output.clone()))
+            .build()
+    }
+
+    type PrintReport = fn(&Console) -> io::Result<()>;
+
+    const REPORTS: [(PrintReport, &str); 2] = [
+        (
+            |c| c.try_print_error(&io::Error::other("failed [literal]")),
+            "Error: failed [literal]\n",
+        ),
+        (
+            |c| {
+                c.try_print_exception(
+                    &Traceback::from_error(&io::Error::other("failed [literal]"))
+                        .exception_type("ReportError"),
+                )
+            },
+            "ReportError: failed [literal]\n",
+        ),
+    ];
+
+    #[test]
+    fn error_reports_propagate_destination_errors_without_replaying_output() {
+        for (print, expected) in REPORTS {
+            for failure in [
+                None,
+                Some(io::ErrorKind::BrokenPipe),
+                Some(io::ErrorKind::PermissionDenied),
+            ] {
+                let output = Output::default();
+                {
+                    let mut state = output.0.lock().unwrap();
+                    state.fail_after = (failure == Some(io::ErrorKind::BrokenPipe)).then_some(4);
+                    state.fail_flush = failure == Some(io::ErrorKind::PermissionDenied);
+                }
+                let console = console(&output);
+                match failure {
+                    None => print(&console).unwrap(),
+                    Some(kind) => {
+                        let error = print(&console).unwrap_err();
+                        assert_eq!(error.kind(), kind);
+                        assert_eq!(
+                            error
+                                .get_ref()
+                                .and_then(|inner| inner.downcast_ref::<DeliveryFailure>()),
+                            Some(&DeliveryFailure(if kind == io::ErrorKind::BrokenPipe {
+                                "write"
+                            } else {
+                                "flush"
+                            }))
+                        );
+                    }
+                }
+                assert_eq!(console.export_recorded_text(true, false), expected);
+                let delivered = if failure == Some(io::ErrorKind::BrokenPipe) {
+                    &expected.as_bytes()[..4]
+                } else {
+                    expected.as_bytes()
+                };
+                {
+                    let state = output.0.lock().unwrap();
+                    assert_eq!(state.bytes, delivered);
+                    assert_eq!(
+                        state.flushes,
+                        usize::from(failure != Some(io::ErrorKind::BrokenPipe))
+                    );
+                }
+                console.try_print("recovered").unwrap();
+                assert_eq!(
+                    output.0.lock().unwrap().bytes,
+                    [delivered, b"recovered\n"].concat()
+                );
+                assert_eq!(console.export_recorded_text(false, false), "recovered\n");
+            }
+        }
+    }
+
+    #[test]
+    fn error_reports_preserve_borrowed_causes_in_capture_and_nested_batches() {
+        #[derive(Debug)]
+        struct BorrowedError<'a> {
+            message: &'a str,
+            cause: &'a io::Error,
+        }
+        impl fmt::Display for BorrowedError<'_> {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(self.message)
+            }
+        }
+        impl Error for BorrowedError<'_> {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(self.cause)
+            }
+        }
+
+        let message = String::from("[bold]outer[/]");
+        let cause = io::Error::other("inner [red]literal[/]");
+        let error = BorrowedError {
+            message: &message,
+            cause: &cause,
+        };
+        let report = Traceback::from_error(&error).exception_type("ConfigError");
+        let plain = "Error: [bold]outer[/]\nCaused by: inner [red]literal[/]\n";
+        let explicit = "ConfigError: [bold]outer[/]\nCaused by: inner [red]literal[/]\n";
+        let output = Output::default();
+        output.0.lock().unwrap().fail_after = Some(0);
+        let console = console(&output);
+
+        let captured = console.capture(|c| {
+            c.try_print_error(&error).unwrap();
+            c.batch(|c| c.try_print_exception(&report))
+                .unwrap()
+                .unwrap();
+            c.print_error(&error);
+            c.print_exception(&report);
+        });
+        assert_eq!(captured, format!("{plain}{explicit}{plain}{explicit}"));
+        assert_eq!(console.export_recorded_text(false, false), "");
+        assert_eq!(output.0.lock().unwrap().writes, 0);
+        assert_eq!(output.0.lock().unwrap().flushes, 0);
+
+        let delivery = console.batch(|c| {
+            c.try_print_error(&error).unwrap();
+            c.batch(|c| c.try_print_exception(&report))
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.0.lock().unwrap().writes, 0);
+        });
+        assert_eq!(delivery.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            console.export_recorded_text(false, false),
+            format!("{plain}{explicit}")
+        );
+        assert!(output.0.lock().unwrap().bytes.is_empty());
+        assert_eq!(output.0.lock().unwrap().flushes, 0);
+    }
+
+    #[test]
+    fn unsized_renderables_keep_styles_and_single_rendering_across_console_apis() {
+        struct BorrowedRenderable<'a> {
+            text: &'a str,
+            calls: &'a AtomicUsize,
+        }
+        impl Renderable for BorrowedRenderable<'_> {
+            fn render<'a>(
+                &'a self,
+                _console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert_eq!(options.max_width, 12);
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                vec![Segment::styled(
+                    self.text,
+                    Style::new().bold().link("https://example.org/report"),
+                )]
+            }
+        }
+
+        let output = Output::default();
+        let console = Console::builder()
+            .width(12)
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .highlight(false)
+            .record(true)
+            .file(Box::new(output.clone()))
+            .build();
+        let text = String::from("界x");
+        let calls = AtomicUsize::new(0);
+        let child = BorrowedRenderable {
+            text: &text,
+            calls: &calls,
+        };
+        let erased: &dyn Renderable = &child;
+        let captured = console.capture_segments(|c| c.try_print_renderable(erased).unwrap());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            captured,
+            vec![Segment::styled(
+                "界x",
+                Style::new().bold().link("https://example.org/report")
+            )]
+        );
+        assert_eq!(output.0.lock().unwrap().writes, 0);
+
+        console.try_print_renderable(erased).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(console.end_capture(), captured);
+        let ansi = String::from_utf8(output.0.lock().unwrap().bytes.clone()).unwrap();
+        assert!(ansi.contains("\x1b["));
+        assert!(ansi.contains("https://example.org/report"));
+        assert!(ansi.contains("界x"));
+        assert_eq!(console.export_renderable_text(erased), "界x");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            console.capture_segments(|c| c.print_renderable(erased)),
+            captured
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+        let string_segments =
+            console.capture_segments(|c| c.try_print_renderable("direct str").unwrap());
+        assert_eq!(
+            string_segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            "direct str"
+        );
+        assert_eq!(console.export_renderable_text("direct str"), "direct str");
+    }
+}
