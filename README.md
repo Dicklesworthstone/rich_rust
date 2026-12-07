@@ -985,7 +985,10 @@ sizes clamp zero to one; infeasible minimums are clipped to the available region
 
 On the alternate screen, `layout.refresh_screen(&console, "right")?` redraws
 the named pane after a content update. Redraw the full layout when the terminal
-size, visibility, or split constraints change.
+size, visibility, or split constraints change. To repaint another renderable,
+call `console.update_screen(&widget, Some(Region::new(x, y, width, height)))?`.
+Pass `None` for the whole alternate screen. Each repaint fills the allocated
+rectangle, clearing cells left by the previous frame.
 
 ### Prompts and Password Input
 
@@ -1108,6 +1111,22 @@ cycles and excessive chain depth are bounded. The event and its reports pass
 through console hooks and output together, so concurrent logs cannot split them.
 `%error` and `?error` provide formatted text only and retain the existing callsite
 traceback behavior. Error fields on spans remain contextual field text.
+
+### Printing a report as a batch
+
+Use `Console::batch` to keep a group of prints together when multiple threads
+share a console. Live refreshes once for the combined output. The result
+reports write or flush failures from the underlying writer.
+
+```rust
+use rich_rust::Console;
+
+let console = Console::new();
+console.batch(|c| {
+    c.rule(Some("Build"));
+    c.print("[green]3 targets passed[/]");
+}).expect("could not write the report");
+```
 
 ### Capturing and paging a report
 

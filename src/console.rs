@@ -408,20 +408,27 @@ struct PreparedRenderHooks {
 
 // A Console is borrowed for the entire callback, so its address is stable.
 // Keeping the stack thread-local lets background writers use a shared console.
-struct CaptureFrame {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputScopeKind {
+    Capture,
+    Batch,
+}
+
+struct OutputFrame {
     console: *const Console,
+    kind: OutputScopeKind,
     segments: Vec<Segment<'static>>,
 }
 
 thread_local! {
-    static CAPTURES: RefCell<Vec<CaptureFrame>> = const { RefCell::new(Vec::new()) };
+    static OUTPUT_SCOPES: RefCell<Vec<OutputFrame>> = const { RefCell::new(Vec::new()) };
 }
 
-struct CaptureScope;
+struct OutputScope;
 
-impl Drop for CaptureScope {
+impl Drop for OutputScope {
     fn drop(&mut self) {
-        CAPTURES.with_borrow_mut(Vec::pop);
+        OUTPUT_SCOPES.with_borrow_mut(Vec::pop);
     }
 }
 
@@ -996,7 +1003,7 @@ impl Console {
         if !self.is_interactive() {
             return Ok(());
         }
-        let Some(segments) = self.capture_or_output(vec![segment]) else {
+        let Some(segments) = self.route_scoped_output(vec![segment], false) else {
             return Ok(());
         };
         // Lifecycle controls must not invoke user render hooks. A captured
@@ -1156,21 +1163,60 @@ impl Console {
     /// Capture printed segments with their original styles and controls.
     /// The scope is restored on return and during panic unwinding.
     pub fn capture_segments(&self, print: impl FnOnce(&Self)) -> Vec<Segment<'static>> {
-        CAPTURES.with_borrow_mut(|stack| {
-            stack.push(CaptureFrame {
+        self.collect_output(OutputScopeKind::Capture, print).1
+    }
+
+    /// Group ordinary prints on this thread into a single console write operation.
+    ///
+    /// The closure may call other functions that print to this console. Nested
+    /// batches append to the enclosing scope. At the outermost batch, render
+    /// hooks (including Live) process the combined segments once and the writer
+    /// is flushed once. Other threads can print while the closure runs.
+    ///
+    /// A panic discards the pending prints in that scope. Explicit writer APIs
+    /// and terminal management commands keep their normal destinations and
+    /// timing. Output errors during delivery are returned to the caller.
+    ///
+    /// ```
+    /// use rich_rust::Console;
+    /// let console = Console::new();
+    /// console.batch(|c| {
+    ///     c.rule(Some("Build"));
+    ///     c.print("[green]All checks passed[/]");
+    /// })?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn batch<T>(&self, print: impl FnOnce(&Self) -> T) -> io::Result<T> {
+        let (result, segments) = self.collect_output(OutputScopeKind::Batch, print);
+        if !segments.is_empty() {
+            self.write_rendered_segments(segments)?;
+        }
+        Ok(result)
+    }
+
+    fn collect_output<T>(
+        &self,
+        kind: OutputScopeKind,
+        print: impl FnOnce(&Self) -> T,
+    ) -> (T, Vec<Segment<'static>>) {
+        OUTPUT_SCOPES.with_borrow_mut(|stack| {
+            stack.push(OutputFrame {
                 console: std::ptr::from_ref(self),
+                kind,
                 segments: Vec::new(),
             });
         });
-        let _scope = CaptureScope;
-        print(self);
-        CAPTURES.with_borrow_mut(|stack| {
-            std::mem::take(&mut stack.last_mut().expect("active capture").segments)
-        })
+        let _scope = OutputScope;
+        let result = print(self);
+        let segments = OUTPUT_SCOPES.with_borrow_mut(|stack| {
+            std::mem::take(&mut stack.last_mut().expect("active output scope").segments)
+        });
+        (result, segments)
     }
 
     pub(crate) fn is_capturing_prints(&self) -> bool {
-        CAPTURES.with_borrow(|stack| stack.iter().any(|frame| std::ptr::eq(frame.console, self)))
+        OUTPUT_SCOPES
+            .with_borrow(|stack| stack.iter().any(|frame| std::ptr::eq(frame.console, self)))
     }
 
     /// Print styled text to the console.
@@ -1723,7 +1769,7 @@ impl Console {
         &self,
         segments: Vec<Segment<'static>>,
     ) -> io::Result<()> {
-        match self.capture_or_output(segments) {
+        match self.route_scoped_output(segments, true) {
             Some(segments) => self.write_display_segments(segments),
             None => Ok(()),
         }
@@ -1732,19 +1778,22 @@ impl Console {
     /// Flush the selected output without preparing a new frame or invoking hooks.
     /// A scoped capture owns its output independently of the physical writer.
     pub(crate) fn flush_output(&self) -> io::Result<()> {
-        if self.capture_or_output(Vec::new()).is_none() {
+        if self.is_capturing_prints() {
             return Ok(());
         }
         Self::flush_writer(&mut *lock_recover(&self.file))
     }
 
-    fn capture_or_output(&self, segments: Vec<Segment<'static>>) -> Option<Vec<Segment<'static>>> {
-        CAPTURES.with_borrow_mut(|stack| {
-            if let Some(frame) = stack
-                .iter_mut()
-                .rev()
-                .find(|frame| std::ptr::eq(frame.console, self))
-            {
+    fn route_scoped_output(
+        &self,
+        segments: Vec<Segment<'static>>,
+        allow_batch: bool,
+    ) -> Option<Vec<Segment<'static>>> {
+        OUTPUT_SCOPES.with_borrow_mut(|stack| {
+            if let Some(frame) = stack.iter_mut().rev().find(|frame| {
+                std::ptr::eq(frame.console, self)
+                    && (allow_batch || frame.kind == OutputScopeKind::Capture)
+            }) {
                 frame.segments.extend(segments);
                 None
             } else {
@@ -3479,6 +3528,71 @@ mod tests {
 
         assert_eq!(options.markup, Some(true));
         assert!(options.style.is_some());
+    }
+
+    #[test]
+    fn nested_batches_deliver_one_frame_and_preserve_thread_and_capture_order() {
+        struct EndOfFrame;
+        impl RenderHook for EndOfFrame {
+            fn process(
+                &self,
+                _console: &Console,
+                segments: &[Segment<'static>],
+            ) -> Vec<Segment<'static>> {
+                let mut frame = segments.to_vec();
+                frame.push(Segment::plain("<frame>"));
+                frame
+            }
+        }
+
+        let writer = TrackingWriter::new();
+        let console = Console::builder()
+            .width(40)
+            .force_terminal(false)
+            .file(Box::new(writer.clone()))
+            .record(true)
+            .build();
+        console.push_render_hook(Arc::new(EndOfFrame));
+        let result = console
+            .batch(|c| {
+                c.print_plain("first");
+                assert_eq!(c.capture(|c| c.print_plain("captured")), "captured\n");
+                c.batch(|c| c.print_plain("second")).unwrap();
+                assert_eq!(writer.flush_count(), 0);
+                std::thread::scope(|s| s.spawn(|| c.print_plain("worker")).join().unwrap());
+                assert_eq!(writer.flush_count(), 1);
+                42
+            })
+            .unwrap();
+        assert_eq!(result, 42);
+        assert_eq!(writer.flush_count(), 2);
+        assert_eq!(
+            console.export_recorded_text(true, false),
+            "worker\n<frame>first\nsecond\n<frame>"
+        );
+        let captured = console.capture(|c| c.batch(|c| c.print_plain("inside")).unwrap());
+        assert_eq!(captured, "inside\n");
+        assert_eq!(writer.flush_count(), 2);
+    }
+
+    #[test]
+    fn batch_restores_scope_after_unwind_and_returns_delivery_errors() {
+        let console = Console::builder()
+            .force_terminal(false)
+            .record(true)
+            .file(Box::new(FlushFailingWriter::new()))
+            .build();
+        let abandoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = console.batch(|c| {
+                c.print_plain("discard");
+                panic!("abandon output");
+            });
+        }));
+        assert!(abandoned.is_err());
+        console.batch(|_| ()).unwrap();
+        let error = console.batch(|c| c.print_plain("deliver")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(console.export_recorded_text(true, false), "deliver\n");
     }
 
     #[test]
