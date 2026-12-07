@@ -95,7 +95,7 @@ use crate::live::{LiveFinish, LiveInner};
 use crate::markup;
 use crate::measure::{Measurement, RichMeasure};
 use crate::protocol::{RichCast, RichCastOutput};
-use crate::renderables::{Renderable, Rule};
+use crate::renderables::{Region, Renderable, Rule};
 use crate::segment::{ControlCode, ControlType, Segment};
 use crate::style::{Attributes, Style, StyleParseError};
 use crate::sync::lock_recover;
@@ -1017,20 +1017,72 @@ impl Console {
         }
     }
 
-    pub(crate) fn write_screen_region(
+    /// Repaint an arbitrary renderable on the active alternate screen.
+    ///
+    /// Pass `None` to replace the whole screen, or a zero-based cell rectangle
+    /// for a partial update. The child receives the visible rectangle's
+    /// dimensions. Short rows and missing rows are filled with spaces to erase
+    /// old content. An empty intersection skips rendering. The return value is
+    /// the rectangle after clipping to the terminal.
+    ///
+    /// This is a physical screen update, like [`Layout::refresh_screen`](crate::renderables::Layout::refresh_screen).
+    /// It uses absolute cursor positioning and bypasses print hooks. A missing
+    /// alternate screen returns `Unsupported`. A screen switch or resize while
+    /// the child renders returns `Interrupted` before writing the prepared frame.
+    pub fn update_screen(
         &self,
-        generation: usize,
+        renderable: &dyn Renderable,
+        region: Option<Region>,
+    ) -> io::Result<Region> {
+        let session = self.screen_session()?;
+        let options = self.options();
+        let size = options.size;
+        let requested = region.unwrap_or(Region::new(0, 0, size.width, size.height));
+        let x = requested.x.min(size.width);
+        let y = requested.y.min(size.height);
+        let visible = Region::new(
+            x,
+            y,
+            requested.width.min(size.width - x),
+            requested.height.min(size.height - y),
+        );
+        self.paint_screen_region(session, size, visible, || {
+            let options = options.update_dimensions(visible.width, visible.height);
+            self.render_lines(renderable, &options, None, true, false)
+        })
+    }
+
+    pub(crate) fn paint_screen_region(
+        &self,
+        session: usize,
         size: ConsoleDimensions,
-        segments: &[Segment<'_>],
-    ) -> io::Result<()> {
+        region: Region,
+        render: impl FnOnce() -> Vec<Vec<Segment<'static>>>,
+    ) -> io::Result<Region> {
+        if region.width == 0 || region.height == 0 {
+            return Ok(region);
+        }
+        let coordinate = |position| i32::try_from(position).map_err(io::Error::other);
+        let x = coordinate(region.x)?;
+        coordinate(region.y + (region.height - 1))?;
+
+        let mut frame = Vec::new();
+        for (row, line) in render().into_iter().enumerate() {
+            frame.push(Segment::control(vec![ControlCode::with_params(
+                ControlType::CursorMoveTo,
+                smallvec::smallvec![x, coordinate(region.y + row)?],
+            )]));
+            frame.extend(line.into_iter().filter(|segment| !segment.is_control()));
+        }
         let mut file = lock_recover(&self.file);
-        if self.screen_generation.load(Ordering::Acquire) != generation || self.size() != size {
+        if self.screen_generation.load(Ordering::Acquire) != session || self.size() != size {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "screen changed while rendering the region",
             ));
         }
-        self.write_segments_raw(&mut *file, segments, true)
+        self.write_segments_raw(&mut *file, &frame, true)?;
+        Ok(region)
     }
 
     pub(crate) fn swap_file(&self, writer: Box<dyn Write + Send>) -> Box<dyn Write + Send> {
@@ -3178,6 +3230,103 @@ mod tests {
             .unwrap();
         assert_eq!(worker.style.as_ref(), Some(&Style::parse("green").unwrap()));
         assert_eq!(console.pop_theme(), Err(ThemeStackError));
+    }
+
+    #[test]
+    fn update_screen_clips_styles_and_clears_only_the_visible_rectangle() {
+        struct Child;
+        impl Renderable for Child {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert_eq!((options.max_width, options.height), (3, Some(2)));
+                vec![
+                    Segment::control(vec![ControlCode::new(ControlType::Bell)]),
+                    Segment::styled("界xZ", Style::new().bold()),
+                ]
+            }
+        }
+        let console = Console::builder()
+            .force_terminal(true)
+            .width(5)
+            .height(4)
+            .file(Box::new(io::sink()))
+            .build();
+        assert_eq!(
+            console.update_screen(&Child, None).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        console.print_segments(&[Segment::control(vec![ControlCode::new(
+            ControlType::EnableAltScreen,
+        )])]);
+        console.begin_capture();
+        assert_eq!(
+            console
+                .update_screen(&Child, Some(Region::new(2, 2, usize::MAX, usize::MAX)))
+                .unwrap(),
+            Region::new(2, 2, 3, 2)
+        );
+        let frame = console.end_capture();
+        assert_eq!(Console::segments_to_plain(&frame), "界x   ");
+        assert_eq!(frame[1], Segment::styled("界x", Style::new().bold()));
+        let controls: Vec<_> = frame
+            .iter()
+            .filter_map(|s| s.control.as_ref())
+            .flatten()
+            .map(|code| (code.control_type, code.params.as_slice()))
+            .collect();
+        assert_eq!(
+            controls,
+            [
+                (ControlType::CursorMoveTo, [2, 2].as_slice()),
+                (ControlType::CursorMoveTo, [2, 3].as_slice())
+            ]
+        );
+
+        // An offscreen rectangle never calls the child.
+        console.begin_capture();
+        assert_eq!(
+            console
+                .update_screen(&Child, Some(Region::new(usize::MAX, 0, 2, 1)))
+                .unwrap(),
+            Region::new(5, 0, 0, 1)
+        );
+        assert!(console.end_capture().is_empty());
+        console.begin_capture();
+        assert_eq!(
+            console.update_screen(&Text::new("x"), None).unwrap(),
+            Region::new(0, 0, 5, 4)
+        );
+        assert_eq!(
+            Console::segments_to_plain(&console.end_capture()),
+            format!("x{}", " ".repeat(19))
+        );
+    }
+
+    #[test]
+    fn update_screen_discards_a_frame_after_a_reentrant_screen_switch() {
+        struct Switch;
+        impl Renderable for Switch {
+            fn render<'a>(&'a self, console: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                console.print_segments(&[Segment::control(vec![ControlCode::new(
+                    ControlType::EnableAltScreen,
+                )])]);
+                vec![Segment::plain("obsolete")]
+            }
+        }
+        let console = Console::builder()
+            .force_terminal(true)
+            .width(8)
+            .height(1)
+            .file(Box::new(io::sink()))
+            .build();
+        console.print_segments(&[Segment::control(vec![ControlCode::new(
+            ControlType::EnableAltScreen,
+        )])]);
+        console.begin_capture();
+        let error = console.update_screen(&Switch, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let written = console.end_capture();
+        assert_eq!(written.len(), 1);
+        assert!(written[0].is_control());
     }
 
     #[test]

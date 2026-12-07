@@ -8,7 +8,7 @@ use std::{
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
-use crate::segment::{ControlCode, ControlType, Segment, adjust_line_length};
+use crate::segment::{Segment, adjust_line_length};
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
 /// Rectangular region of the screen.
@@ -282,23 +282,9 @@ impl Layout {
                 format!("no visible layout named {name:?}"),
             )
         })?;
-        if region.width == 0 || region.height == 0 {
-            return Ok(region);
-        }
-        let coordinate = |position| i32::try_from(position).map_err(io::Error::other);
-        let x = coordinate(region.x)?;
-        coordinate(region.y + region.height - 1)?;
-        let lines = target.render_region(console, &options, region);
-        let mut frame = Vec::new();
-        for (row, line) in lines.into_iter().enumerate() {
-            frame.push(Segment::control(vec![ControlCode::with_params(
-                ControlType::CursorMoveTo,
-                smallvec::smallvec![x, coordinate(region.y + row)?],
-            )]));
-            frame.extend(line.into_iter().filter(|segment| !segment.is_control()));
-        }
-        console.write_screen_region(session, options.size, &frame)?;
-        Ok(region)
+        console.paint_screen_region(session, options.size, region, || {
+            target.render_region(console, &options, region)
+        })
     }
 
     fn render_region(
