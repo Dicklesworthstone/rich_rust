@@ -52,6 +52,8 @@ use backtrace::Backtrace as BT;
 /// A single traceback frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TracebackFrame {
+    /// Source path displayed in the frame header. When no snippet is supplied,
+    /// regular files provide source lines through the end of the requested excerpt.
     pub filename: Option<String>,
     pub name: String,
     pub line: usize,
@@ -674,20 +676,54 @@ impl Traceback {
     ///
     /// Returns `Some((source, first_line))` if source is available,
     /// `None` if no source can be obtained.
-    fn get_frame_source(frame: &TracebackFrame) -> Option<(Cow<'_, str>, usize)> {
-        // Priority 1: Use provided source context
-        if let Some(ref source) = frame.source_context {
+    fn get_frame_source<'a>(&self, frame: &'a TracebackFrame) -> Option<(Cow<'a, str>, usize)> {
+        use std::fs::{self, File};
+        use std::io::{BufRead, BufReader};
+
+        if let Some(source) = &frame.source_context {
             return Some((Cow::Borrowed(source), frame.source_first_line));
         }
 
-        // Priority 2: Read from filesystem if filename is provided
-        if let Some(ref filename) = frame.filename
-            && let Ok(source) = std::fs::read_to_string(filename)
-        {
-            return Some((Cow::Owned(source), 1));
+        let path = Path::new(frame.filename.as_deref()?);
+        if !fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, open};
+            // A path can be replaced with a FIFO between metadata and open.
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+            File::from(open(path, flags, Mode::empty()).ok()?)
+        };
+        #[cfg(not(unix))]
+        let file = File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
         }
 
-        None
+        let first = frame.line.saturating_sub(self.extra_lines).max(1);
+        #[cfg(feature = "syntax")]
+        let first = if self.source_theme.is_some() {
+            // The first line selects the grammar, and earlier lines can open
+            // a multiline token that is still active in the excerpt.
+            1
+        } else {
+            first
+        };
+        let last = frame.line.saturating_add(self.extra_lines);
+        let mut reader = BufReader::new(file);
+        for _ in 1..first {
+            if reader.skip_until(b'\n').ok()? == 0 {
+                break;
+            }
+        }
+        let mut source = String::new();
+        for _ in first..=last {
+            if reader.read_line(&mut source).ok()? == 0 {
+                break;
+            }
+        }
+        Some((Cow::Owned(source), first))
     }
 }
 
@@ -876,7 +912,7 @@ impl Renderable for FrameContent<'_> {
         let mut rows = DiagnosticRows::new(console, options.max_width, self.max_rows);
         let _ = self
             .report
-            .write_frames(&mut rows, Traceback::get_frame_source);
+            .write_frames(&mut rows, |frame| self.report.get_frame_source(frame));
         rows.segments
     }
 }
@@ -1580,7 +1616,7 @@ mod tests {
             Traceback::new(vec![frame], "Error", "message").source_theme("python-rich-default");
         let console = Console::new();
         let mut output = DiagnosticRows::new(&console, 80, usize::MAX);
-        let _ = report.write_frames(&mut output, Traceback::get_frame_source);
+        let _ = report.write_frames(&mut output, |frame| report.get_frame_source(frame));
         let rows = split_lines(output.segments.into_iter());
         let row = rows
             .iter()
@@ -1596,6 +1632,61 @@ mod tests {
         assert!(row.iter().any(|s| s.text.trim() == "52"));
         assert!(row.iter().any(|s| s.text == "❱"));
         assert!(rows.iter().flatten().all(|s| !s.text.contains("let x")));
+    }
+
+    #[test]
+    fn file_excerpts_ignore_unrequested_bytes_and_match_embedded_context() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!("rich-excerpt-{}.rs", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let prefix = "let s = r#\"start\r\n\r\nraw contents\r\n\"#;\r\n";
+        file.write_all(prefix.as_bytes()).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        drop(file);
+        let frame = TracebackFrame::new("report", 3).filename(path.to_string_lossy());
+        let file_report = Traceback::new(vec![frame.clone()], "Error", "failure").extra_lines(1);
+        let embedded = Traceback::new(vec![frame.source_context(prefix, 1)], "Error", "failure")
+            .extra_lines(1);
+        let check = |report: &Traceback, reference: &Traceback| {
+            let console = Console::new();
+            let options = console.options().update_width(80);
+            assert_eq!(
+                report.render(&console, &options),
+                reference.render(&console, &options)
+            );
+            assert!(render_to_text(report, 80).contains("raw contents"));
+        };
+        check(&file_report, &embedded);
+        #[cfg(feature = "syntax")]
+        check(
+            &file_report.source_theme("python-rich-default"),
+            &embedded.source_theme("python-rich-default"),
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn traceback_skips_unopened_named_pipe_source() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!("rich-traceback-{}.fifo", std::process::id()));
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        let frame = TracebackFrame::new("report", 2).filename(path.to_string_lossy());
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let report = Traceback::new(vec![frame], "Error", "failure");
+            let _ = tx.send(render_to_text(&report, 80));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        std::fs::remove_file(path).unwrap();
+        let text = result.expect("traceback waited for a writer on a named pipe");
+        worker.join().unwrap();
+        assert!(text.contains("report"));
+        assert!(text.contains("Error: failure"));
     }
 
     #[test]
