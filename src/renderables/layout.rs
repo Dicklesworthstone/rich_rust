@@ -306,11 +306,12 @@ impl Layout {
         options: &ConsoleOptions,
         region: Region,
     ) -> Vec<Vec<Segment<'static>>> {
-        if region.height == 0 {
+        let visible_height = region.height.min(options.render_height());
+        if visible_height == 0 {
             return Vec::new();
         }
         if !self.visible || region.width == 0 {
-            return blank_lines(region.width, region.height);
+            return blank_lines(region.width, visible_height);
         }
 
         let child_layouts = self.visible_children();
@@ -320,12 +321,23 @@ impl Layout {
 
         let mut rendered_children = Vec::new();
         for (child_region, child) in self.splitter.divide(&child_layouts, region) {
-            let child_options = options.update_dimensions(child_region.width, child_region.height);
+            // Divide the complete allocation so clipping cannot move split
+            // boundaries. Only children intersecting the prefix need render.
+            let remaining = visible_height.saturating_sub(child_region.y - region.y);
+            if remaining == 0 {
+                continue;
+            }
+            let child_options = options
+                .update_dimensions(child_region.width, child_region.height)
+                .update_height_limit(remaining.min(child_region.height));
             let child_lines = child.render_region(console, &child_options, child_region);
             rendered_children.push((child_region, child_lines));
         }
 
-        merge_children(region, &rendered_children)
+        merge_children(
+            Region::new(region.x, region.y, region.width, visible_height),
+            &rendered_children,
+        )
     }
 
     fn render_leaf(

@@ -220,7 +220,11 @@ impl<'a> Padding<'a> {
     /// Render with padding applied.
     #[must_use]
     pub fn render(self) -> Vec<Vec<Segment<'a>>> {
-        if self.width == 0 {
+        self.render_visible(usize::MAX)
+    }
+
+    fn render_visible(self, height_limit: usize) -> Vec<Vec<Segment<'a>>> {
+        if self.width == 0 || height_limit == 0 {
             return Vec::new();
         }
         let mut result = Vec::new();
@@ -233,7 +237,7 @@ impl<'a> Padding<'a> {
         let blank_line_inner = " ".repeat(inner_width);
 
         // Top padding
-        for _ in 0..self.pad.top {
+        for _ in 0..self.pad.top.min(height_limit) {
             let mut line = Vec::new();
             if pad_left > 0 {
                 line.push(Segment::new(left_pad.clone(), Some(self.style.clone())));
@@ -249,7 +253,8 @@ impl<'a> Padding<'a> {
         }
 
         // Content lines with left/right padding
-        for content_line in self.content_lines {
+        let visible_content = height_limit - result.len();
+        for content_line in self.content_lines.into_iter().take(visible_content) {
             let mut line = Vec::new();
 
             if pad_left > 0 {
@@ -275,7 +280,7 @@ impl<'a> Padding<'a> {
         }
 
         // Bottom padding
-        for _ in 0..self.pad.bottom {
+        for _ in 0..self.pad.bottom.min(height_limit - result.len()) {
             let mut line = Vec::new();
             if pad_left > 0 {
                 line.push(Segment::new(left_pad.clone(), Some(self.style.clone())));
@@ -306,7 +311,7 @@ impl Renderable for Padding<'_> {
         frame
             .content_lines
             .truncate(height - frame.pad.top - frame.pad.bottom);
-        let lines = frame.render();
+        let lines = frame.render_visible(options.render_height());
         let mut result = Vec::new();
         for (i, line) in lines.into_iter().enumerate() {
             if i > 0 {
@@ -329,6 +334,9 @@ impl<R> RenderablePadding<'_, R> {
         child.height = options
             .height
             .map(|h| h.min(options.max_height).saturating_sub(vertical));
+        // Width measurement and exact padding geometry are independent of a
+        // visible prefix. Rendering applies the prefix after measuring.
+        child.height_limit = None;
         child.max_height = options
             .max_height
             .saturating_sub(vertical)
@@ -368,7 +376,8 @@ impl<R: Renderable> Renderable for RenderablePadding<'_, R> {
         let height = options
             .height
             .map_or(usize::MAX, |height| height.min(options.max_height));
-        if width == 0 || height == 0 {
+        let height_limit = options.render_height();
+        if width == 0 || height_limit == 0 {
             return Vec::new();
         }
         let mut frame: Padding<'b> = self.frame.clone();
@@ -389,7 +398,16 @@ impl<R: Renderable> Renderable for RenderablePadding<'_, R> {
                         .with_maximum(available)
                         .maximum
                 });
-        let mut lines = if available == 0 || inner_height == 0 {
+        let visible_body = height_limit.saturating_sub(frame.pad.top);
+        // Fitting without a measurement depends on hidden rows' widths. Keep
+        // that natural geometry, then retain only the rows that will be drawn.
+        if frame.expand || measured_width.is_some() {
+            child_options.height_limit = options
+                .render_height_limit()
+                .map(|_| visible_body.min(inner_height));
+        }
+        let mut lines = if available == 0 || inner_height == 0 || child_options.render_height() == 0
+        {
             Vec::new()
         } else {
             // Zero-cell children can still contain explicit blank lines.
@@ -405,17 +423,6 @@ impl<R: Renderable> Renderable for RenderablePadding<'_, R> {
             lines
         };
         lines.truncate(inner_height);
-        if options.height.is_some() {
-            lines.resize_with(inner_height, Vec::new);
-        }
-        for line in &mut lines {
-            for segment in line.iter_mut().filter(|segment| !segment.is_control()) {
-                segment.style = Some(match segment.style.take() {
-                    Some(style) => frame.style.combine(&style),
-                    None => frame.style.clone(),
-                });
-            }
-        }
         frame.width = if frame.expand {
             width
         } else {
@@ -429,17 +436,31 @@ impl<R: Renderable> Renderable for RenderablePadding<'_, R> {
             });
             content_width + frame.pad.horizontal()
         };
+        lines.truncate(visible_body);
+        if options.height.is_some() {
+            lines.resize_with(inner_height.min(visible_body), Vec::new);
+        }
+        for line in &mut lines {
+            for segment in line.iter_mut().filter(|segment| !segment.is_control()) {
+                segment.style = Some(match segment.style.take() {
+                    Some(style) => frame.style.combine(&style),
+                    None => frame.style.clone(),
+                });
+            }
+        }
         if frame.width == 0 {
             // The parent has space, but fitting an empty child can produce a
             // zero-column block. Its vertical padding / allocated rows still
             // exist, and each empty row needs a newline to reach the terminal.
             let rows = lines.len().saturating_add(frame.pad.vertical());
-            return (0..rows).map(|_| Segment::line()).collect();
+            return (0..rows.min(height_limit))
+                .map(|_| Segment::line())
+                .collect();
         }
         frame.expand = true;
         frame.content_lines = lines;
         let mut segments = Vec::new();
-        for (index, line) in frame.render().into_iter().enumerate() {
+        for (index, line) in frame.render_visible(height_limit).into_iter().enumerate() {
             if index > 0 {
                 segments.push(Segment::line());
             }
@@ -472,6 +493,121 @@ pub fn indent(level: usize) -> PaddingDimensions {
 mod tests {
     use super::*;
     use crate::cells::cell_len;
+
+    fn styled_rows(segments: Vec<Segment<'_>>) -> Vec<Vec<(char, Option<Style>)>> {
+        let mut lines = split_lines(segments.into_iter());
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        lines
+            .into_iter()
+            .map(|line| {
+                line.into_iter()
+                    .flat_map(|segment| {
+                        segment
+                            .text
+                            .chars()
+                            .map(|character| (character, segment.style.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounded_padding_preserves_natural_width_and_exact_canvas_prefixes() {
+        use crate::text::Text;
+
+        let console = Console::builder().width(18).height(5).build();
+        let accent = Style::new().bold().link("https://example.com/padding");
+        let text = Text::styled("界\na much wider hidden row\n\nend", accent.clone());
+        for width in [2, 8, 18] {
+            for height in [None, Some(4), Some(9)] {
+                for expand in [false, true] {
+                    let options = height.map_or_else(
+                        || console.options().update_width(width),
+                        |height| console.options().update_dimensions(width, height),
+                    );
+                    let child = Padding::from_renderable(&text, (2, 1))
+                        .style(Style::new().italic())
+                        .expand(expand);
+                    let measured = Padding::from_measurable(&text, (2, 1))
+                        .style(Style::new().italic())
+                        .expand(expand);
+                    let raw = Padding::new(
+                        vec![
+                            vec![Segment::styled("界", accent.clone())],
+                            vec![Segment::styled("a much wider hidden row", accent.clone())],
+                        ],
+                        (2, 1),
+                        width,
+                    )
+                    .expand(expand);
+                    for renderable in [&child as &dyn Renderable, &measured, &raw] {
+                        let full = styled_rows(renderable.render(&console, &options));
+                        for limit in 0..=9 {
+                            assert_eq!(
+                                styled_rows(
+                                    renderable
+                                        .render(&console, &options.update_height_limit(limit))
+                                ),
+                                full.iter().take(limit).cloned().collect::<Vec<_>>(),
+                                "width={width}, height={height:?}, expand={expand}, limit={limit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_padding_skips_hidden_children_and_bounds_extreme_padding_and_canvas() {
+        struct NeverRender;
+        impl Renderable for NeverRender {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("the child is below the visible prefix");
+            }
+        }
+        impl RichMeasure for NeverRender {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                panic!("an empty viewport does not measure children");
+            }
+        }
+        let console = Console::builder().width(5).build();
+        let options = console.options();
+        let fitting = Padding::from_measurable(NeverRender, 1).expand(false);
+        assert_eq!(
+            fitting.render(&console, &options.update_height_limit(0)),
+            []
+        );
+
+        let padded = Padding::from_renderable(
+            NeverRender,
+            PaddingDimensions::new(usize::MAX, 1, usize::MAX, 1),
+        );
+        assert_eq!(
+            line_text(&padded.render(&console, &options.update_height_limit(3))),
+            "     \n     \n     "
+        );
+        let raw = Padding::new(Vec::new(), usize::MAX, 5);
+        assert_eq!(
+            line_text(&Renderable::render(
+                &raw,
+                &console,
+                &options.update_height_limit(3)
+            )),
+            "     \n     \n     "
+        );
+
+        let tall = Padding::from_renderable(crate::text::Text::new("x"), 1);
+        let options = options.update_height(usize::MAX).update_height_limit(3);
+        assert_eq!(
+            line_text(&tall.render(&console, &options)),
+            "     \n x   \n     "
+        );
+    }
 
     #[test]
     fn test_renderable_padding_renders_child_at_each_available_size() {

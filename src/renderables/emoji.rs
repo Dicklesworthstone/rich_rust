@@ -63,7 +63,10 @@ impl Emoji {
 }
 
 impl Renderable for Emoji {
-    fn render<'a>(&'a self, console: &Console, _options: &ConsoleOptions) -> Vec<Segment<'a>> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        if options.max_width == 0 || options.render_height() == 0 {
+            return Vec::new();
+        }
         // Match Python Rich's Console(emoji=False) expectation: don't emit unicode emoji glyphs.
         if !console.emoji() {
             return vec![Segment::plain(format!(":{name}:", name = self.name))];

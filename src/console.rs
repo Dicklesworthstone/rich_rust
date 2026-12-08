@@ -150,7 +150,7 @@ pub struct ConsoleOptions {
     pub is_terminal: bool,
     /// Output encoding.
     pub encoding: String,
-    /// Maximum height for rendering.
+    /// Viewport height, also the upper bound on an explicit height allocation.
     pub max_height: usize,
     /// Default justification.
     pub justify: Option<JustifyMethod>,
@@ -164,6 +164,12 @@ pub struct ConsoleOptions {
     pub markup: Option<bool>,
     /// Explicit height override.
     pub height: Option<usize>,
+    /// Maximum visible rows without allocating or filling that height.
+    ///
+    /// Containers use this to bound flowing children while keeping their
+    /// natural geometry. This independent prefix budget is not capped by
+    /// `max_height`; scrolling output can exceed the viewport height.
+    pub height_limit: Option<usize>,
 }
 
 impl Default for ConsoleOptions {
@@ -182,6 +188,7 @@ impl Default for ConsoleOptions {
             highlight: None,
             markup: None,
             height: None,
+            height_limit: None,
         }
     }
 }
@@ -201,6 +208,50 @@ impl ConsoleOptions {
     pub fn update_height(&self, height: usize) -> Self {
         Self {
             height: Some(height),
+            ..self.clone()
+        }
+    }
+
+    /// Limit the emitted prefix while preserving any explicit height allocation.
+    #[must_use]
+    pub fn update_height_limit(&self, height: usize) -> Self {
+        Self {
+            height_limit: Some(height),
+            ..self.clone()
+        }
+    }
+
+    /// Visible row budget, or `None` for ordinary scrolling output.
+    ///
+    /// An exact allocation is capped by `max_height`. The independent prefix
+    /// limit leaves that geometry intact and may exceed the viewport height.
+    #[must_use]
+    pub fn render_height_limit(&self) -> Option<usize> {
+        match (
+            self.height.map(|height| height.min(self.max_height)),
+            self.height_limit,
+        ) {
+            (Some(height), Some(limit)) => Some(height.min(limit)),
+            (Some(height), None) | (None, Some(height)) => Some(height),
+            (None, None) => None,
+        }
+    }
+
+    /// Visible row budget, using `usize::MAX` for ordinary scrolling output.
+    #[must_use]
+    pub fn render_height(&self) -> usize {
+        self.render_height_limit().unwrap_or(usize::MAX)
+    }
+
+    /// Give a flowing child the remaining prefix without making it fill a box
+    /// or changing its natural viewport geometry.
+    pub(crate) fn for_flow(&self, remaining: usize) -> Self {
+        let height_limit = self
+            .render_height_limit()
+            .map(|height| height.min(remaining));
+        Self {
+            height: None,
+            height_limit,
             ..self.clone()
         }
     }
@@ -872,6 +923,7 @@ impl Console {
             highlight: Some(self.highlight),
             markup: Some(self.markup),
             height: None,
+            height_limit: None,
         }
     }
 
@@ -909,7 +961,7 @@ impl Console {
         pad: bool,
         new_lines: bool,
     ) -> Vec<Vec<Segment<'static>>> {
-        if options.height == Some(0) || options.height.is_some() && options.max_height == 0 {
+        if options.render_height() == 0 {
             return Vec::new();
         }
         let segments = if options.max_width == 0 {
@@ -928,7 +980,10 @@ impl Console {
         new_lines: bool,
     ) -> Vec<Vec<Segment<'static>>> {
         let width = options.max_width;
-        let height = options.height.map(|h| h.min(options.max_height));
+        let height = options.render_height_limit();
+        if height == Some(0) {
+            return Vec::new();
+        }
         let mut lines = Vec::new();
         let mut line = Vec::new();
         let finish = |line, terminated| {
@@ -960,7 +1015,11 @@ impl Console {
         if !line.is_empty() {
             lines.push(finish(line, false));
         }
-        if let Some(height) = height.filter(|h| *h > lines.len()) {
+        if let Some(height) = options
+            .height
+            .map(|height| height.min(options.render_height()))
+            .filter(|height| *height > lines.len())
+        {
             let mut blank = vec![Segment::new(" ".repeat(width), style.cloned())];
             if new_lines {
                 blank.push(Segment::line());

@@ -601,3 +601,432 @@ fn test_multiline_input_first_line_only() {
     assert_eq!(result.unwrap(), "first");
     info!("[PASS] Only first line is read");
 }
+
+/// A finite dashboard prefix must survive every flowing container without
+/// turning a short child into a full-height box.
+mod bounded_flow {
+    use rich_rust::console::ConsoleOptions;
+    use rich_rust::renderables::{
+        Align, Columns, Group, Layout, Padding, Panel, Renderable, Screen, TableEntry, Tree,
+        TreeNode, VerticalAlign, VerticalAlignMethod,
+    };
+    use rich_rust::{Console, Segment, Style, Text};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type StyledRows = Vec<Vec<(char, Style)>>;
+
+    fn rows(segments: Vec<Segment<'_>>) -> StyledRows {
+        let mut rows = vec![Vec::new()];
+        for segment in segments {
+            if segment.is_control() {
+                continue;
+            }
+            for character in segment.text.chars() {
+                if character == '\n' {
+                    rows.push(Vec::new());
+                } else {
+                    rows.last_mut()
+                        .unwrap()
+                        .push((character, segment.style.clone().unwrap_or_default()));
+                }
+            }
+        }
+        if rows.last().is_some_and(Vec::is_empty) {
+            rows.pop();
+        }
+        rows
+    }
+
+    fn assert_prefix(renderable: &dyn Renderable, console: &Console, options: &ConsoleOptions) {
+        let full = rows(renderable.render(console, options));
+        for height in 0..=full.len().saturating_add(1) {
+            let actual = rows(renderable.render(console, &options.update_height_limit(height)));
+            assert_eq!(actual, full[..height.min(full.len())], "prefix {height}");
+        }
+    }
+
+    struct Hidden;
+
+    impl Renderable for Hidden {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            panic!("content below the visible prefix must not render");
+        }
+    }
+
+    #[test]
+    fn nested_group_columns_and_tree_forward_a_nonstretching_budget() {
+        type SeenBudget = (Option<usize>, Option<usize>, usize);
+        struct Probe(Mutex<Vec<SeenBudget>>);
+        impl Renderable for Probe {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                self.0.lock().unwrap().push((
+                    options.height,
+                    options.height_limit,
+                    options.render_height(),
+                ));
+                Renderable::render("one\ntwo\nthree\nfour", console, options)
+            }
+        }
+        let probe = Probe(Mutex::new(Vec::new()));
+        let tree = Tree::from_renderable(&probe).child(TreeNode::from_renderable(Hidden));
+        let columns = Columns::from_renderables([tree]).column_count(1);
+        let group = Group::new().push("heading").push(columns).push(Hidden);
+        let console = Console::builder().width(12).height(5).markup(false).build();
+        let output = rows(group.render(&console, &console.options().update_height(3)));
+        assert_eq!(output.len(), 3);
+        assert_eq!(*probe.0.lock().unwrap(), [(None, Some(2), 2)]);
+        assert_eq!(
+            group.render(&console, &console.options().update_height_limit(0)),
+            []
+        );
+        assert_eq!(probe.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn structured_status_keeps_flow_budgets_and_exact_child_geometry() {
+        use rich_rust::interactive::{Status, StatusContent, StatusOptions};
+        use rich_rust::measure::{Measurement, RichMeasure};
+        use rich_rust::renderables::Spinner;
+        use std::sync::Arc;
+
+        struct Report {
+            calls: AtomicUsize,
+            seen: Mutex<Vec<ConsoleOptions>>,
+        }
+        impl Renderable for Report {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.seen.lock().unwrap().push(options.clone());
+                Renderable::render("one\n\nthree\nfour\nfive", console, options)
+            }
+        }
+        impl RichMeasure for Report {
+            fn rich_measure(&self, _: &Console, options: &ConsoleOptions) -> Measurement {
+                assert_eq!(options.height, None);
+                assert_eq!(options.height_limit, None);
+                Measurement::exact(7).with_maximum(options.max_width)
+            }
+        }
+
+        let console = Arc::new(
+            Console::builder()
+                .width(14)
+                .height(10)
+                .force_terminal(false)
+                .file(Box::new(std::io::sink()))
+                .build(),
+        );
+        let status = Status::with_options(
+            &console,
+            "initial",
+            StatusOptions {
+                spinner: Spinner::custom(vec!["*"]),
+                ..StatusOptions::default()
+            },
+        )
+        .unwrap();
+        let report = Arc::new(Report {
+            calls: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+        });
+        status.update(StatusContent::measurable(Arc::clone(&report)));
+        assert_eq!(
+            status.render(&console, &console.options().update_height_limit(0)),
+            []
+        );
+        assert_eq!(report.calls.load(Ordering::Relaxed), 0);
+        let group = Group::new()
+            .push("heading")
+            .push(Columns::default().push_measurable(&status).column_count(1));
+        assert_eq!(
+            rows(group.render(&console, &console.options().update_height(3))).len(),
+            3
+        );
+        assert_eq!(report.calls.load(Ordering::Relaxed), 1);
+        let seen = report.seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(seen.height, None);
+        assert_eq!(seen.height_limit, Some(2));
+        assert_eq!(seen.max_height, 10);
+        assert_prefix(&group, &console, &console.options());
+
+        status.update(StatusContent::renderable(
+            Align::from_renderable(Text::new("last")).vertical(VerticalAlignMethod::Bottom),
+        ));
+        assert_prefix(
+            &status,
+            &console,
+            &console.options().update_dimensions(14, 6),
+        );
+    }
+
+    #[test]
+    fn short_measured_and_unmeasured_panels_leave_room_for_siblings() {
+        let console = Console::builder().width(18).height(20).build();
+        let measured = Panel::default()
+            .square()
+            .padding(0)
+            .expand(false)
+            .with_measurable(Text::new("short"));
+        let unmeasured = Panel::default()
+            .square()
+            .padding(0)
+            .expand(false)
+            .with_renderable(Text::new("short"));
+        for panel in [measured, unmeasured] {
+            let group = Group::new().push(panel).push("next");
+            let output = rows(group.render(&console, &console.options().update_height(10)));
+            assert_eq!(output.len(), 4);
+            assert_eq!(
+                output[3].iter().map(|(ch, _)| ch).collect::<String>(),
+                "next"
+            );
+            assert_prefix(&group, &console, &console.options());
+        }
+    }
+
+    #[test]
+    fn blank_rows_at_a_clipped_boundary_survive_nested_containers() {
+        let console = Console::builder().width(12).height(20).build();
+        for source in ["a\n\nhidden", "\n\nhidden", "a\nb\n\n", "a\n\n", "a\n", ""] {
+            let group = Group::new().push(Text::new(source));
+            assert_prefix(&group, &console, &console.options());
+            let columns = Columns::from_renderables([group]).column_count(1);
+            assert_prefix(&columns, &console, &console.options());
+            let panel = Panel::default()
+                .square()
+                .padding(0)
+                .with_renderable(columns);
+            assert_prefix(&panel, &console, &console.options());
+        }
+    }
+
+    #[test]
+    fn nested_frames_preserve_unicode_tabs_links_and_full_justification() {
+        let console = Console::builder().width(26).height(30).build();
+        let mut text = Text::new("界\talpha beta gamma delta\ne\u{301}🙂 second line\nlast");
+        text.tab_size = 4;
+        text.justify = rich_rust::text::JustifyMethod::Full;
+        text.stylize(
+            0,
+            text.len(),
+            Style::new().bold().link("https://example.com/flow"),
+        );
+        let content = Padding::from_measurable(text, (1, 1));
+        let panel = Panel::default()
+            .square()
+            .padding(0)
+            .with_measurable(content);
+        let tree = Tree::with_label("heading").child(TreeNode::from_measurable(panel));
+        let group = Group::new().push(Columns::from_renderables([tree]).column_count(1));
+        assert_prefix(&group, &console, &console.options());
+
+        // Exhausted guide width still gives each text label one empty row.
+        // Wrapping hidden characters into more empty rows would hide siblings.
+        let narrow = Console::builder().width(4).height(10).build();
+        let tree = Tree::with_label("r")
+            .child(TreeNode::new("alpha"))
+            .child(TreeNode::new("beta"));
+        assert_prefix(&tree, &narrow, &narrow.options());
+    }
+
+    #[test]
+    fn table_prefix_keeps_middle_and_bottom_cells_at_their_natural_rows() {
+        use rich_rust::renderables::{Column, Table};
+
+        let console = Console::builder().width(22).height(30).build();
+        for vertical in [VerticalAlign::Middle, VerticalAlign::Bottom] {
+            let table = Table::grid()
+                .padding(1, 0)
+                .with_column(Column::default().width(8))
+                .with_column(Column::default().width(8).vertical(vertical))
+                .with_row_cells([
+                    TableEntry::measurable(Text::new("one\ntwo\nthree\nfour\nfive")),
+                    TableEntry::measurable(Text::styled(
+                        "marker",
+                        Style::new().link("https://example.com/cell"),
+                    )),
+                ]);
+            let group = Group::new().push(table);
+            assert_prefix(&group, &console, &console.options());
+            let first = rows(group.render(&console, &console.options().update_height_limit(1)));
+            assert!(!first[0].iter().any(|(_, style)| style.link.is_some()));
+        }
+    }
+
+    #[test]
+    fn allocated_layout_and_screen_prefixes_keep_alignment_and_skip_hidden_panes() {
+        struct Counted<'a>(&'a AtomicUsize);
+        impl Renderable for Counted<'_> {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Renderable::render("later", console, options)
+            }
+        }
+
+        let console = Console::builder().width(12).height(8).build();
+        for vertical in [VerticalAlignMethod::Middle, VerticalAlignMethod::Bottom] {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            // Layout owns its children; retain a shared counter for the hidden pane.
+            struct OwnedCounted(std::sync::Arc<AtomicUsize>);
+            impl Renderable for OwnedCounted {
+                fn render<'a>(
+                    &'a self,
+                    console: &Console,
+                    options: &ConsoleOptions,
+                ) -> Vec<Segment<'a>> {
+                    Counted(&self.0)
+                        .render(console, options)
+                        .into_iter()
+                        .map(Segment::into_owned)
+                        .collect()
+                }
+            }
+            let mut layout = Layout::new();
+            layout.split_column(vec![
+                Layout::from_renderable(
+                    Align::from_renderable(Text::new("top")).vertical(vertical),
+                )
+                .size(4),
+                Layout::from_renderable(OwnedCounted(std::sync::Arc::clone(&calls))),
+            ]);
+            let options = console.options().update_dimensions(12, 8);
+            let full = rows(layout.render(&console, &options));
+            calls.store(0, Ordering::Relaxed);
+            let limited = options.update_height_limit(2);
+            assert_eq!(rows(layout.render(&console, &limited)), full[..2]);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            {
+                let group = Group::new().push("start").push(&layout);
+                let full = rows(group.render(&console, &options));
+                calls.store(0, Ordering::Relaxed);
+                assert_eq!(
+                    rows(group.render(&console, &options.update_height_limit(3))),
+                    full[..3],
+                );
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+            }
+            let screen = Screen::new(layout);
+            assert_eq!(rows(screen.render(&console, &limited)), full[..2]);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            let group = Group::new().push("start").push(screen);
+            let full = rows(group.render(&console, &options));
+            calls.store(0, Ordering::Relaxed);
+            assert_eq!(
+                rows(group.render(&console, &options.update_height_limit(3))),
+                full[..3],
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn viewport_height_does_not_clip_scrolling_and_prefix_limits_do_not_fill() {
+        let console = Console::builder().width(10).height(1).build();
+        let mut options = console.options();
+        options.max_height = 0;
+        let tree = Tree::from_renderable(Text::new("one\ntwo\nthree"));
+        let group = Group::new()
+            .push(Columns::from_renderables([tree]).column_count(1))
+            .push("last");
+        assert_eq!(rows(group.render(&console, &options)).len(), 4);
+        assert_eq!(options.render_height_limit(), None);
+        assert_eq!(
+            rows(group.render(&console, &options.update_height_limit(3))).len(),
+            3
+        );
+        assert_eq!(group.render(&console, &options.update_height(3)), []);
+
+        let options = console.options().update_dimensions(10, 8);
+        let prefix = options.update_height_limit(2);
+        assert_eq!(prefix.height, Some(8));
+        assert_eq!(
+            console
+                .render_lines(&Text::new("x"), &prefix, None, false, false)
+                .len(),
+            2
+        );
+        let flowing = ConsoleOptions {
+            height: None,
+            ..prefix
+        };
+        assert_eq!(
+            console
+                .render_lines(&Text::new("x"), &flowing, None, false, false)
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_prefix_survives_nested_flowing_containers() {
+        use rich_rust::renderables::Json;
+
+        let value = serde_json::json!({"values": (0..500).collect::<Vec<_>>()});
+        let json = Json::from_data(&value).unwrap();
+        let tree = Tree::from_renderable(json);
+        let group = Group::new()
+            .push("JSON")
+            .push(Columns::from_renderables([tree]).column_count(1));
+        let console = Console::builder().width(24).height(600).build();
+        let full = rows(group.render(&console, &console.options()));
+        let clipped = rows(group.render(&console, &console.options().update_height(4)));
+        assert_eq!(clipped, full[..4]);
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn markdown_prefix_preserves_nested_blocks_and_inline_links() {
+        use rich_rust::renderables::Markdown;
+
+        let source = format!(
+            "# Document\n\n{}",
+            "> - [界 **item**](https://example.com/item)\n>   continuation\n\n".repeat(30)
+        );
+        let markdown = Markdown::new(&source);
+        let group = Group::new()
+            .push(Columns::from_renderables([Tree::from_renderable(markdown)]).column_count(1));
+        let console = Console::builder().width(24).height(400).build();
+        let full = rows(group.render(&console, &console.options()));
+        let clipped = rows(group.render(&console, &console.options().update_height(7)));
+        assert_eq!(clipped, full[..7]);
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn syntax_with_an_extreme_tab_stop_is_bounded_inside_flow() {
+        use rich_rust::renderables::Syntax;
+
+        let syntax = Syntax::new("\tlet value = 1;\nhidden", "rust")
+            .tab_size(usize::MAX)
+            .word_wrap(Some(usize::MAX));
+        let tree = Tree::from_renderable(syntax).child(TreeNode::from_renderable(Hidden));
+        let group = Group::new()
+            .push("code")
+            .push(Columns::from_renderables([tree]).column_count(1));
+        let console = Console::builder().width(12).height(10).build();
+        let visible = rows(group.render(&console, &console.options().update_height(3)));
+        assert_eq!(visible.len(), 3);
+        assert!(visible[1..].iter().flatten().all(|(ch, _)| *ch == ' '));
+
+        // ANSI themes leave blank code rows unpadded, so their terminators
+        // must survive clipping before an enclosing frame splits the rows.
+        let syntax = Syntax::new("a\n\nhidden", "rust").theme("ansi_dark");
+        let group = Group::new().push(syntax);
+        let panel = Panel::default().square().padding(0).with_renderable(group);
+        assert_prefix(&panel, &console, &console.options());
+    }
+}

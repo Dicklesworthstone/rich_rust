@@ -233,6 +233,9 @@ impl Rule {
 
 impl Renderable for Rule {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        if options.render_height() == 0 {
+            return Vec::new();
+        }
         self.render(options.max_width).into_iter().collect()
     }
 }

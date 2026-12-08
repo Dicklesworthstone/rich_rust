@@ -166,6 +166,19 @@ guides, gutters, and padding. Explicit height limits clip the resulting flow;
 labels and cells retain their natural heights. Their regression cases preserve
 blank lines, styles, hyperlinks, and responsive nested panels/tables.
 
+Nested flowing containers and Status forward `ConsoleOptions::height_limit` to
+Text, Markdown, JSON, Syntax and other built-in renderers. It bounds the visible
+prefix without stretching short children or changing viewport geometry; explicit
+`height` retains its allocation semantics. Panels preserve real border positions,
+Layout/Screen preserve their complete canvas, and fully hidden children are not
+rendered. Status restores the independent prefix through its top-aligned table
+cell without making flowing content fill a fixed height. Width measurement and
+alignment-dependent natural geometry retain their full-content fallbacks. Public
+and inline regressions compare exact styled
+prefixes, links, Unicode, natural panels, table alignment, hidden callbacks,
+zero-sized regions and extreme tab/padding values. This is a Rust composition
+contract; it does not claim bounded parsing or full Python API parity.
+
 Markdown implements `RichMeasure` for fitting Panels, Align, Columns, Groups,
 Trees and Table cells. Its parsed-content pass measures visible inline runs,
 container prefixes, heading frames, code padding and real Table geometry without

@@ -247,9 +247,7 @@ impl Renderable for Align<'_> {
     fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
         let mut frame = self.clone();
         frame.width = frame.width.min(options.max_width);
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if frame.width == 0 || height == 0 {
             return Vec::new();
         }
@@ -331,16 +329,27 @@ impl<R: Renderable> Renderable for RenderableAlign<'_, R> {
             .or(options.height)
             .map(|height| height.min(max_height));
         let max_height = height.unwrap_or(max_height);
-        if width == 0 || max_height == 0 {
+        let height_limit = options.render_height().min(max_height);
+        if width == 0 || height_limit == 0 {
             return Vec::new();
         }
         let mut child_options = options.update_width(width);
         child_options.size.width = width;
         child_options.size.height = child_options.size.height.min(max_height);
-        // Render natural content height before adding vertical space. Children
-        // still receive the height budget, so they cannot overflow their parent.
+        // The alignment canvas needs natural child geometry, without making
+        // short panels expand vertically. A top-left filled block can stop at
+        // the visible prefix; other alignments still need hidden rows to find
+        // the block's width or its vertical placement.
         child_options.height = None;
+        child_options.height_limit = height.map(|_| max_height);
         child_options.max_height = options.max_height.min(max_height);
+        if self.vertical == VerticalAlignMethod::Top
+            && self.frame.method == AlignMethod::Left
+            && self.pad
+            && (height.is_some() || options.render_height_limit().is_some())
+        {
+            child_options.height_limit = Some(height_limit);
+        }
         let child_width = if let Some(measure) = self.measure {
             // A parent's minimum describes the alignment canvas, not the
             // child's intrinsic width. Measure before asking expanding
@@ -387,7 +396,7 @@ impl<R: Renderable> Renderable for RenderableAlign<'_, R> {
         };
         let mut segments = Vec::new();
         let mut content_lines = lines.into_iter();
-        for row in 0..height {
+        for row in 0..height.min(height_limit) {
             if row > 0 {
                 segments.push(Segment::line());
             }
@@ -518,9 +527,7 @@ impl Renderable for AlignLines<'_> {
     fn render<'b>(&'b self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
         let mut frame = self.clone();
         frame.width = frame.width.min(options.max_width);
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if frame.width == 0 || height == 0 {
             return Vec::new();
         }
@@ -571,6 +578,127 @@ pub fn align_text(text: &str, width: usize, method: AlignMethod) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn styled_rows(segments: Vec<Segment<'_>>) -> Vec<Vec<(char, Option<Style>)>> {
+        let mut lines = split_lines(segments.into_iter());
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        lines
+            .into_iter()
+            .map(|line| {
+                line.into_iter()
+                    .flat_map(|segment| {
+                        segment
+                            .text
+                            .chars()
+                            .map(|character| (character, segment.style.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounded_alignment_preserves_hidden_widths_and_vertical_placement() {
+        use crate::text::Text;
+
+        let console = Console::builder().width(18).height(5).build();
+        let text = Text::styled(
+            "界\na wider hidden row\nend",
+            Style::new().bold().link("https://example.com/alignment"),
+        );
+        for width in [8, 18] {
+            for method in [AlignMethod::Left, AlignMethod::Center, AlignMethod::Right] {
+                for vertical in [
+                    VerticalAlignMethod::Top,
+                    VerticalAlignMethod::Middle,
+                    VerticalAlignMethod::Bottom,
+                ] {
+                    for canvas_height in [None, Some(9)] {
+                        let mut aligned = Align::from_renderable(&text)
+                            .method(method)
+                            .vertical(vertical)
+                            .pad_style(Style::new().italic());
+                        let mut measured = Align::from_measurable(&text)
+                            .method(method)
+                            .vertical(vertical)
+                            .pad_style(Style::new().italic());
+                        if let Some(height) = canvas_height {
+                            aligned = aligned.height(height);
+                            measured = measured.height(height);
+                        }
+                        let options = console.options().update_width(width);
+                        for renderable in [&aligned as &dyn Renderable, &measured] {
+                            let full = styled_rows(renderable.render(&console, &options));
+                            for limit in 0..=9 {
+                                assert_eq!(
+                                    styled_rows(
+                                        renderable
+                                            .render(&console, &options.update_height_limit(limit))
+                                    ),
+                                    full.iter().take(limit).cloned().collect::<Vec<_>>(),
+                                    "width={width}, method={method:?}, vertical={vertical:?}, height={canvas_height:?}, limit={limit}"
+                                );
+                            }
+                        }
+                    }
+                }
+                let unpadded = Align::from_renderable(&text).method(method).pad(false);
+                let options = console.options().update_width(width);
+                let full = styled_rows(unpadded.render(&console, &options));
+                assert_eq!(
+                    styled_rows(unpadded.render(&console, &options.update_height_limit(1))),
+                    full.into_iter().take(1).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_alignment_skips_empty_viewports_and_does_not_allocate_hidden_canvas() {
+        struct NeverRender;
+        impl Renderable for NeverRender {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("the viewport is empty");
+            }
+        }
+        impl RichMeasure for NeverRender {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                panic!("an empty viewport does not measure children");
+            }
+        }
+        let console = Console::builder().width(5).build();
+        let options = console.options();
+        let fitting = Align::from_measurable(NeverRender).center();
+        assert_eq!(
+            fitting.render(&console, &options.update_height_limit(0)),
+            []
+        );
+        for vertical in [
+            VerticalAlignMethod::Top,
+            VerticalAlignMethod::Middle,
+            VerticalAlignMethod::Bottom,
+        ] {
+            let tall = Align::from_renderable(crate::text::Text::new("x"))
+                .height(usize::MAX)
+                .vertical(vertical);
+            let plain: String = tall
+                .render(&console, &options.update_height_limit(3))
+                .into_iter()
+                .map(|segment| segment.text.into_owned())
+                .collect();
+            assert_eq!(
+                plain,
+                if vertical == VerticalAlignMethod::Top {
+                    "x    \n     \n     "
+                } else {
+                    "     \n     \n     "
+                }
+            );
+        }
+    }
 
     #[test]
     fn measured_alignment_fits_expanding_panels_before_centering_or_right_alignment() {

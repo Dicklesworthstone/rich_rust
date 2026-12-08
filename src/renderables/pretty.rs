@@ -225,9 +225,7 @@ impl<'a, T: Debug + 'a> Pretty<'a, T> {
 impl<T: Debug + ?Sized, Storage: Borrow<T>> Renderable for Pretty<'_, T, Storage> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = self.width(options);
-        let height = options
-            .height
-            .map_or(usize::MAX, |h| h.min(options.max_height));
+        let height = options.render_height();
         if width == 0 || height == 0 {
             return Vec::new();
         }
@@ -244,9 +242,7 @@ impl<T: Debug + ?Sized, Storage: Borrow<T>> Pretty<'_, T, Storage> {
         options: &ConsoleOptions,
     ) -> Vec<Segment<'static>> {
         let width = self.width(options);
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if width == 0 || height == 0 {
             return Vec::new();
         }
@@ -455,9 +451,7 @@ impl<T: Debug + ?Sized, Storage: Borrow<T>> Renderable for Inspect<'_, T, Storag
             .max_width
             .unwrap_or(usize::MAX)
             .min(options.max_width);
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if width == 0 || height == 0 {
             return Vec::new();
         }
@@ -487,10 +481,7 @@ impl<T: Debug + ?Sized, Storage: Borrow<T>> Renderable for Inspect<'_, T, Storag
             output.push(Segment::line());
         }
 
-        if options.height.is_some() {
-            child_options.height = Some(remaining);
-            child_options.max_height = remaining;
-        }
+        child_options = child_options.for_flow(remaining);
 
         let repr = format!("{:?}", self.value());
         if self.options.show_fields

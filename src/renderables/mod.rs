@@ -206,9 +206,7 @@ pub use syntax::{Syntax, SyntaxError};
 #[cfg(feature = "syntax")]
 impl Renderable for Syntax {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if options.max_width == 0 || height == 0 {
             return Vec::new();
         }
@@ -217,7 +215,7 @@ impl Renderable for Syntax {
         } else {
             self.render_for_console_with_height(options.max_width, height)
         };
-        truncate_rendered_height(segments, height)
+        truncate_rendered_prefix(segments, height, options.height_limit.is_some())
     }
 }
 
@@ -231,21 +229,29 @@ pub use markdown::Markdown;
 #[cfg(feature = "markdown")]
 impl Renderable for Markdown {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if options.max_width == 0 || height == 0 {
             return Vec::new();
         }
-        truncate_rendered_height(
+        truncate_rendered_prefix(
             self.render_with_theme(options.max_width, Some(console), height),
             height,
+            options.height_limit.is_some(),
         )
     }
 }
 
+#[cfg(feature = "markdown")]
+fn truncate_rendered_height(segments: Vec<Segment<'_>>, height: usize) -> Vec<Segment<'_>> {
+    truncate_rendered_prefix(segments, height, false)
+}
+
 #[cfg(any(feature = "syntax", feature = "markdown"))]
-fn truncate_rendered_height(mut segments: Vec<Segment<'_>>, height: usize) -> Vec<Segment<'_>> {
+fn truncate_rendered_prefix(
+    mut segments: Vec<Segment<'_>>,
+    height: usize,
+    keep_terminator: bool,
+) -> Vec<Segment<'_>> {
     if height == usize::MAX {
         return segments;
     }
@@ -255,6 +261,7 @@ fn truncate_rendered_height(mut segments: Vec<Segment<'_>>, height: usize) -> Ve
             continue;
         }
         if let Some((end, _)) = segment.text.match_indices('\n').nth(remaining - 1) {
+            let end = end + usize::from(keep_terminator);
             if end == 0 {
                 segments.truncate(index);
             } else {
@@ -279,9 +286,7 @@ pub use json::{Json, JsonError, JsonTheme};
 impl Renderable for Json {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = options.max_width;
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if width == 0 || height == 0 {
             return Vec::new();
         }

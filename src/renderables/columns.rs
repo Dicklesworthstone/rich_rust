@@ -505,7 +505,7 @@ impl<'a> Columns<'a> {
         console: &Console,
         options: &ConsoleOptions,
     ) -> Vec<Vec<Segment<'a>>> {
-        if options.max_width == 0 || options.max_height == 0 {
+        if options.max_width == 0 || options.render_height() == 0 {
             return vec![Vec::new()];
         }
         let mut lines = match item {
@@ -520,7 +520,7 @@ impl<'a> Columns<'a> {
             ColumnItem::Renderable(child) => Self::render_child(&**child, console, options),
             ColumnItem::Measurable(child) => Self::render_child(&**child, console, options),
         };
-        lines.truncate(options.max_height);
+        lines.truncate(options.render_height());
         for line in &mut lines {
             *line = adjust_line_length(std::mem::take(line), options.max_width, None, false);
         }
@@ -551,9 +551,7 @@ impl<'a> Columns<'a> {
             .max_width
             .unwrap_or(options.max_width)
             .min(options.max_width);
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if self.items.is_empty() || height == 0 {
             return Vec::new();
         }
@@ -578,14 +576,11 @@ impl<'a> Columns<'a> {
                 let lines = if let Some(item_idx) = self.item_index(row_idx, col_idx, num_columns) {
                     let effective_padding = self.padding.min(column_width / 2);
                     let content_width = column_width - effective_padding * 2;
-                    let mut child_options = options.update_width(content_width);
+                    let mut child_options = options
+                        .for_flow(remaining_height)
+                        .update_width(content_width);
                     child_options.min_width = content_width;
                     child_options.size.width = content_width;
-                    child_options.size.height = child_options.size.height.min(remaining_height);
-                    child_options.max_height = remaining_height;
-                    // The cell may use up to the remaining space but should not
-                    // stretch a child to fill the entire columns container.
-                    child_options.height = None;
                     self.render_item(&self.items[item_idx], console, &child_options)
                         .into_iter()
                         .map(|line| {
@@ -1302,7 +1297,7 @@ mod tests {
                 options: &ConsoleOptions,
             ) -> Vec<Segment<'b>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(options.max_height, 2);
+                assert_eq!(options.height_limit, Some(2));
                 assert_eq!(options.height, None);
                 vec![Segment::new("one\n\nthree\n", None)]
             }

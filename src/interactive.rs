@@ -382,12 +382,14 @@ impl StatusDisplay {
         spinner_width: usize,
         content_width: usize,
         height: Option<usize>,
+        height_limit: Option<usize>,
     ) -> Table {
         let measured = matches!(content, StatusContent::Measurable(_));
         let child = StatusChild {
             content,
             max_width: content_width,
             height,
+            height_limit,
         };
         let entry = if measured {
             TableEntry::measurable(child)
@@ -403,19 +405,21 @@ impl StatusDisplay {
     }
 }
 
-/// A status has one top-aligned content row, so a fixed-height status may pass
-/// that height to its child. General tables remove child height constraints to
-/// determine natural row heights and support other vertical alignments.
+/// A status has one top-aligned content row, so its child can retain the exact
+/// allocation and independent visible prefix. General tables remove both
+/// constraints to determine natural heights for other vertical alignments.
 struct StatusChild {
     content: StatusContent,
     max_width: usize,
     height: Option<usize>,
+    height_limit: Option<usize>,
 }
 
 impl Renderable for StatusChild {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let mut options = options.clone();
         options.height = self.height;
+        options.height_limit = self.height_limit;
         if let Some(height) = self.height {
             options.max_height = height;
         }
@@ -433,7 +437,7 @@ impl RichMeasure for StatusChild {
 
 impl Renderable for StatusDisplay {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let height = options.height.map(|height| height.min(options.max_height));
+        let height = options.render_height_limit();
         if options.max_width == 0 || height == Some(0) {
             return Vec::new();
         }
@@ -459,7 +463,14 @@ impl Renderable for StatusDisplay {
                         .map(Segment::into_owned)
                         .collect();
                 }
-                let table = Self::grid(content, frame, spinner_width, content_width, height);
+                let table = Self::grid(
+                    content,
+                    frame,
+                    spinner_width,
+                    content_width,
+                    options.height.map(|height| height.min(options.max_height)),
+                    options.height_limit,
+                );
                 Renderable::render(&table, console, options)
                     .into_iter()
                     .map(Segment::into_owned)
@@ -499,6 +510,7 @@ impl RichMeasure for StatusDisplay {
                     Text::new(frame),
                     spinner_width,
                     content_width,
+                    None,
                     None,
                 )
                 .rich_measure(console, options)

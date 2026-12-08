@@ -1060,13 +1060,14 @@ struct ConsoleOptions {
     max_width: usize,                 // Maximum width constraint
     is_terminal: bool,                // Output is a terminal (vs file/pipe)
     encoding: String,                 // Output encoding (e.g., "utf-8")
-    max_height: usize,                // Maximum height for rendering
+    max_height: usize,                // Viewport height; caps explicit allocation
     justify: Option<JustifyMethod>,   // Default justification
     overflow: Option<OverflowMethod>, // Default overflow handling
     no_wrap: Option<bool>,            // Default no_wrap setting
     highlight: Option<bool>,          // Enable highlighting
     markup: Option<bool>,             // Parse markup in strings
     height: Option<usize>,            // Explicit height override
+    height_limit: Option<usize>,      // Visible prefix without filling a box
 }
 
 impl ConsoleOptions {
@@ -1090,6 +1091,26 @@ impl ConsoleOptions {
 ```
 
 ### 7.3 Console Structure
+
+The Rust adapter distinguishes allocation from a visible prefix. An explicit
+`height` allocates up to `max_height` rows. Independent `height_limit` clips output
+without changing `size`, `max_height`, natural child height or layout split
+positions. `render_height_limit()` combines both constraints when present and
+returns `None` when output may scroll; `render_height()` uses `usize::MAX` for that
+unbounded case. `update_height_limit` preserves the existing allocation.
+
+Group, Columns and Tree clear the child's exact allocation while forwarding the
+remaining prefix. Text and the Markdown, Syntax and JSON adapters consume this
+budget before retaining rows. Panel and Padding reserve only preceding decoration
+when passing a prefix inward; a hidden bottom border is not inserted early.
+Console row composition fills only explicit allocations. Layout divides its
+complete canvas before rendering intersecting child regions, and Screen retains
+its alignment canvas. Zero budgets return before child rendering.
+
+Width measurement remains independent of the visible prefix. Unmeasured fitting
+wrappers, horizontal/vertical alignment and Table cell alignment retain the
+natural geometry they need before cropping. Hidden source parsing, Debug
+formatting and those geometry passes are not bounded by the output budget.
 
 ```rust
 struct Console {

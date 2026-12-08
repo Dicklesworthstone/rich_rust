@@ -892,6 +892,21 @@ adding a blank row after an already terminated panel or table. Explicit height
 limits apply to the combined flow. Owned groups support Live and Layout;
 borrowed children work when their lifetimes permit them.
 
+Finite row budgets pass through nested Group, Columns, Tree and Status content,
+including Text, Markdown, JSON and Syntax. `ConsoleOptions::height_limit` bounds
+the visible prefix without making a short child fill that space. Use
+`options.update_height_limit(rows)` to clip an existing allocation and
+`options.render_height_limit()` when implementing a custom renderable. An explicit
+`height` still allocates space and is capped by `max_height`; a prefix-only limit
+leaves viewport dimensions unchanged and can exceed the terminal's height.
+
+Clipped panels keep their original borders and padding, and Layout/Screen retain
+their split positions and alignment. Children entirely below the prefix are
+skipped. Width measurement, unmeasured fitting blocks, centered/right-aligned
+blocks and vertically aligned table cells may still need hidden content to
+determine their natural geometry. These fallbacks preserve the same styled prefix
+as a full render.
+
 `fit(true)` is now the default and controls natural-width measurement, matching
 Python Rich's meaning of the option. It no longer concatenates children inline.
 Use `push_measurable` for natural widths and `push` for unmeasured children,

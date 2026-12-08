@@ -1118,10 +1118,7 @@ impl ProgressBar {
 
 impl Renderable for ProgressBar {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        if options
-            .height
-            .is_some_and(|height| height.min(options.max_height) == 0)
-        {
+        if options.render_height() == 0 {
             return Vec::new();
         }
         self.render_with_theme(options.max_width, Some(console))
@@ -2109,7 +2106,8 @@ impl ProgressDisplay {
 
 impl Renderable for ProgressDisplay {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        if options.max_width == 0 || options.height == Some(0) {
+        let height = options.render_height();
+        if options.max_width == 0 || height == 0 {
             return Vec::new();
         }
         let segments = if let Some(columns) = &self.columns {
@@ -2135,6 +2133,7 @@ impl Renderable for ProgressDisplay {
             self.tasks
                 .iter()
                 .filter(|task| task.visible)
+                .take(height)
                 .flat_map(|task| Self::render_row(task, options.max_width, Some(console)))
                 .collect::<Vec<_>>()
         };
@@ -2150,11 +2149,7 @@ impl Renderable for ProgressDisplay {
         }
         lines
             .into_iter()
-            .take(
-                options
-                    .height
-                    .map_or(usize::MAX, |height| height.min(options.max_height)),
-            )
+            .take(height)
             .flat_map(|line| {
                 let mut line =
                     crate::segment::adjust_line_length(line, options.max_width, None, false);

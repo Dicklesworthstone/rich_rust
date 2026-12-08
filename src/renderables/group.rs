@@ -143,9 +143,7 @@ impl<'a> Group<'a> {
 
 impl Renderable for Group<'_> {
     fn render(&self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'_>> {
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if options.max_width == 0 || height == 0 {
             return Vec::new();
         }
@@ -159,12 +157,9 @@ impl Renderable for Group<'_> {
             if remaining <= usize::from(needs_separator) {
                 break;
             }
-            let mut child_options = options.clone();
             // Flow children retain their natural height; a panel must not
             // stretch to consume the entire group's allocation.
-            child_options.height = None;
-            child_options.max_height = remaining - usize::from(needs_separator);
-            child_options.size.height = options.size.height.min(child_options.max_height);
+            let child_options = options.for_flow(remaining - usize::from(needs_separator));
             let child_segments = child.render(console, &child_options);
 
             let has_text = child_segments
@@ -181,6 +176,10 @@ impl Renderable for Group<'_> {
                     // Keep spans and hyperlinks intact when the last visible
                     // row ends part-way through a styled multiline segment.
                     if let Some((end, _)) = segment.text.match_indices('\n').nth(height - row - 1) {
+                        // Flow consumers discard a final newline sentinel.
+                        // Retain this actual row terminator so an empty last
+                        // visible row survives another enclosing container.
+                        let end = end + usize::from(options.height_limit.is_some());
                         if end > 0 {
                             segment.text = segment.text[..end].to_owned().into();
                             segments.push(segment.into_owned());
@@ -1046,8 +1045,9 @@ mod tests {
             ) -> Vec<Segment<'a>> {
                 assert_eq!(console.tab_size(), 3);
                 assert_eq!(options.max_width, 8);
-                assert_eq!(options.max_height, self.remaining);
-                assert_eq!(options.size.height, self.remaining);
+                assert_eq!(options.max_height, 3);
+                assert_eq!(options.size.height, 3);
+                assert_eq!(options.height_limit, Some(self.remaining));
                 assert_eq!(options.height, None);
                 assert_eq!(options.markup, Some(false));
                 vec![Segment::new(self.content, None)]

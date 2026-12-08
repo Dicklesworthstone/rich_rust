@@ -471,9 +471,10 @@ impl From<Vec<Cell>> for Row {
 
 /// A data table with columns and rows.
 ///
-/// An explicit [`ConsoleOptions::height`] limits rendered output to the first
-/// physical rows, capped by [`ConsoleOptions::max_height`]. With no explicit
-/// height, the full table is rendered for normal scrolling output.
+/// [`ConsoleOptions::height_limit`] limits output to a prefix of physical rows.
+/// An explicit [`ConsoleOptions::height`] also limits the prefix, capped by
+/// [`ConsoleOptions::max_height`]. Without either bound, the full table is
+/// rendered for normal scrolling output.
 #[derive(Debug, Clone)]
 pub struct Table {
     /// Column definitions.
@@ -1395,6 +1396,7 @@ impl Table {
         options.max_width = width;
         options.size.width = width;
         options.height = None;
+        options.height_limit = None;
         Measurement::get(console, &options, Some(child))
     }
 
@@ -1412,6 +1414,9 @@ impl Table {
         options.max_width = width;
         options.size.width = width;
         options.height = None;
+        // Vertical alignment depends on the complete natural height of every
+        // cell in this row, including content below the visible table prefix.
+        options.height_limit = None;
         let mut text = Text::new("");
         for segment in child.render(console, &options) {
             if segment.is_control() {
@@ -2158,7 +2163,7 @@ impl Renderable for Table {
             TableRenderOptions {
                 max_width: options.max_width,
                 safe_box: self.safe_box.unwrap_or_else(|| console.safe_box()),
-                height: options.height.map(|height| height.min(options.max_height)),
+                height: options.render_height_limit(),
                 omitted_row_widths: &[],
             },
             &self.role_styles(Some(console)),

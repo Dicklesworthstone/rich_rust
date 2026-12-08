@@ -60,7 +60,7 @@ impl<R: Renderable> Screen<R> {
             .unwrap_or(options.size.height)
             .min(options.size.height)
             .min(options.max_height);
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || options.render_height() == 0 {
             return Vec::new();
         }
         let mut child_options = options.update_dimensions(width, height);

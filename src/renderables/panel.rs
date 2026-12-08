@@ -386,7 +386,8 @@ impl<'a> Panel<'a> {
 
     fn render_content(&self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let height = self.effective_height(options);
-        if options.max_width == 0 || height == Some(0) {
+        let height_limit = options.render_height();
+        if options.max_width == 0 || height == Some(0) || height_limit == 0 {
             return Vec::new();
         }
         let mut plain;
@@ -396,6 +397,7 @@ impl<'a> Panel<'a> {
                     options.max_width,
                     None,
                     height,
+                    height_limit,
                     console.safe_box(),
                     lines.clone(),
                 );
@@ -408,6 +410,7 @@ impl<'a> Panel<'a> {
                         options.max_width,
                         None,
                         height,
+                        height_limit,
                         console.safe_box(),
                         Vec::new(),
                     );
@@ -453,7 +456,18 @@ impl<'a> Panel<'a> {
         // content over optional vertical padding as on the preformatted path.
         child_options.height = height.map(|height| height.saturating_sub(2));
         child_options.max_height = child_options.height.unwrap_or(usize::MAX);
-        let lines = if content_width == 0 || child_options.height == Some(0) {
+        // A visible prefix does not reserve the bottom border or padding. In
+        // an explicitly sized frame, optional vertical padding depends on the
+        // natural content height, so retain that geometry before clipping.
+        child_options.height_limit = if height.is_none() || frame.padding.vertical() == 0 {
+            options
+                .render_height_limit()
+                .map(|limit| limit.saturating_sub(1).saturating_sub(frame.padding.top))
+        } else {
+            None
+        };
+        let lines = if content_width == 0 || child_options.render_height() == 0 || height_limit == 1
+        {
             Vec::new()
         } else {
             // Text rendering inserts only internal newlines. Its final empty
@@ -467,6 +481,7 @@ impl<'a> Panel<'a> {
             options.max_width,
             Some(width),
             height,
+            height_limit,
             console.safe_box(),
             lines,
         )
@@ -477,6 +492,7 @@ impl<'a> Panel<'a> {
         max_width: usize,
         measured_width: Option<usize>,
         height: Option<usize>,
+        height_limit: usize,
         default_safe: bool,
         mut content_lines: Vec<Vec<Segment<'s>>>,
     ) -> Vec<Segment<'s>> {
@@ -497,7 +513,8 @@ impl<'a> Panel<'a> {
             requested_width.unwrap_or(min_width).min(max_width)
         };
 
-        if panel_width == 0 || height == Some(0) {
+        let height_limit = height_limit.min(height.unwrap_or(usize::MAX));
+        if panel_width == 0 || height_limit == 0 {
             return Vec::new();
         }
 
@@ -534,10 +551,12 @@ impl<'a> Panel<'a> {
 
         let mut pad_top = self.padding.top;
         let mut pad_bottom = self.padding.bottom;
+        let mut content_height = content_lines.len();
         if let Some(height) = height {
             let max_inner_lines = height.saturating_sub(2);
             if content_lines.len() > max_inner_lines {
                 content_lines.truncate(max_inner_lines);
+                content_height = max_inner_lines;
                 pad_top = 0;
                 pad_bottom = 0;
             } else {
@@ -550,24 +569,19 @@ impl<'a> Panel<'a> {
                 }
 
                 let max_content_lines = max_inner_lines.saturating_sub(pad_top + pad_bottom);
-                if content_lines.len() < max_content_lines {
-                    content_lines.extend(
-                        std::iter::repeat_with(Vec::new)
-                            .take(max_content_lines - content_lines.len()),
-                    );
-                }
+                content_height = max_content_lines;
             }
         }
 
         if panel_width == 1 {
-            let body_rows = content_lines
-                .len()
+            let body_rows = content_height
                 .saturating_add(pad_top)
                 .saturating_add(pad_bottom);
             let edges = std::iter::once(box_chars.top[0])
                 .chain(std::iter::repeat_n(box_chars.head[0], body_rows))
                 .chain(std::iter::once(box_chars.bottom[0]));
             return edges
+                .take(height_limit)
                 .flat_map(|edge| {
                     [
                         Segment::new(edge.to_string(), Some(self.border_style.clone())),
@@ -582,9 +596,11 @@ impl<'a> Panel<'a> {
         // Top border with optional title
         segments.extend(self.render_top_border(box_chars, inner_width));
         segments.push(Segment::line());
+        let mut remaining = height_limit - 1;
 
         // Top padding
-        for _ in 0..pad_top {
+        let visible_top = pad_top.min(remaining);
+        for _ in 0..visible_top {
             segments.push(Segment::new(
                 box_chars.head[0].to_string(),
                 Some(self.border_style.clone()),
@@ -599,12 +615,18 @@ impl<'a> Panel<'a> {
             ));
             segments.push(Segment::line());
         }
+        remaining -= visible_top;
 
         // Content lines
         let left_pad = " ".repeat(pad_left);
         let right_pad = " ".repeat(pad_right);
 
-        for line in content_lines {
+        let visible_content = content_height.min(remaining);
+        for line in content_lines
+            .into_iter()
+            .chain(std::iter::repeat_with(Vec::new))
+            .take(visible_content)
+        {
             // Left border
             segments.push(Segment::new(
                 box_chars.head[0].to_string(),
@@ -651,9 +673,11 @@ impl<'a> Panel<'a> {
             ));
             segments.push(Segment::line());
         }
+        remaining -= visible_content;
 
         // Bottom padding
-        for _ in 0..pad_bottom {
+        let visible_bottom = pad_bottom.min(remaining);
+        for _ in 0..visible_bottom {
             segments.push(Segment::new(
                 box_chars.head[0].to_string(),
                 Some(self.border_style.clone()),
@@ -668,10 +692,13 @@ impl<'a> Panel<'a> {
             ));
             segments.push(Segment::line());
         }
+        remaining -= visible_bottom;
 
         // Bottom border with optional subtitle
-        segments.extend(self.render_bottom_border(box_chars, inner_width));
-        segments.push(Segment::line());
+        if remaining > 0 {
+            segments.extend(self.render_bottom_border(box_chars, inner_width));
+            segments.push(Segment::line());
+        }
 
         segments
     }
@@ -948,6 +975,11 @@ impl<R: RichMeasure> RichMeasure for RenderablePanel<'_, R> {
 impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
     fn render<'b>(&'b self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
         let frame = &self.frame;
+        let height = frame.effective_height(options);
+        let height_limit = options.render_height();
+        if options.max_width == 0 || height == Some(0) || height_limit == 0 {
+            return Vec::new();
+        }
         let mut width = frame
             .width
             .unwrap_or(options.max_width)
@@ -981,7 +1013,6 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
             .saturating_sub(frame.padding.left)
             .saturating_sub(frame.padding.right)
             .max(inner_width.min(1));
-        let height = frame.effective_height(options);
         let interior_height = |h: usize| {
             h.saturating_sub(2)
                 .saturating_sub(frame.padding.top)
@@ -992,12 +1023,32 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
         child_options.height = height.map(interior_height);
         child_options.max_height =
             height.map_or_else(|| interior_height(options.max_height), interior_height);
+        // Fitting an unmeasured child needs its widest natural row, including
+        // rows below the visible prefix. Other frames can bound child output
+        // without changing their width or manufacturing a bottom border.
+        let known_width = frame.expand || frame.width.is_some() || measured_width.is_some();
+        child_options.height_limit =
+            if known_width && (height.is_none() || frame.padding.vertical() == 0) {
+                options
+                    .render_height_limit()
+                    .map(|limit| limit.saturating_sub(1).saturating_sub(frame.padding.top))
+            } else {
+                None
+            };
+        if let Some(limit) = child_options.height_limit {
+            let limit = limit.min(child_options.height.unwrap_or(usize::MAX));
+            child_options.height_limit = Some(limit);
+        }
 
-        if child_width == 0 || child_options.height == Some(0) {
+        if child_width == 0
+            || child_options.render_height() == 0
+            || (height_limit == 1 && known_width)
+        {
             return frame.render_lines(
                 options.max_width,
                 measured_width,
                 height,
+                height_limit,
                 console.safe_box(),
                 Vec::new(),
             );
@@ -1012,6 +1063,7 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
             options.max_width,
             measured_width,
             height,
+            height_limit,
             console.safe_box(),
             lines,
         )
@@ -1036,6 +1088,173 @@ mod tests {
     use super::*;
     use crate::segment::split_lines;
     use crate::style::Attributes;
+
+    fn styled_rows(segments: Vec<Segment<'_>>) -> Vec<Vec<(char, Option<Style>)>> {
+        let mut lines = split_lines(segments.into_iter());
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        lines
+            .into_iter()
+            .map(|line| {
+                line.into_iter()
+                    .flat_map(|segment| {
+                        segment
+                            .text
+                            .chars()
+                            .map(|character| (character, segment.style.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounded_panel_prefix_preserves_frame_geometry_and_source_styles() {
+        let console = Console::builder()
+            .width(18)
+            .height(5)
+            .safe_box(true)
+            .build();
+        let mut text = Text::styled(
+            "a\t界\nwidest hidden row\n\nlast",
+            Style::new().bold().link("https://example.com/panel"),
+        );
+        text.tab_size = 4;
+        for width in [1, 8, 18] {
+            for fixed_height in [None, Some(4), Some(9)] {
+                let mut panel = Panel::from_rich_text(&text, width)
+                    .padding((2, 1))
+                    .title("T")
+                    .subtitle("S");
+                if let Some(height) = fixed_height {
+                    panel = panel.height(height);
+                }
+                let child = panel.clone().with_renderable(&text);
+                let fitting_frame = Panel {
+                    width: None,
+                    expand: false,
+                    ..panel.clone()
+                };
+                let fitting = fitting_frame.clone().with_renderable(&text);
+                let measured = fitting_frame.with_measurable(&text);
+                let options = console.options().update_width(width);
+                for renderable in [&panel as &dyn Renderable, &child, &fitting, &measured] {
+                    let full = styled_rows(renderable.render(&console, &options));
+                    for limit in 0..=5 {
+                        let limited = styled_rows(
+                            renderable.render(&console, &options.update_height_limit(limit)),
+                        );
+                        assert_eq!(
+                            limited,
+                            full.iter().take(limit).cloned().collect::<Vec<_>>(),
+                            "width={width}, height={fixed_height:?}, limit={limit}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // The final available row remains content when the physical viewport
+        // is also the prefix limit; the lower border is still below it.
+        let panel = Panel::from_text("a\nb\nc\nd\ne").padding(0);
+        let options = console.options();
+        let full = styled_rows(Renderable::render(&panel, &console, &options));
+        assert_eq!(
+            styled_rows(Renderable::render(
+                &panel,
+                &console,
+                &options.update_height_limit(5)
+            )),
+            full.into_iter().take(5).collect::<Vec<_>>()
+        );
+        for source in ["a\n\nhidden", "\n\nhidden"] {
+            let child = Panel::default()
+                .padding(0)
+                .with_renderable(Text::new(source));
+            let full = styled_rows(child.render(&console, &options));
+            for limit in 1..=4 {
+                assert_eq!(
+                    styled_rows(child.render(&console, &options.update_height_limit(limit))),
+                    full.iter().take(limit).cloned().collect::<Vec<_>>(),
+                    "blank boundary: source={source:?}, limit={limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_panel_skips_hidden_children_and_does_not_allocate_hidden_canvas_rows() {
+        struct NeverRender;
+        impl Renderable for NeverRender {
+            fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+                panic!("the child is below the visible prefix");
+            }
+        }
+        impl RichMeasure for NeverRender {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                panic!("an empty viewport does not measure children");
+            }
+        }
+        let console = Console::builder().width(5).safe_box(true).build();
+        let options = console.options();
+        let fitting = Panel::default().expand(false).with_measurable(NeverRender);
+        assert_eq!(
+            fitting.render(&console, &options.update_height_limit(0)),
+            []
+        );
+        let padded = Panel::default()
+            .padding(PaddingDimensions::new(usize::MAX, 0, usize::MAX, 0))
+            .with_renderable(NeverRender);
+        let plain: String = padded
+            .render(&console, &options.update_height_limit(3))
+            .into_iter()
+            .map(|segment| segment.text.into_owned())
+            .collect();
+        assert_eq!(plain, "+---+\n|   |\n|   |\n");
+
+        let tall = Panel::from_text("x").padding(0).height(usize::MAX);
+        let plain: String = Renderable::render(&tall, &console, &options.update_height_limit(3))
+            .into_iter()
+            .map(|segment| segment.text.into_owned())
+            .collect();
+        assert_eq!(plain, "+---+\n|x  |\n|   |\n");
+    }
+
+    #[test]
+    fn bounded_panel_keeps_nested_dashboard_regions_at_their_original_sizes() {
+        use crate::renderables::{Layout, Screen};
+
+        let console = Console::builder()
+            .width(12)
+            .height(10)
+            .safe_box(true)
+            .build();
+        let mut layout = Layout::new();
+        layout.split_column(vec![
+            Layout::from_renderable(Text::new("upper\nsecond\nthird")).ratio(2),
+            Layout::from_renderable(Text::new("lower")),
+        ]);
+        let panel = Panel::default()
+            .padding((1, 0))
+            .with_renderable(layout.clone());
+        let screen = Panel::default()
+            .padding((1, 0))
+            .height(9)
+            .with_renderable(Screen::new(layout));
+        let options = console.options();
+        for renderable in [&panel as &dyn Renderable, &screen] {
+            let full = styled_rows(renderable.render(&console, &options));
+            for limit in 0..=10 {
+                assert_eq!(
+                    styled_rows(renderable.render(&console, &options.update_height_limit(limit))),
+                    full.iter().take(limit).cloned().collect::<Vec<_>>(),
+                    "limit={limit}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_panel_from_text() {

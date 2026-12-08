@@ -391,6 +391,7 @@ impl<'a> TreeNode<'a> {
                     .saturating_sub(icon_width)
                     .min(child_width);
                 child_options.height = None;
+                child_options.height_limit = None;
                 let child = match &self.label {
                     TreeLabel::Measurable(child) => Some(&**child as &dyn RichMeasure),
                     _ => None,
@@ -642,7 +643,7 @@ impl<'a> Tree<'a> {
             options,
             segments: Vec::new(),
             remaining_height: options
-                .and_then(|options| options.height.map(|height| height.min(options.max_height)))
+                .and_then(ConsoleOptions::render_height_limit)
                 .unwrap_or(usize::MAX),
         };
         let styles = TreeStyles {
@@ -708,7 +709,18 @@ impl<'a> Tree<'a> {
                     label.overflow = options.overflow.unwrap_or(label.overflow);
                     label.no_wrap = options.no_wrap.unwrap_or(label.no_wrap);
                     label.justify = options.justify.unwrap_or(label.justify);
-                    label.wrap(options.max_width.saturating_sub(prefix_width))
+                    let width = options.max_width.saturating_sub(prefix_width);
+                    if width == 0 || state.remaining_height == usize::MAX {
+                        label.wrap(width)
+                    } else {
+                        label.wrap_visible(
+                            width,
+                            state.remaining_height,
+                            label.justify,
+                            label.overflow,
+                            label.no_wrap,
+                        )
+                    }
                 } else {
                     label.expand_tabs(label.tab_size).split_lines()
                 };
@@ -747,16 +759,13 @@ impl<'a> Tree<'a> {
                     .map_or(0, crate::cells::cell_len)
                     .min(label_width);
                 let child_width = label_width - icon_width;
-                let mut child_options = options.update_width(child_width);
+                let mut child_options = options
+                    .for_flow(state.remaining_height)
+                    .update_width(child_width);
                 child_options.min_width = options
                     .min_width
                     .saturating_sub(prefix_width.saturating_add(icon_width))
                     .min(child_width);
-                // A tree is a vertical flow. Giving a label an exact height
-                // makes expanding panels/layouts consume space meant for later
-                // nodes. Retain the upper bound, then clip the complete tree.
-                child_options.height = None;
-                child_options.max_height = options.max_height.min(state.remaining_height);
                 let mut lines = if child_width == 0 {
                     vec![Vec::new()]
                 } else {
@@ -984,6 +993,7 @@ impl RichMeasure for Tree<'_> {
                 .saturating_sub(prefix_width)
                 .min(label_width);
             label_options.height = None;
+            label_options.height_limit = None;
             measurement = measurement.union(
                 &node
                     .measure_label(console, &label_options)
@@ -1793,7 +1803,7 @@ mod tests {
                     options.min_width,
                     options.max_width,
                     options.height,
-                    options.max_height,
+                    options.render_height(),
                 ));
                 vec![Segment::new("x".repeat(options.max_width), None)]
             }

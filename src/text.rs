@@ -1538,6 +1538,19 @@ impl Text {
         overflow: OverflowMethod,
         no_wrap: bool,
     ) -> Vec<Self> {
+        self.wrap_visible_with_remainder(width, height, justify, overflow, no_wrap)
+            .0
+    }
+
+    /// Return whether a logical row remains without laying out hidden content.
+    fn wrap_visible_with_remainder(
+        &self,
+        width: usize,
+        height: usize,
+        justify: JustifyMethod,
+        overflow: OverflowMethod,
+        no_wrap: bool,
+    ) -> (Vec<Self>, bool) {
         let mut cursor = RenderLines::new(self, width, overflow, no_wrap);
         let mut rows = Vec::new();
         for _ in 0..height {
@@ -1574,7 +1587,12 @@ impl Text {
             }
             rows.push(row);
         }
-        rows
+        // A cropped, nonwrapping row can still have hidden characters from
+        // this same logical line. Only a newline introduces another row; no
+        // tab expansion or layout of that suffix is necessary to check it.
+        let has_more =
+            !cursor.finished && (!cursor.skip_line || cursor.characters.remaining.contains('\n'));
+        (rows, has_more)
     }
 
     /// Expand inter-word spaces on a nonfinal wrapped line.
@@ -1819,11 +1837,7 @@ impl Text {
 impl Renderable for Text {
     fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = options.max_width;
-        // max_height describes the viewport even for scrolling output. Only an
-        // explicit height allocates a bounded region and permits clipping.
-        let height = options
-            .height
-            .map_or(usize::MAX, |height| height.min(options.max_height));
+        let height = options.render_height();
         if width == 0 || height == 0 {
             return Vec::new();
         }
@@ -1831,7 +1845,7 @@ impl Renderable for Text {
         let justify = options.justify.unwrap_or(self.justify);
         let overflow = options.overflow.unwrap_or(self.overflow);
         let no_wrap = options.no_wrap.unwrap_or(self.no_wrap);
-        let lines = if height == usize::MAX {
+        let (lines, has_more) = if height == usize::MAX {
             if !self.plain.contains(['\n', '\t'])
                 && self.cell_len() <= width
                 && matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
@@ -1842,12 +1856,13 @@ impl Renderable for Text {
             text.justify = justify;
             text.overflow = overflow;
             text.no_wrap = no_wrap;
-            text.wrap(width)
+            (text.wrap(width), false)
         } else {
-            self.wrap_visible(width, height, justify, overflow, no_wrap)
+            self.wrap_visible_with_remainder(width, height, justify, overflow, no_wrap)
         };
 
         let mut segments = Vec::new();
+        let mut final_row_empty = false;
         for (index, mut line) in lines.into_iter().enumerate() {
             // no_wrap still crops/ellipsizes when requested. A wide character
             // that cannot fit a single-cell line is also handled here.
@@ -1855,10 +1870,18 @@ impl Renderable for Text {
             if matches!(justify, JustifyMethod::Center | JustifyMethod::Right) {
                 line.pad(width, justify);
             }
+            final_row_empty = line.is_empty();
             if index > 0 {
                 segments.push(Segment::line());
             }
             segments.extend(line.render("").into_iter().map(Segment::into_owned));
+        }
+        // Flow containers discard the empty row after a final terminator.
+        // Terminate an actual retained blank row at a clipped boundary so it
+        // cannot be mistaken for that sentinel. A natural trailing newline or
+        // unterminated final row keeps its existing representation.
+        if options.height_limit.is_some() && final_row_empty && has_more {
+            segments.push(Segment::line());
         }
         segments
     }
@@ -2213,6 +2236,53 @@ mod tests {
             .map(|segment| segment.text.as_ref())
             .collect();
         assert_eq!(plain, "a\nb");
+    }
+
+    #[test]
+    fn flow_prefix_terminates_retained_blank_rows_without_adding_natural_rows() {
+        let console = Console::builder().width(12).build();
+        for (source, height, expected) in [
+            ("a\n\nhidden", 2, "a\n\n"),
+            ("\n\nhidden", 2, "\n\n"),
+            ("a\nb\n\n", 3, "a\nb\n\n"),
+            ("a\n\n", 2, "a\n\n"),
+            ("a\n", 2, "a\n"),
+            ("", 1, ""),
+            ("tail", 1, "tail"),
+            ("a\nb\nc", 2, "a\nb"),
+        ] {
+            let text = Text::new(source);
+            let actual: String = Renderable::render(
+                &text,
+                &console,
+                &console.options().update_height_limit(height),
+            )
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+            assert_eq!(actual, expected, "{source:?} at {height} rows");
+        }
+        let legacy: String = Renderable::render(
+            &Text::new("a\n\nhidden"),
+            &console,
+            &console.options().update_height(2),
+        )
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+        assert_eq!(legacy, "a\n");
+
+        let mut wide = Text::new("界");
+        wide.no_wrap = true;
+        wide.overflow = OverflowMethod::Crop;
+        let options = console.options().update_width(1).update_height_limit(1);
+        assert_eq!(Renderable::render(&wide, &console, &options), []);
+        wide.append("\nhidden");
+        let cropped: String = Renderable::render(&wide, &console, &options)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(cropped, "\n");
     }
 
     #[test]

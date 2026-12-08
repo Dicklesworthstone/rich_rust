@@ -46,6 +46,16 @@ Ellipsis may scan a complete visible or lookahead word while keeping its needed
 prefix. Ignore preserves complete visible logical lines. These are public Rust
 rendering regressions; the Python fixture corpus and expectations are unchanged.
 
+The `bounded_flow` tests in `tests/e2e_input_limits.rs` carry finite output budgets
+through Group, Columns and Tree into text, JSON, Markdown and Syntax. Status
+content also retains the independent prefix through its table cell. The tests
+compare styled prefixes, natural short panels, table middle/bottom alignment and nested
+Layout/Screen placement; verify hidden callbacks are skipped; and exercise extreme
+tab stops without allocating their hidden expansion. Inline Panel, Padding and
+Align tests cover borders, padding, fitting width, Unicode, links and large
+allocations. Viewport metadata remains independent of the emitted prefix, and
+geometry-dependent measurement/rendering fallbacks are tested explicitly.
+
 Layout runtime-mutation regressions in `src/renderables/layout.rs` exercise named
 panes, hide/show reflow, fixed/flexible sizing, minimums, ratios, nested subtrees,
 styles, links, and skipped hidden callbacks. These specify the public Rust API;

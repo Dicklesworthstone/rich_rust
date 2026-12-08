@@ -913,7 +913,11 @@ struct FrameContent<'a> {
 
 impl Renderable for FrameContent<'_> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        let mut rows = DiagnosticRows::new(console, options.max_width, self.max_rows);
+        let mut rows = DiagnosticRows::new(
+            console,
+            options.max_width,
+            self.max_rows.min(options.render_height()),
+        );
         let _ = self
             .report
             .write_frames(&mut rows, |frame| self.report.get_frame_source(frame));
@@ -1020,7 +1024,7 @@ fn wrap_diagnostic_line(
 impl Renderable for Traceback {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = options.max_width;
-        let height = options.height.map(|height| height.min(options.max_height));
+        let height = options.render_height_limit();
         if width == 0 || height == Some(0) {
             return Vec::new();
         }
@@ -1048,9 +1052,8 @@ impl Renderable for Traceback {
                 report: self,
                 max_rows,
             });
-            let mut panel_options = options.clone();
             // Height belongs to the complete report, including the error chain.
-            panel_options.height = None;
+            let panel_options = options.for_flow(height.unwrap_or(usize::MAX));
             if rows
                 .append(
                     Renderable::render(&panel, console, &panel_options)
