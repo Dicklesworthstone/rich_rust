@@ -3303,3 +3303,104 @@ fn bounded_markdown_headings_keep_frame_prefixes_without_hidden_tabs() {
         }
     }
 }
+
+#[test]
+fn gfm_alerts_label_and_measure_each_kind_even_without_a_body() {
+    let console = Console::builder().width(30).build();
+    for (kind, title, color) in [
+        ("NOTE", "Note", "blue"),
+        ("TIP", "Tip", "green"),
+        ("IMPORTANT", "Important", "magenta"),
+        ("WARNING", "Warning", "yellow"),
+        ("CAUTION", "Caution", "red"),
+    ] {
+        let alert = Markdown::new(format!("> [!{kind}]\n"));
+        let segments = alert.render(0);
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain.trim_end(), format!("│ {title}"));
+        let accent = Style::parse(&format!("bold {color}")).unwrap();
+        assert_eq!(
+            segments.iter().find(|s| s.text == title).unwrap().style,
+            Some(accent)
+        );
+        let width = 2 + title.len();
+        assert_eq!(
+            console.measure(&alert, None),
+            Measurement::new(width, width)
+        );
+    }
+    assert!(render_md_text("> [!CUSTOM]\n> text", 40).contains("[!CUSTOM] text"));
+    assert!(render_md_text("outside [!TIP]", 40).contains("[!TIP]"));
+}
+
+#[test]
+fn nested_alerts_keep_scoped_accents_and_linked_body_content() {
+    use rich_rust::theme::Theme;
+    let theme = Theme::from_style_definitions(
+        [
+            ("markdown.alert.note", "underline cyan"),
+            ("markdown.alert.warning", "bold red"),
+        ],
+        true,
+    )
+    .unwrap();
+    let console = Console::builder().width(48).theme(theme).build();
+    let alert = Markdown::new(
+        "> [!NOTE]\n> outer\n>\n> > [!WARNING]\n> > [linked](https://example.org)\n>\n> after\n\noutside",
+    );
+    let segments = Renderable::render(&alert, &console, &console.options());
+    let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+    let rows: Vec<_> = plain.lines().map(str::trim_end).collect();
+    assert_eq!(
+        rows,
+        [
+            "│ Note",
+            "│ outer",
+            "│ │ Warning",
+            "│ │ linked",
+            "│ after",
+            "",
+            "outside"
+        ]
+    );
+    let index = segments.iter().position(|s| s.text == "Warning").unwrap();
+    assert_eq!(
+        segments[index - 2].style,
+        Some(Style::parse("underline cyan").unwrap())
+    );
+    assert_eq!(
+        segments[index - 1].style,
+        Some(Style::parse("bold red").unwrap())
+    );
+    assert_eq!(segments[index].style, segments[index - 1].style);
+    assert_eq!(
+        segments
+            .iter()
+            .find(|s| s.text == "linked")
+            .unwrap()
+            .style
+            .as_ref()
+            .unwrap()
+            .link
+            .as_deref(),
+        Some("https://example.org")
+    );
+}
+
+#[test]
+fn alert_headings_and_bodies_reflow_at_every_visible_height() {
+    use rich_rust::segment::split_lines;
+    let console = Console::builder().height(100).build();
+    let alert = Markdown::new(
+        "- item\n\n  > [!IMPORTANT]\n  > check **this** now\n  >\n  > ```\n  > abc\n  > ```\n\nafter",
+    );
+    for width in [1, 5, 8, 14, 30] {
+        let options = console.options().update_width(width);
+        let full = split_lines(Renderable::render(&alert, &console, &options).into_iter());
+        for height in 1..full.len() {
+            let limited = Renderable::render(&alert, &console, &options.update_height(height));
+            let rows = split_lines(limited.into_iter());
+            assert_eq!(rows, full[..height], "width {width}, height {height}");
+        }
+    }
+}

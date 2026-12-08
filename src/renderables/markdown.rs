@@ -41,7 +41,10 @@
 //! - **Lists**: Ordered (1. 2. 3.) and unordered (- * +)
 //! - **Task lists**: GitHub-style `- [ ]` and `- [x]` with checkbox rendering
 //! - **Links**: `[text](url)` with optional URL display
-//! - **Blockquotes**: `> quoted text`
+//! - **Blockquotes**: `> quoted text` and GitHub alerts such as `> [!WARNING]`
+//!   with a labeled heading and colored gutter. Themes may set
+//!   `markdown.alert.note`, `markdown.alert.tip`, `markdown.alert.important`,
+//!   `markdown.alert.warning`, and `markdown.alert.caution`.
 //! - **Tables**: GitHub Flavored Markdown tables with alignment
 //! - **Horizontal rules**: `---` or `***`
 //!
@@ -137,7 +140,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pulldown_cmark::{
-    Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag,
+    TagEnd,
 };
 use unicase::UniCase;
 
@@ -213,7 +217,8 @@ struct MarkdownDocument {
 
 impl MarkdownDocument {
     fn parse(source: String) -> Self {
-        let options = Options::ENABLE_STRIKETHROUGH
+        let options = Options::ENABLE_GFM
+            | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TABLES
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_TASKLISTS;
@@ -651,7 +656,7 @@ impl Markdown {
         macro_rules! ensure_prefix {
             ($segs:expr) => {
                 if table.is_none() && heading_start.is_none() {
-                    ensure_container_prefix(&mut $segs, &mut containers, &quote_style, max_width);
+                    ensure_container_prefix(&mut $segs, &mut containers, max_width);
                 }
             };
         }
@@ -671,7 +676,7 @@ impl Markdown {
                     &mut segments,
                     start,
                     max_width,
-                    &container_prefix(&containers, &quote_style, false),
+                    &container_prefix(&containers, false),
                     self.justify,
                     tab_size,
                     remaining_rows,
@@ -844,9 +849,35 @@ impl Markdown {
                             }
                             images.push((segments.len(), dest_url, push_link));
                         }
-                        Tag::BlockQuote(_) => {
-                            containers.push(MarkdownContainer::Quote);
-                            style_stack.push(quote_style.clone());
+                        Tag::BlockQuote(kind) => {
+                            if let Some(kind) = kind {
+                                let (title, theme_name, fallback) = alert_heading(*kind);
+                                let accent = style_stack
+                                    .current()
+                                    .combine(&resolve(theme_name, None, fallback));
+                                containers.push(MarkdownContainer::Quote(accent.clone()));
+                                ensure_prefix!(segments);
+                                let start = segments.len();
+                                segments.push(Segment::styled(title, accent));
+                                if wrap_prose(
+                                    &mut segments,
+                                    start,
+                                    max_width,
+                                    &container_prefix(&containers, false),
+                                    JustifyMethod::Left,
+                                    tab_size,
+                                    remaining_rows,
+                                ) {
+                                    break;
+                                }
+                                finish_line(&mut segments);
+                                // The accent belongs to the heading and gutter. Preserve
+                                // the surrounding document's styles on the alert body.
+                                style_stack.push(self.quote_style.clone().unwrap_or_default());
+                            } else {
+                                containers.push(MarkdownContainer::Quote(quote_style.clone()));
+                                style_stack.push(quote_style.clone());
+                            }
                         }
                         Tag::List(start_num) => {
                             let count = *list_lengths.next().expect("one count per parsed list");
@@ -921,7 +952,6 @@ impl Markdown {
                                     &mut segments,
                                     render_heading(heading, *level, width, console, remaining_rows),
                                     &mut containers,
-                                    &quote_style,
                                     max_width,
                                 );
                             }
@@ -989,7 +1019,6 @@ impl Markdown {
                                         &mut segments,
                                         syntax_segments,
                                         &mut containers,
-                                        &quote_style,
                                         max_width,
                                     );
                                 }
@@ -1008,7 +1037,6 @@ impl Markdown {
                                         remaining_rows,
                                     ),
                                     &mut containers,
-                                    &quote_style,
                                     max_width,
                                 );
                                 if code_block_style_pushed {
@@ -1083,7 +1111,6 @@ impl Markdown {
                                         &omitted_row_widths,
                                     ),
                                     &mut containers,
-                                    &quote_style,
                                     max_width,
                                 );
                             }
@@ -1296,7 +1323,13 @@ impl RichMeasure for Markdown {
             match event {
                 Event::Start(Tag::Heading { level, .. }) => measured.heading = Some(*level),
                 Event::End(TagEnd::Heading(_)) => measured.heading = None,
-                Event::Start(Tag::BlockQuote(_)) => measured.gutters.push(2),
+                Event::Start(Tag::BlockQuote(kind)) => {
+                    measured.gutters.push(2);
+                    if let Some(kind) = kind {
+                        measured.text.append(alert_heading(*kind).0);
+                        measured.finish_text(console, options);
+                    }
+                }
                 Event::Start(Tag::List(first)) => {
                     let count = *list_lengths.next().expect("one count per parsed list");
                     lists.push(list_numbering(*first, count));
@@ -1538,6 +1571,16 @@ impl MarkdownMeasurement {
     }
 }
 
+fn alert_heading(kind: BlockQuoteKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        BlockQuoteKind::Note => ("Note", "markdown.alert.note", "bold blue"),
+        BlockQuoteKind::Tip => ("Tip", "markdown.alert.tip", "bold green"),
+        BlockQuoteKind::Important => ("Important", "markdown.alert.important", "bold magenta"),
+        BlockQuoteKind::Warning => ("Warning", "markdown.alert.warning", "bold yellow"),
+        BlockQuoteKind::Caution => ("Caution", "markdown.alert.caution", "bold red"),
+    }
+}
+
 fn fence_language(info: &str) -> &str {
     info.split_whitespace().next().unwrap_or("")
 }
@@ -1580,7 +1623,7 @@ fn code_natural_width(
 /// Prefixes follow the nesting order in the document. A quote inside a list
 /// therefore has a different gutter from a list inside a quote.
 enum MarkdownContainer {
-    Quote,
+    Quote(Style),
     Item {
         marker: String,
         marker_style: Option<Style>,
@@ -1601,7 +1644,7 @@ impl MarkdownContainer {
 
     fn width(&self) -> usize {
         match self {
-            Self::Quote => 2,
+            Self::Quote(_) => 2,
             Self::Item { marker, .. } => cells::cell_len(marker),
         }
     }
@@ -1624,13 +1667,12 @@ fn content_width_after_gutter(width: usize, gutter: usize) -> usize {
 
 fn container_prefix(
     containers: &[MarkdownContainer],
-    quote_style: &Style,
     include_markers: bool,
 ) -> Vec<Segment<'static>> {
     containers
         .iter()
         .map(|container| match container {
-            MarkdownContainer::Quote => Segment::styled("│ ", quote_style.clone()),
+            MarkdownContainer::Quote(style) => Segment::styled("│ ", style.clone()),
             MarkdownContainer::Item {
                 marker,
                 marker_pending,
@@ -1665,13 +1707,12 @@ fn finish_line(segments: &mut Vec<Segment<'_>>) {
 fn ensure_container_prefix(
     segments: &mut Vec<Segment<'_>>,
     containers: &mut [MarkdownContainer],
-    quote_style: &Style,
     width: usize,
 ) {
     if !at_line_start(segments) {
         return;
     }
-    let mut prefix = container_prefix(containers, quote_style, true);
+    let mut prefix = container_prefix(containers, true);
     if width > 0 {
         // Always leave a cell for content on terminals narrower than the gutter.
         prefix = adjust_line_length(prefix, width.saturating_sub(1), None, false);
@@ -1688,7 +1729,6 @@ fn append_container_block<'a>(
     segments: &mut Vec<Segment<'a>>,
     block: Vec<Segment<'a>>,
     containers: &mut [MarkdownContainer],
-    quote_style: &Style,
     width: usize,
 ) {
     if containers.is_empty() {
@@ -1704,7 +1744,7 @@ fn append_container_block<'a>(
         if index == last && line.is_empty() {
             break;
         }
-        ensure_container_prefix(segments, containers, quote_style, width);
+        ensure_container_prefix(segments, containers, width);
         if width > 0 {
             line = adjust_line_length(line, content_width, None, false);
         }
