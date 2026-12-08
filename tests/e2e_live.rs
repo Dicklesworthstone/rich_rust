@@ -4585,3 +4585,30 @@ fn nested_live_refresh_stops_dispatching_factories_after_viewport_overflow() {
         root.stop().unwrap();
     }
 }
+
+#[test]
+fn fragmented_live_writer_consumes_only_completed_lines_and_retains_the_next_prefix() {
+    use rich_rust::live::LiveWriter;
+
+    let sink = SharedBuffer::new();
+    let console = Console::builder()
+        .width(16384)
+        .highlight(false)
+        .force_terminal(false)
+        .file(Box::new(sink.clone()))
+        .build()
+        .shared();
+    let mut writer = LiveWriter::new(console);
+    let prefix = "abcd".repeat(2048);
+    for chunk in prefix.as_bytes().chunks(3) {
+        writer.write_all(chunk).unwrap();
+    }
+    writer.write_all(b"\x1bPgraphics\n").unwrap();
+    writer.write_all(b"\x1b\\\xf0\x9f").unwrap();
+    writer.flush().unwrap();
+    assert!(sink.contents().is_empty());
+    writer.write_all(b"\x90\xb1\nnext\npartial").unwrap();
+    assert_eq!(sink.contents(), format!("{prefix}🐱\nnext\n"));
+    writer.write_all(b" line\n").unwrap();
+    assert!(sink.contents().ends_with("next\npartial line\n"));
+}

@@ -247,14 +247,18 @@ impl io::Write for LiveWriter {
         }
         // Match Python Rich's FileProxy behavior: buffer until newline, then decode ANSI
         // and print styled output.
+        // Earlier writes drained every complete line. Search only bytes
+        // appended by this write, even when a control string filters them all.
+        let prefix_len = self.buffer.len();
         self.control_strings.extend(buf, &mut self.buffer);
 
         let mut lines: Vec<Text> = Vec::new();
         let mut consumed = 0;
-        for (index, byte) in self.buffer.iter().enumerate() {
+        for (offset, byte) in self.buffer[prefix_len..].iter().enumerate() {
             if *byte != b'\n' {
                 continue;
             }
+            let index = prefix_len + offset;
             let line = String::from_utf8_lossy(&self.buffer[consumed..index]);
             lines.push(
                 self.decoder
@@ -304,7 +308,11 @@ impl io::Write for LiveWriter {
     }
 }
 
-fn incomplete_utf8_tail(mut bytes: &[u8]) -> bool {
+fn incomplete_utf8_tail(bytes: &[u8]) -> bool {
+    // A truncated UTF-8 sequence has at most three bytes. A continuation
+    // byte from an earlier complete character is skipped just like any other
+    // known invalid prefix in this suffix.
+    let mut bytes = &bytes[bytes.len().saturating_sub(3)..];
     loop {
         match std::str::from_utf8(bytes) {
             Ok(_) => return false,
