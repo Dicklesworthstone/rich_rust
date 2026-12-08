@@ -570,49 +570,48 @@ impl Traceback {
 
     /// Parse a backtrace into `TracebackFrame` list.
     ///
-    /// Filters out runtime/std frames to show only relevant user code.
+    /// Filter recognized runtime frames. An unsymbolized frame still carries
+    /// a useful instruction pointer, especially in stripped release builds.
     #[cfg(feature = "backtrace")]
     fn parse_backtrace(bt: &BT) -> Vec<TracebackFrame> {
         let mut frames = Vec::new();
-        let mut seen_user_code = false;
 
         for frame in bt.frames() {
-            // Get symbols for this frame
-            let symbols: Vec<_> = {
-                let mut syms = Vec::new();
-                backtrace::resolve(frame.ip(), |symbol| {
-                    syms.push((
-                        symbol.name().map(|n| n.to_string()),
-                        symbol.filename().map(std::path::Path::to_path_buf),
-                        symbol.lineno(),
-                    ));
-                });
-                syms
+            let ip = frame.ip();
+            if ip.is_null() {
+                continue;
+            }
+
+            // Prefer the capture's symbol information. Resolve an unresolved
+            // frame on a copy so callers retain the original backtrace.
+            let mut resolved;
+            let symbols = if frame.symbols().is_empty() {
+                resolved = frame.clone();
+                resolved.resolve();
+                resolved.symbols()
+            } else {
+                frame.symbols()
             };
+            if symbols.is_empty() {
+                frames.push(TracebackFrame::new(format!("{ip:p}"), 0));
+            }
 
-            for (name, filename, lineno) in symbols {
-                let Some(name) = name else {
-                    continue;
-                };
-
-                // Filter out internal/runtime frames
-                if Self::is_internal_frame(&name) {
-                    // Once we've seen user code, internal frames mark the end
-                    if seen_user_code {
+            for symbol in symbols {
+                let name = if let Some(name) = symbol.name() {
+                    // Alternate demangling omits Rust crate disambiguators.
+                    // This also makes the runtime prefix filter work on v0 symbols.
+                    let name = format!("{name:#}");
+                    if Self::is_internal_frame(&name) {
                         continue;
                     }
-                    continue;
-                }
-
-                seen_user_code = true;
-
-                let mut frame =
-                    TracebackFrame::new(Self::demangle_name(&name), lineno.unwrap_or(0) as usize);
-
-                if let Some(ref path) = filename {
+                    Self::demangle_name(&name)
+                } else {
+                    format!("{ip:p}")
+                };
+                let mut frame = TracebackFrame::new(name, symbol.lineno().unwrap_or(0) as usize);
+                if let Some(path) = symbol.filename() {
                     frame = frame.filename(path.display().to_string());
                 }
-
                 frames.push(frame);
             }
         }
@@ -808,34 +807,39 @@ impl Traceback {
                     dim_style.clone(),
                 )])?;
             }
-            if let Some(filename) = frame.filename.as_deref() {
-                output.push_line(vec![
-                    Segment::new(filename.to_string(), file_style.clone()),
-                    Segment::new(":", separator_style.clone()),
-                    Segment::new(frame.line.to_string(), lineno_style.clone()),
-                    Segment::new(" in ", separator_style.clone()),
-                    Segment::new(frame.name.clone(), func_style.clone()),
-                ])?;
-                if !self.suppressed_paths.is_empty() {
-                    let path = source_path(Path::new(filename));
-                    if self
-                        .suppressed_paths
-                        .iter()
-                        .any(|prefix| path.starts_with(prefix))
-                    {
-                        continue;
-                    }
-                }
+            let mut header = if let Some(filename) = &frame.filename {
+                vec![Segment::new(filename.clone(), file_style.clone())]
             } else {
-                output.push_line(vec![
+                vec![
                     Segment::new("in ", separator_style.clone()),
                     Segment::new(frame.name.clone(), func_style.clone()),
-                    Segment::new(":", separator_style.clone()),
-                    Segment::new(frame.line.to_string(), lineno_style.clone()),
-                ])?;
+                ]
+            };
+            if frame.line != 0 {
+                header.push(Segment::new(":", separator_style.clone()));
+                header.push(Segment::new(frame.line.to_string(), lineno_style.clone()));
+            }
+            if frame.filename.is_some() {
+                header.push(Segment::new(" in ", separator_style.clone()));
+                header.push(Segment::new(frame.name.clone(), func_style.clone()));
+            }
+            output.push_line(header)?;
+            if !self.suppressed_paths.is_empty()
+                && let Some(filename) = &frame.filename
+            {
+                let path = source_path(Path::new(filename));
+                if self
+                    .suppressed_paths
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+                {
+                    continue;
+                }
             }
 
-            if let Some((source, first_line)) = source_for(frame) {
+            if frame.line != 0
+                && let Some((source, first_line)) = source_for(frame)
+            {
                 output.push_line(vec![Segment::new(String::new(), None)])?;
 
                 // Render source context with line numbers
@@ -1556,6 +1560,27 @@ mod tests {
     }
 
     #[test]
+    fn unknown_source_lines_preserve_frame_headers_and_locals_without_lookup() {
+        let report = Traceback::new(
+            vec![
+                TracebackFrame::new("0xabcdef", 0).locals(vec![("key".into(), "value".into())]),
+                TracebackFrame::new("named", 0).filename("app.rs"),
+            ],
+            "Error",
+            "diagnostic",
+        )
+        .show_locals(true);
+        let console = Console::new();
+        let mut rows = DiagnosticRows::new(&console, 80, usize::MAX);
+        let _ = report.write_frames(&mut rows, |_| panic!("unknown line has no source excerpt"));
+        let text: String = rows.segments.iter().map(|s| s.text.as_ref()).collect();
+        assert!(text.contains("in 0xabcdef\n"));
+        assert!(text.contains("app.rs in named\n"));
+        assert!(text.contains("key=value"));
+        assert!(!text.contains(":0"));
+    }
+
+    #[test]
     fn source_context_bounds_do_not_overflow_during_error_reporting() {
         let report = Traceback::new(
             vec![
@@ -2273,6 +2298,35 @@ mod tests {
             assert_eq!(Traceback::demangle_name("func::habcd"), "func");
             // Non-hex suffix preserved
             assert_eq!(Traceback::demangle_name("func::hnotahex"), "func::hnotahex");
+        }
+
+        #[test]
+        fn unresolved_and_resolved_captures_preserve_the_same_stack() {
+            let mut capture = BT::new_unresolved();
+            let unresolved = Traceback::parse_backtrace(&capture);
+            assert!(
+                capture
+                    .frames()
+                    .iter()
+                    .all(|frame| frame.symbols().is_empty())
+            );
+            capture.resolve();
+            let resolved = Traceback::parse_backtrace(&capture);
+            assert!(!resolved.is_empty());
+            assert_eq!(unresolved, resolved);
+            // Stripped executables may have no names at all. Keep each
+            // unknown PC in caller order, excluding the null sentinel.
+            let unknown: Vec<_> = capture
+                .frames()
+                .iter()
+                .rev()
+                .filter(|frame| !frame.ip().is_null() && frame.symbols().is_empty())
+                .map(|frame| format!("{:p}", frame.ip()))
+                .collect();
+            let mut frames = resolved.iter();
+            for address in unknown {
+                assert!(frames.any(|frame| frame.name == address));
+            }
         }
 
         #[test]
