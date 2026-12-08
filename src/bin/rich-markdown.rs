@@ -9,10 +9,13 @@ use std::process::ExitCode;
 use rich_rust::console::Console;
 use rich_rust::interactive::Pager;
 use rich_rust::renderables::Markdown;
+#[cfg(feature = "syntax")]
+use rich_rust::renderables::Syntax;
 use rich_rust::text::JustifyMethod;
 
 const HELP: &str = "\
 Usage: rich-markdown [OPTIONS] <FILE|->
+       rich-markdown --list-themes
 
 Render a UTF-8 Markdown file. Use - to read from standard input.
 
@@ -24,8 +27,14 @@ Render a UTF-8 Markdown file. Use - to read from standard input.
   -t, --code-theme NAME        Select a fenced-code theme (requires syntax)
   -i, --inline-code-lexer NAME Highlight inline code in this language (requires syntax)
       --inline-code-theme NAME Select an inline-code theme (requires syntax)
+      --list-themes            List bundled theme names and exit (requires syntax)
   -h, --help                   Show this help
 ";
+
+enum Action {
+    Render(Options),
+    Print(String),
+}
 
 #[derive(Default)]
 struct Options {
@@ -41,7 +50,7 @@ struct Options {
 }
 
 impl Options {
-    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>, String> {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
         let mut options = Self::default();
         let mut path = None;
         let mut positional = false;
@@ -79,7 +88,13 @@ impl Options {
                 "-t" | "--code-theme" => options.code_theme = Some(value()?),
                 "-i" | "--inline-code-lexer" => options.inline_lexer = Some(value()?),
                 "--inline-code-theme" => options.inline_theme = Some(value()?),
-                "-h" | "--help" if attached.is_none() => return Ok(None),
+                "--list-themes" if attached.is_none() => {
+                    #[cfg(feature = "syntax")]
+                    return Ok(Action::Print(Syntax::available_themes().join("\n") + "\n"));
+                    #[cfg(not(feature = "syntax"))]
+                    return Err("--list-themes requires a build with the syntax feature".into());
+                }
+                "-h" | "--help" if attached.is_none() => return Ok(Action::Print(HELP.into())),
                 "-j" | "--justify" if attached.is_none() => options.justify = true,
                 "-y" | "--hyperlinks" if attached.is_none() => options.hyperlinks = true,
                 "-c" | "--force-color" if attached.is_none() => options.force_color = true,
@@ -96,7 +111,23 @@ impl Options {
         {
             return Err("code highlighting options require a build with the syntax feature".into());
         }
-        Ok(Some(options))
+        #[cfg(feature = "syntax")]
+        if options.code_theme.is_some() || options.inline_theme.is_some() {
+            let themes = Syntax::available_themes();
+            for (flag, theme) in [
+                ("--code-theme", options.code_theme.as_ref()),
+                ("--inline-code-theme", options.inline_theme.as_ref()),
+            ] {
+                if let Some(theme) = theme
+                    && !themes.contains(theme)
+                {
+                    return Err(format!(
+                        "unknown theme {theme:?} for {flag}. Run rich-markdown --list-themes to see available names."
+                    ));
+                }
+            }
+        }
+        Ok(Action::Render(options))
     }
 
     fn render(self) -> io::Result<()> {
@@ -141,8 +172,8 @@ impl Options {
 
 fn main() -> ExitCode {
     let result = match Options::parse(env::args_os().skip(1)) {
-        Ok(Some(options)) => options.render(),
-        Ok(None) => io::stdout().lock().write_all(HELP.as_bytes()),
+        Ok(Action::Render(options)) => options.render(),
+        Ok(Action::Print(text)) => io::stdout().lock().write_all(text.as_bytes()),
         Err(message) => {
             eprintln!("rich-markdown: {message}\nTry rich-markdown --help for usage.");
             return ExitCode::from(2);

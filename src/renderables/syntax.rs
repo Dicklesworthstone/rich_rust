@@ -816,7 +816,8 @@ impl Syntax {
                 .iter()
                 .map(|name| name.as_name().to_owned()),
         );
-        themes.extend([PYTHON_RICH_THEME, "monokai", "ansi_dark", "ansi_light"].map(str::to_string));
+        themes
+            .extend([PYTHON_RICH_THEME, "monokai", "ansi_dark", "ansi_light"].map(str::to_string));
         themes.sort();
         themes.dedup();
         themes
@@ -875,7 +876,9 @@ impl Syntax {
         // The compatibility palettes read lexical scopes directly. A backing
         // Syntect theme keeps their lexer initialization shared.
         let name = match self.theme_name.as_str() {
-            PYTHON_RICH_THEME | "monokai" | "ansi_dark" | "ansi_light" => PYTHON_RICH_FALLBACK_THEME,
+            PYTHON_RICH_THEME | "monokai" | "ansi_dark" | "ansi_light" => {
+                PYTHON_RICH_FALLBACK_THEME
+            }
             name => name,
         };
         THEME_SET.themes.get(name).or_else(|| {
@@ -1376,9 +1379,9 @@ impl Syntax {
         let background = if self.ansi_theme().is_some() {
             self.background_color.clone()
         } else if self.uses_indexed_theme() {
-            self.background_color.clone().or_else(|| {
-                theme.settings.background.and_then(embedded_terminal_color)
-            })
+            self.background_color
+                .clone()
+                .or_else(|| theme.settings.background.and_then(embedded_terminal_color))
         } else {
             Some(self.theme_background(theme, use_python_rich_theme))
         };
@@ -1454,7 +1457,9 @@ impl Syntax {
                         } else {
                             token.strip_suffix('\n').unwrap_or(token)
                         };
-                        output.append(text, || self.syntect_style_to_rich(style, theme, indexed_colors));
+                        output.append(text, || {
+                            self.syntect_style_to_rich(style, theme, indexed_colors)
+                        });
                     }
                 };
                 // Consume all scope changes, including ones after the crop.
@@ -1540,11 +1545,13 @@ impl Syntax {
     }
 
     fn uses_python_rich_theme(&self) -> bool {
-        matches!(self.theme_name.as_str(), PYTHON_RICH_THEME | "monokai") && self.custom_theme().is_none()
+        matches!(self.theme_name.as_str(), PYTHON_RICH_THEME | "monokai")
+            && self.custom_theme().is_none()
     }
 
     fn uses_indexed_theme(&self) -> bool {
-        matches!(self.theme_name.as_str(), "ansi" | "base16" | "base16-256") && self.custom_theme().is_none()
+        matches!(self.theme_name.as_str(), "ansi" | "base16" | "base16-256")
+            && self.custom_theme().is_none()
     }
 
     fn custom_theme(&self) -> Option<&Theme> {

@@ -682,7 +682,14 @@ fn custom_themes_preserve_token_backgrounds_and_resolve_builtin_names() {
         },
     });
     let mut themes = ThemeSet::new();
-    let names = ["diagnostics", "python-rich-default", "monokai", "ansi_dark", "ansi", "Dracula"];
+    let names = [
+        "diagnostics",
+        "python-rich-default",
+        "monokai",
+        "ansi_dark",
+        "ansi",
+        "Dracula",
+    ];
     for name in names {
         themes.themes.insert(name.to_owned(), theme.clone());
     }
@@ -817,9 +824,15 @@ fn bundled_themes_are_discoverable_and_monokai_uses_the_rich_palette() {
     let text = syntax.highlight("name = 42");
     assert_eq!(syntax_style_at(&text, "42").bgcolor, background);
     let console = Console::builder().width(16).build();
-    let segments = rich_rust::renderables::Renderable::render(&syntax, &console, &console.options());
-    assert!(segments.iter().any(|segment| segment.text.contains("42")
-        && segment.style.as_ref().is_some_and(|style| style.bgcolor == background)));
+    let segments =
+        rich_rust::renderables::Renderable::render(&syntax, &console, &console.options());
+    assert!(segments.iter().any(|segment| {
+        segment.text.contains("42")
+            && segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.bgcolor == background)
+    }));
 }
 
 #[test]
@@ -829,7 +842,10 @@ fn embedded_terminal_themes_preserve_indices_and_default_colors() {
     let text = syntax.highlight(code);
     let plain = syntax_style_at(&text, "x");
     assert!(plain.color.is_none() && plain.bgcolor.is_none());
-    assert_eq!(syntax_style_at(&text, "note").color, Some(Color::from_ansi(2)));
+    assert_eq!(
+        syntax_style_at(&text, "note").color,
+        Some(Color::from_ansi(2))
+    );
     let direct = syntax.render(Some(40)).unwrap();
     let output: String = direct.iter().map(|segment| segment.text.as_ref()).collect();
     assert_eq!(output, "x = 42 # note\n");
@@ -857,9 +873,13 @@ fn supplementary_theme_is_used_by_fenced_and_inline_markdown() {
         .code_theme("base16-256");
     let segments = Renderable::render(&markdown, &console, &console.options());
     for number in ["42", "43"] {
-        assert!(segments.iter().any(|segment| segment.text.contains(number)
-            && segment.style.as_ref().is_some_and(|style|
-                style.color == Some(Color::from_ansi(16)))));
+        assert!(segments.iter().any(|segment| {
+            segment.text.contains(number)
+                && segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.color == Some(Color::from_ansi(16)))
+        }));
     }
 }
 

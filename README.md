@@ -1543,7 +1543,7 @@ cargo run --features markdown --bin rich-markdown -- README.md
 printf '**Build passed**\n' | cargo run --features markdown --bin rich-markdown -- --width 60 -
 ```
 
-`--page` opens the terminal pager, and `--hyperlinks` makes links clickable in supported terminals. The default prints link destinations alongside their labels. Add the `syntax` feature to highlight fenced code and to select an inline lexer or code theme. Run `rich-markdown --help` for the full option list.
+`--page` opens the terminal pager, and `--hyperlinks` makes links clickable in supported terminals. The default prints link destinations alongside their labels. Add the `syntax` feature to highlight fenced code and to select an inline lexer or code theme. Use `rich-markdown --list-themes` to see the exact bundled names accepted by `--code-theme` and `--inline-code-theme`, including names with spaces such as `Catppuccin Mocha`. Run `rich-markdown --help` for the full option list.
 
 ```rust
 use rich_rust::prelude::*;

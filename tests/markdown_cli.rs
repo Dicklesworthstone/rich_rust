@@ -138,3 +138,45 @@ fn syntax_options_match_the_compiled_features() {
         );
     }
 }
+
+#[test]
+fn lists_the_bundled_catalog_without_input() {
+    let result = viewer().arg("--list-themes").output().unwrap();
+    #[cfg(feature = "syntax")]
+    {
+        assert!(result.status.success() && result.stderr.is_empty());
+        let listing = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(
+            listing.lines().collect::<Vec<_>>(),
+            rich_rust::renderables::Syntax::available_themes()
+        );
+        assert!(listing.lines().any(|name| name == "Catppuccin Mocha"));
+        let accepted = pipe(
+            &["--code-theme", "Catppuccin Mocha", "--inline-code-theme", "Dracula", "-"],
+            b"a document",
+        );
+        assert!(accepted.status.success() && accepted.stderr.is_empty());
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr).unwrap().contains("syntax feature"));
+    }
+}
+
+#[test]
+#[cfg(feature = "syntax")]
+fn unknown_explicit_themes_are_usage_errors_before_reading_input() {
+    for flag in ["--code-theme", "--inline-code-theme"] {
+        for input in ["-", "missing-rich-markdown-file/not-here.md"] {
+            let result = viewer().args([flag, "Draculla", input]).output().unwrap();
+            assert_eq!(result.status.code(), Some(2));
+            assert!(result.stdout.is_empty());
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            for expected in [flag, "Draculla", "--list-themes"] {
+                assert!(diagnostic.contains(expected), "{diagnostic}");
+            }
+        }
+    }
+}
