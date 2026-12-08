@@ -100,8 +100,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{ScopeSelectors, Theme, ThemeSet};
+use syntect::highlighting::{
+    HighlightIterator, HighlightState, Highlighter, ScopeSelectors, Theme, ThemeSet,
+};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet, SyntaxSetBuilder};
 use syntect::util::LinesWithEndings;
 
@@ -267,6 +268,24 @@ impl ScopeSyntaxTheme {
     }
 }
 
+// Parsers see the entire line to carry lexical state across clipped text.
+// Build styled spans only for source bytes that can reach the caller.
+struct TokenOutput<'a> {
+    text: &'a mut Text,
+    remaining: usize,
+}
+
+impl TokenOutput<'_> {
+    fn append(&mut self, token: &str, style: impl FnOnce() -> Style) {
+        // The limit and every token boundary are source UTF-8 boundaries.
+        let count = self.remaining.min(token.len());
+        if count > 0 {
+            self.text.append_styled(&token[..count], style());
+            self.remaining -= count;
+        }
+    }
+}
+
 /// A scope parser has to outlive each physical line and seed source excerpts,
 /// just like the RGB highlighter. No color quantization is involved.
 struct ScopeSyntaxHighlighter<'a> {
@@ -293,38 +312,37 @@ impl<'a> ScopeSyntaxHighlighter<'a> {
         }
     }
 
-    fn append_token(&self, token: &str, output: &mut Text) {
+    fn append_token(&self, token: &str, output: &mut TokenOutput<'_>) {
         let token = if self.keep_newlines {
             token
         } else {
             token.strip_suffix('\n').unwrap_or(token)
         };
-        if token.is_empty() {
-            return;
-        }
-        let mut style = self.theme.style_for(&self.scopes);
-        if let Some(background) = self.background {
-            style = style.bgcolor(background.clone());
-        }
-        output.append_styled(token, style);
+        output.append(token, || {
+            let style = self.theme.style_for(&self.scopes);
+            match self.background {
+                Some(background) => style.bgcolor(background.clone()),
+                None => style,
+            }
+        });
     }
 
     fn highlight_line(
         &mut self,
         line: &str,
         syntax_set: &SyntaxSet,
-        mut output: Option<&mut Text>,
+        mut output: Option<TokenOutput<'_>>,
     ) {
         let Ok(operations) = self.state.parse_line(line, syntax_set) else {
-            if let Some(output) = output {
-                self.append_token(line, output);
+            if let Some(mut output) = output {
+                self.append_token(line, &mut output);
             }
             return;
         };
         let mut start = 0;
         for (end, operation) in operations {
             if start < end
-                && let Some(output) = output.as_deref_mut()
+                && let Some(output) = output.as_mut()
             {
                 self.append_token(&line[start..end], output);
             }
@@ -334,9 +352,9 @@ impl<'a> ScopeSyntaxHighlighter<'a> {
             start = end;
         }
         if start < line.len()
-            && let Some(output) = output
+            && let Some(mut output) = output
         {
-            self.append_token(&line[start..], output);
+            self.append_token(&line[start..], &mut output);
         }
     }
 }
@@ -918,7 +936,13 @@ impl Syntax {
                 tokenize(&line, None);
                 text.append(&line);
             } else {
-                tokenize(&line, Some(&mut text));
+                tokenize(
+                    &line,
+                    Some(TokenOutput {
+                        text: &mut text,
+                        remaining: usize::MAX,
+                    }),
+                );
             }
         }
         if text.plain().contains('\t') {
@@ -1132,7 +1156,16 @@ impl Syntax {
             let (text, guide_width) = if let Some(width) = indent {
                 blank_run_indent = None;
                 let mut text = Text::new("");
-                tokenize(line, Some(&mut text));
+                let remaining = display_cells.map_or(line.len(), |cap| {
+                    display_prefix_len(line, cap, self.tab_size)
+                });
+                tokenize(
+                    line,
+                    Some(TokenOutput {
+                        text: &mut text,
+                        remaining,
+                    }),
+                );
                 (
                     expand_tabs_for_display(&text, self.tab_size, display_cells),
                     width,
@@ -1312,14 +1345,16 @@ impl Syntax {
         use_python_rich_theme: bool,
         background: &'a Color,
         keep_newlines: bool,
-    ) -> impl FnMut(&str, Option<&mut Text>) + 'a {
+    ) -> impl FnMut(&str, Option<TokenOutput<'_>>) + 'a {
         // The compatibility scanner describes the bundled Rust grammar only.
         // A scoped registry may replace Rust's rules while retaining its name;
         // honor that parser just as we do for every other custom language.
         let use_python_rich_rust = use_python_rich_theme
             && std::ptr::eq(ps, &raw const *SYNTAX_SET)
             && Self::is_rust_language(&syntax.name);
-        let mut highlighter = HighlightLines::new(syntax, theme);
+        let highlighter = Highlighter::new(theme);
+        let mut parse_state = ParseState::new(syntax);
+        let mut highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
         let ansi_theme = self.ansi_theme();
         let scope_theme = ansi_theme.or_else(|| {
             (use_python_rich_theme && !use_python_rich_rust).then_some(&*PYTHON_RICH_SCOPE_THEME)
@@ -1333,7 +1368,7 @@ impl Syntax {
             ScopeSyntaxHighlighter::new(syntax, theme, scope_background, keep_newlines)
         });
         let mut rust_state = RustLexState::Normal;
-        move |line, output| {
+        move |line, mut output| {
             if let Some(highlighter) = &mut scope_highlighter {
                 highlighter.highlight_line(line, ps, output);
             } else if use_python_rich_rust {
@@ -1342,26 +1377,33 @@ impl Syntax {
                 } else {
                     line.strip_suffix('\n').unwrap_or(line)
                 };
-                let tokens = self.python_rich_rust_highlight(source, background, &mut rust_state);
-                if let Some(output) = output {
-                    for (text, style) in tokens {
-                        output.append_styled(&text, style);
+                Self::python_rich_rust_highlight(source, &mut rust_state, |token, kind| {
+                    if let Some(output) = &mut output {
+                        output.append(token, || Self::python_rich_style(kind, background));
                     }
-                }
+                });
             } else {
-                // Newline-aware grammars need untouched tabs and line endings.
-                let tokens = highlighter.highlight_line(line, ps);
-                if let Some(output) = output {
-                    for (style, token) in tokens
-                        .unwrap_or_else(|_| vec![(syntect::highlighting::Style::default(), line)])
-                    {
-                        let trimmed = token.strip_suffix('\n').unwrap_or(token);
-                        let text = if keep_newlines { token } else { trimmed };
-                        if !text.is_empty() {
-                            let style = self.syntect_style_to_rich(style, theme);
-                            output.append_styled(text, style);
+                let mut append = |style, token: &str| {
+                    if let Some(output) = &mut output {
+                        let text = if keep_newlines {
+                            token
+                        } else {
+                            token.strip_suffix('\n').unwrap_or(token)
+                        };
+                        output.append(text, || self.syntect_style_to_rich(style, theme));
+                    }
+                };
+                // Consume all scope changes, including ones after the crop.
+                // HighlightLines::highlight_line would collect every token first.
+                match parse_state.parse_line(line, ps) {
+                    Ok(ops) => {
+                        for (style, token) in
+                            HighlightIterator::new(&mut highlight_state, &ops, line, &highlighter)
+                        {
+                            append(style, token);
                         }
                     }
+                    Err(_) => append(syntect::highlighting::Style::default(), line),
                 }
             }
         }
@@ -1449,12 +1491,10 @@ impl Syntax {
     }
 
     fn python_rich_rust_highlight(
-        &self,
         line: &str,
-        background: &Color,
         state: &mut RustLexState,
-    ) -> Vec<(String, Style)> {
-        let mut out: Vec<(String, Style)> = Vec::new();
+        mut emit: impl FnMut(&str, RustTokenKind),
+    ) {
         let bytes = line.as_bytes();
         let mut i = 0usize;
 
@@ -1481,10 +1521,7 @@ impl Syntax {
                     } else {
                         RustLexState::BlockComment { depth }
                     };
-                    out.push((
-                        line[start..i].to_string(),
-                        Self::python_rich_style(RustTokenKind::Comment, background),
-                    ));
+                    emit(&line[start..i], RustTokenKind::Comment);
                     continue;
                 }
                 RustLexState::QuotedString => {
@@ -1503,16 +1540,10 @@ impl Syntax {
                         i += 1;
                     }
                     if start < i {
-                        out.push((
-                            line[start..i].to_string(),
-                            Self::python_rich_style(RustTokenKind::String, background),
-                        ));
+                        emit(&line[start..i], RustTokenKind::String);
                     }
                     if i < bytes.len() {
-                        out.push((
-                            "\"".to_string(),
-                            Self::python_rich_style(RustTokenKind::String, background),
-                        ));
+                        emit("\"", RustTokenKind::String);
                         i += 1;
                         *state = RustLexState::Normal;
                     }
@@ -1528,10 +1559,7 @@ impl Syntax {
                         }
                         i += 1;
                     }
-                    out.push((
-                        line[start..i].to_string(),
-                        Self::python_rich_style(RustTokenKind::String, background),
-                    ));
+                    emit(&line[start..i], RustTokenKind::String);
                     continue;
                 }
                 RustLexState::Normal => {}
@@ -1545,36 +1573,24 @@ impl Syntax {
                 while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                out.push((
-                    line[start..i].to_string(),
-                    Self::python_rich_style(RustTokenKind::Plain, background),
-                ));
+                emit(&line[start..i], RustTokenKind::Plain);
                 continue;
             }
 
             if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                out.push((
-                    line[i..].to_string(),
-                    Self::python_rich_style(RustTokenKind::Comment, background),
-                ));
+                emit(&line[i..], RustTokenKind::Comment);
                 break;
             }
 
             if bytes[i..].starts_with(b"/*") {
-                out.push((
-                    "/*".to_string(),
-                    Self::python_rich_style(RustTokenKind::Comment, background),
-                ));
+                emit("/*", RustTokenKind::Comment);
                 i += 2;
                 *state = RustLexState::BlockComment { depth: 1 };
                 continue;
             }
 
             if let Some((end, hashes)) = rust_raw_string_start(bytes, i) {
-                out.push((
-                    line[i..end].to_string(),
-                    Self::python_rich_style(RustTokenKind::String, background),
-                ));
+                emit(&line[i..end], RustTokenKind::String);
                 i = end;
                 *state = RustLexState::RawString { hashes };
                 continue;
@@ -1583,19 +1599,13 @@ impl Syntax {
             // A quote inside a complete character literal (including '\"')
             // must not open a string that consumes subsequent source lines.
             if let Some(end) = rust_character_end(line, i) {
-                out.push((
-                    line[i..end].to_string(),
-                    Self::python_rich_style(RustTokenKind::String, background),
-                ));
+                emit(&line[i..end], RustTokenKind::String);
                 i = end;
                 continue;
             }
 
             if b == b'"' {
-                out.push((
-                    "\"".to_string(),
-                    Self::python_rich_style(RustTokenKind::String, background),
-                ));
+                emit("\"", RustTokenKind::String);
                 i += 1;
                 *state = RustLexState::QuotedString;
                 continue;
@@ -1607,10 +1617,7 @@ impl Syntax {
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
-                out.push((
-                    line[start..i].to_string(),
-                    Self::python_rich_style(RustTokenKind::Number, background),
-                ));
+                emit(&line[start..i], RustTokenKind::Number);
                 continue;
             }
 
@@ -1639,10 +1646,7 @@ impl Syntax {
                     RustTokenKind::Plain
                 };
 
-                out.push((
-                    lexeme.to_string(),
-                    Self::python_rich_style(kind, background),
-                ));
+                emit(lexeme, kind);
                 continue;
             }
 
@@ -1655,22 +1659,14 @@ impl Syntax {
                     }
                     i += 1;
                 }
-                out.push((
-                    line[start..i].to_string(),
-                    Self::python_rich_style(RustTokenKind::Operator, background),
-                ));
+                emit(&line[start..i], RustTokenKind::Operator);
                 continue;
             }
 
             let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
-            out.push((
-                line[i..i + ch_len].to_string(),
-                Self::python_rich_style(RustTokenKind::Plain, background),
-            ));
+            emit(&line[i..i + ch_len], RustTokenKind::Plain);
             i += ch_len;
         }
-
-        out
     }
 
     /// Get the highlighted code as a concatenated string (for testing/preview).
@@ -2007,6 +2003,25 @@ fn dedent_code(code: &str) -> String {
     out
 }
 
+// Include the character crossing the viewport edge, as the final cell
+// cropper replaces a partially visible wide glyph with spaces. Zero-width
+// marks following a full final cell must still reach it.
+fn display_prefix_len(line: &str, cap: usize, tab_size: usize) -> usize {
+    let mut column = 0usize;
+    for (index, ch) in line.char_indices() {
+        let width = if ch == '\t' {
+            tab_size - column % tab_size
+        } else {
+            cells::get_character_cell_size(ch)
+        };
+        if width > cap - column {
+            return index + ch.len_utf8();
+        }
+        column += width;
+    }
+    line.len()
+}
+
 fn expand_tabs_for_display(line: &Text, tab_size: usize, max_cells: Option<usize>) -> Text {
     let Some(max_cells) = max_cells else {
         return line.expand_tabs(tab_size);
@@ -2238,6 +2253,70 @@ fn fit_segments_to_width(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cropped_tokens_retain_full_source_styles_and_multiline_state() {
+        let source = "界e\u{301}\tlet prefix = 1; /* open\ncomment */ let end = 2;\n";
+        for theme_name in [PYTHON_RICH_THEME, "ansi_dark", "base16-ocean.dark"] {
+            let syntax = Syntax::new(source, "rust").theme(theme_name);
+            let (_, theme, rich_theme) = syntax.console_highlight_settings();
+            let base = syntax.base_style(theme, rich_theme);
+            let fill = base
+                .bgcolor
+                .as_ref()
+                .is_some_and(|color| !color.is_default());
+            let complete = syntax
+                .render(None)
+                .unwrap()
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect::<Vec<_>>();
+            for width in [1, 2, 3, 4, 7, 16] {
+                let expected = fit_segments_to_width(complete.clone(), width, Some(&base), fill);
+                let actual = syntax.render(Some(width)).unwrap();
+                assert_eq!(
+                    crate::segment::simplify(actual.into_iter()),
+                    crate::segment::simplify(expected.into_iter()),
+                    "{theme_name} at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_rust_token_output_bounds_spans_before_tab_expansion() {
+        let line = format!(
+            "let value = 1; {}/* open\n",
+            "let value = 1; ".repeat(30_000)
+        );
+        let syntax = Syntax::new("", "rust");
+        let (lexer, theme, rich_theme) = syntax.console_highlight_settings();
+        let bg = syntax.theme_background(theme, rich_theme);
+        let mut tokenize = syntax.line_tokenizer(lexer, theme, rich_theme, &bg, false);
+        let mut prefix = Text::new("");
+        tokenize(
+            &line,
+            Some(TokenOutput {
+                text: &mut prefix,
+                remaining: display_prefix_len(&line, 3, 4),
+            }),
+        );
+        assert_eq!(prefix.plain(), "let ");
+        assert!(prefix.spans().len() <= 2);
+        let mut next = Text::new("");
+        tokenize(
+            "continued */ code",
+            Some(TokenOutput {
+                text: &mut next,
+                remaining: 9,
+            }),
+        );
+        assert_eq!(next.plain(), "continued");
+        assert_eq!(
+            next.spans()[0].style,
+            Syntax::python_rich_style(RustTokenKind::Comment, &bg)
+        );
+    }
 
     #[test]
     fn test_syntax_new() {
@@ -3039,12 +3118,17 @@ contexts:
 
     #[test]
     fn test_python_rich_rust_token_styles() {
-        let syntax = Syntax::new("", "rust");
         let background = Color::from_rgb(39, 40, 34);
-        let highlighted = syntax.python_rich_rust_highlight(
+        let mut highlighted = Vec::new();
+        Syntax::python_rich_rust_highlight(
             "let x = 1234;",
-            &background,
             &mut RustLexState::Normal,
+            |token, kind| {
+                highlighted.push((
+                    token.to_owned(),
+                    Syntax::python_rich_style(kind, &background),
+                ));
+            },
         );
 
         let eq_style = highlighted
