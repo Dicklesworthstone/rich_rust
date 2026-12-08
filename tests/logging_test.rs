@@ -131,6 +131,416 @@ fn test_with_rich_rust_types() {
     }
 }
 
+mod rich_log {
+    use std::error::Error;
+    use std::fmt;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use log::kv::{self, Key, Source, Value, VisitSource};
+    use log::{Level, LevelFilter, Log, Record};
+    use rich_rust::highlighter::{Highlighter, NullHighlighter};
+    use rich_rust::live::{Live, LiveOptions};
+    use rich_rust::{Attributes, Console, RichLogger, Segment, Text};
+
+    fn capture_console() -> Arc<Console> {
+        Console::builder()
+            .width(512)
+            .force_terminal(false)
+            .highlight(false)
+            .record(true)
+            .file(Box::new(std::io::sink()))
+            .build()
+            .shared()
+    }
+
+    fn logger(console: Arc<Console>) -> RichLogger {
+        RichLogger::new(console)
+            .show_time(false)
+            .show_level(false)
+            .show_path(false)
+            .highlighter(NullHighlighter)
+            .keywords(Vec::new())
+    }
+
+    fn plain(segments: &[Segment<'_>]) -> String {
+        let rendered: String = segments
+            .iter()
+            .filter(|segment| !segment.is_control())
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        let mut output = String::new();
+        for line in rendered.lines() {
+            output.push_str(line.trim_end());
+            output.push('\n');
+        }
+        output
+    }
+
+    fn enable_macro_logging() {
+        super::init_test_logging();
+        // Even macros with an explicit logger honor the facade's global level.
+        // No RichLogger is installed globally, and filtering tests call Log directly.
+        log::set_max_level(LevelFilter::Trace);
+    }
+
+    #[test]
+    fn structured_log_macros_keep_literal_fields_and_message_styles() {
+        enable_macro_logging();
+        let console = capture_console();
+        let logger = logger(console.clone()).markup(true);
+        log::info!(
+            logger: logger,
+            id = 42_u64,
+            ready = true,
+            label = "[red]東京[/]",
+            message = "literal field",
+            payload:? = ["a", "b"];
+            "[bold]loaded[/]"
+        );
+        log::info!(logger: logger, count = -7_i64, ratio = 1.5_f64; "");
+        log::info!(logger: logger, "[bold]unchanged[/]");
+
+        let segments = console.end_capture();
+        assert_eq!(
+            plain(&segments),
+            "loaded id=42 ready=true label=[red]東京[/] message=literal field payload=[\"a\", \"b\"]\n\
+             count=-7 ratio=1.5\n\
+             unchanged\n"
+        );
+        let bold: String = segments
+            .iter()
+            .filter(|segment| {
+                segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+            })
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(bold, "loadedunchanged");
+    }
+
+    #[test]
+    fn structured_log_visits_and_formats_once_before_highlighting() {
+        struct DisplayField {
+            console: Arc<Console>,
+            calls: AtomicUsize,
+        }
+        impl fmt::Display for DisplayField {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.console.try_print("format callback").unwrap();
+                formatter.write_str("[red]東京[/]")
+            }
+        }
+
+        struct Fields {
+            visits: AtomicUsize,
+            display: DisplayField,
+        }
+        impl Source for Fields {
+            fn visit<'kvs>(
+                &'kvs self,
+                visitor: &mut dyn VisitSource<'kvs>,
+            ) -> Result<(), kv::Error> {
+                self.visits.fetch_add(1, Ordering::SeqCst);
+                visitor.visit_pair(Key::from("id"), Value::from(7))?;
+                visitor.visit_pair(Key::from("value"), Value::from_display(&self.display))?;
+                visitor.visit_pair(Key::from("id"), Value::from(8))
+            }
+
+            fn count(&self) -> usize {
+                panic!("counting a source could visit it a second time");
+            }
+
+            fn get(&self, _: Key<'_>) -> Option<Value<'_>> {
+                panic!("looking up a field could visit its source a second time");
+            }
+        }
+
+        struct Observe(Arc<Mutex<Vec<String>>>);
+        impl Highlighter for Observe {
+            fn highlight(&self, _: &Console, text: &mut Text) {
+                self.0.lock().unwrap().push(text.plain().to_owned());
+            }
+        }
+
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let console = capture_console();
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let logger = logger(console.clone())
+                .markup(true)
+                .highlighter(Observe(observed.clone()));
+            let fields = Fields {
+                visits: AtomicUsize::new(0),
+                display: DisplayField {
+                    console: console.clone(),
+                    calls: AtomicUsize::new(0),
+                },
+            };
+            let record = Record::builder()
+                .args(format_args!("[bold]done[/]"))
+                .level(Level::Info)
+                .key_values(&fields)
+                .build();
+            logger.log(&record);
+            assert_eq!(fields.visits.load(Ordering::SeqCst), 1);
+            assert_eq!(fields.display.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *observed.lock().unwrap(),
+                ["done id=7 value=[red]東京[/] id=8"]
+            );
+            assert_eq!(
+                plain(&console.end_capture()),
+                "format callback\ndone id=7 value=[red]東京[/] id=8\n"
+            );
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("field formatting must run without the Console writer lock");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn structured_log_source_failures_preserve_obtained_fields_and_literal_notice() {
+        struct FailedFields(AtomicUsize);
+        impl Source for FailedFields {
+            fn visit<'kvs>(
+                &'kvs self,
+                visitor: &mut dyn VisitSource<'kvs>,
+            ) -> Result<(), kv::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                visitor.visit_pair(Key::from("saved"), Value::from("[bold]value[/]"))?;
+                Err(kv::Error::msg("[red]source stopped[/]"))
+            }
+        }
+
+        let console = capture_console();
+        let logger = logger(console.clone()).markup(true);
+        let fields = FailedFields(AtomicUsize::new(0));
+        logger.log(
+            &Record::builder()
+                .args(format_args!("[bold]message[/]"))
+                .level(Level::Info)
+                .key_values(&fields)
+                .build(),
+        );
+        assert_eq!(fields.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            plain(&console.end_capture()),
+            "message saved=[bold]value[/] [log fields unavailable: [red]source stopped[/]]\n"
+        );
+    }
+
+    #[derive(Debug)]
+    struct OperationError {
+        message: &'static str,
+        source: Option<Box<dyn Error + Send + Sync>>,
+    }
+
+    impl fmt::Display for OperationError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(self.message)
+        }
+    }
+
+    impl Error for OperationError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.source.as_deref().map(|source| source as &dyn Error)
+        }
+    }
+
+    #[test]
+    fn typed_log_errors_render_their_real_source_chains_and_literal_messages() {
+        enable_macro_logging();
+        let console = capture_console();
+        let logger = logger(console.clone()).markup(true).rich_tracebacks(true);
+        let primary = OperationError {
+            message: "[red]database 東京[/]",
+            source: Some(Box::new(OperationError {
+                message: "reading settings.toml",
+                source: Some(Box::new(std::io::Error::other("[bold]connection lost[/]"))),
+            })),
+        };
+        let cleanup = OperationError {
+            message: "[green]cleanup[/]",
+            source: Some(Box::new(std::io::Error::other("disk unavailable"))),
+        };
+        log::error!(logger: logger, primary:err = primary, cleanup:err = cleanup; "[bold]failed[/]");
+        assert_eq!(
+            plain(&console.end_capture()),
+            "failed primary=[red]database 東京[/] cleanup=[green]cleanup[/]\n\
+             Error (primary): [red]database 東京[/]\n\
+             Caused by: reading settings.toml\n\
+             Caused by: [bold]connection lost[/]\n\
+             Error (cleanup): [green]cleanup[/]\n\
+             Caused by: disk unavailable\n"
+        );
+    }
+
+    #[test]
+    fn typed_log_error_cycles_are_bounded() {
+        #[derive(Debug)]
+        struct RecursiveError;
+        impl fmt::Display for RecursiveError {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("recursive source")
+            }
+        }
+        impl Error for RecursiveError {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(self)
+            }
+        }
+
+        let console = capture_console();
+        let logger = logger(console.clone()).rich_tracebacks(true);
+        let fields = [("error", Value::from_dyn_error(&RecursiveError))];
+        logger.log(
+            &Record::builder()
+                .args(format_args!("failed"))
+                .level(Level::Error)
+                .key_values(&fields)
+                .build(),
+        );
+        let output = plain(&console.end_capture());
+        assert!(
+            output.contains("Error (error): recursive source\n"),
+            "{output}"
+        );
+        assert!(output.contains("[error source cycle detected]"), "{output}");
+        assert!(output.lines().count() <= 4, "{output}");
+    }
+
+    #[test]
+    fn filtered_log_records_do_not_visit_sources_or_format_messages() {
+        struct Unvisited;
+        impl Source for Unvisited {
+            fn visit<'kvs>(&'kvs self, _: &mut dyn VisitSource<'kvs>) -> Result<(), kv::Error> {
+                panic!("filtered records must not visit field sources");
+            }
+        }
+        impl fmt::Display for Unvisited {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                panic!("filtered records must not format their message");
+            }
+        }
+
+        let console = capture_console();
+        let logger = logger(console.clone()).rich_tracebacks(true);
+        logger.log(
+            &Record::builder()
+                .args(format_args!("{}", Unvisited))
+                .level(Level::Debug)
+                .key_values(&Unvisited)
+                .build(),
+        );
+        assert!(console.end_capture().is_empty());
+    }
+
+    #[test]
+    fn typed_log_error_sources_are_only_traversed_for_enabled_error_reports() {
+        #[derive(Debug)]
+        struct UnvisitedError;
+        impl fmt::Display for UnvisitedError {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("outer failure")
+            }
+        }
+        impl Error for UnvisitedError {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                panic!("disabled reports must not traverse an error source chain");
+            }
+        }
+
+        for enabled in [false, true] {
+            let console = capture_console();
+            let logger = logger(console.clone()).rich_tracebacks(enabled);
+            let fields = [("error", Value::from_dyn_error(&UnvisitedError))];
+            for level in [Level::Warn, Level::Debug, Level::Error] {
+                if enabled && level == Level::Error {
+                    continue;
+                }
+                logger.log(
+                    &Record::builder()
+                        .args(format_args!("failed"))
+                        .level(level)
+                        .key_values(&fields)
+                        .build(),
+                );
+            }
+            assert_eq!(
+                plain(&console.end_capture()),
+                if enabled {
+                    "failed error=outer failure\n"
+                } else {
+                    "failed error=outer failure\nfailed error=outer failure\n"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn structured_log_and_error_reports_share_one_live_print_transaction() {
+        let console = Console::builder()
+            .width(100)
+            .force_terminal(true)
+            .no_color()
+            .highlight(false)
+            .file(Box::new(std::io::sink()))
+            .build()
+            .shared();
+        assert!(console.is_interactive());
+        let logger = logger(console.clone()).rich_tracebacks(true);
+        let renders = Arc::new(AtomicUsize::new(0));
+        let factory_renders = renders.clone();
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                auto_refresh: false,
+                transient: true,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .get_renderable(move || {
+            factory_renders.fetch_add(1, Ordering::SeqCst);
+            Box::new(Text::new("LIVE FRAME"))
+        });
+        live.start(true).unwrap();
+        let initial = renders.load(Ordering::SeqCst);
+        let error = OperationError {
+            message: "operation failed",
+            source: Some(Box::new(std::io::Error::other("cause"))),
+        };
+        let fields = [("error", Value::from_dyn_error(&error))];
+        let record = Record::builder()
+            .args(format_args!("message"))
+            .level(Level::Error)
+            .key_values(&fields)
+            .build();
+        let captured = console.capture_segments(|_| logger.log(&record));
+        let expected =
+            "message error=operation failed\nError (error): operation failed\nCaused by: cause\n";
+        assert_eq!(plain(&captured), expected);
+        assert_eq!(renders.load(Ordering::SeqCst), initial);
+
+        console.begin_capture();
+        logger.log(&record);
+        assert_eq!(renders.load(Ordering::SeqCst), initial + 1);
+        assert_eq!(
+            plain(&console.end_capture()),
+            format!("{expected}LIVE FRAME\n")
+        );
+        live.stop().unwrap();
+    }
+}
+
 #[cfg(feature = "tracing")]
 mod rich_tracing {
     use std::error::Error;

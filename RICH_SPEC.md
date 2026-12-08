@@ -4631,6 +4631,21 @@ names and structured fields remain literal while event-message markup uses the
 active theme. Prepared messages pass through the configured highlighter once.
 The subscriber must implement span lookup, as the standard tracing registry does.
 
+Standard `log::Record` key/value sources are visited once, after level filtering,
+before logger or Console output locks. Values are formatted once and appended
+as literal `key=value` text in source order, including duplicate keys. Message
+markup does not apply to keys or values. A source/formatting error preserves the
+message and complete fields already obtained, then adds a literal unavailable-
+fields notice. The resulting message is highlighted once. Enabling `log`'s
+`kv_std` feature supplies this functionality independently of optional tracing.
+
+When rich tracebacks are enabled for an ERROR record, typed `:err` fields become
+owned `Traceback::from_error` reports labeled by field name. The reports retain
+real bounded source chains and share the log grid's single output transaction.
+Filtered records do not visit fields; non-ERROR records and disabled tracebacks
+do not traverse error sources. Records with no typed errors retain the existing
+callsite traceback fallback, including Display/Debug-only error values.
+
 For enabled `ERROR` reports, typed tracing event errors retain their actual
 `std::error::Error::source` chains. Each report is labeled by field name; multiple
 error fields produce separate reports, and source cycles/depth are bounded by

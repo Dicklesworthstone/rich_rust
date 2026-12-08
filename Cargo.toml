@@ -37,8 +37,8 @@ smallvec = "1.13"
 # Cross-platform OS pipes (used for Live stdout/stderr redirection)
 os_pipe = "1.2.3"
 
-# Logging integration (std feature required for set_boxed_logger)
-log = { version = "0.4", features = ["std"] }
+# Logging integration, including structured fields and typed errors.
+log = { version = "0.4", features = ["std", "kv_std"] }
 
 # Time formatting for logging.
 # History: this was pinned to `>=0.3.47, <0.3.48` because time 0.3.48's

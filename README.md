@@ -1277,6 +1277,33 @@ supply a highlighter, or `.highlighter(rich_rust::highlighter::NullHighlighter)`
 to disable representation highlighting. Keyword highlighting remains controlled
 separately by `.keywords(...)`.
 
+The standard `log` API can attach structured fields directly:
+
+```rust
+log::info!(request_id = 42, ready = true, target = "[cache]"; "loaded");
+```
+
+`RichLogger` retains these fields as literal `key=value` text after the message.
+Their source order and duplicate keys are preserved; only the message is parsed
+as optional markup. Fields are visited once, and the combined message is
+highlighted once. A failing custom field source retains the data already read
+and appends a literal unavailable-fields notice.
+
+With `.rich_tracebacks(true)`, a typed error field on an ERROR record renders
+the real source chain instead of relying on the logging callsite:
+
+```rust
+let error = std::io::Error::other("could not read configuration");
+log::error!(error:err = error, attempts = 3; "request failed");
+```
+
+Each typed error gets a report labeled with its field name. Source cycles and
+depth are bounded, and the message plus all reports use one Console/Live print
+transaction. Filtered records do not visit their fields; disabled tracebacks and
+non-ERROR records do not traverse error sources. Display/Debug-only fields retain
+their formatted text and the existing callsite traceback fallback. Structured
+`log` support is available without the optional `tracing` feature.
+
 Tracing: enable `rich_rust` feature `tracing` and install `RichTracingLayer` if you use
 the `tracing` ecosystem.
 

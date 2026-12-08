@@ -431,6 +431,15 @@ chains, multiple named errors, literal messages, cycles, and disabled/filtered
 events. An inline logger test checks that hooks receive the message and reports
 together. These specify the Rust error API without changing Python fixtures.
 
+The `rich_log` regressions in the same public suite exercise actual structured
+`log` macros, scalar and Debug fields, literal markup-looking keys/values,
+duplicate keys, empty messages, and one source visit/format/highlighter pass.
+Custom formatting reenters Console output without deadlock; failing sources
+retain already obtained data. Typed `:err` tests cover real causes, multiple
+errors, cycles, filtering and disabled traversal. A Live hook receives the
+complete record and its reports in one transaction. Existing no-field output
+and Python logging expectations remain unchanged.
+
 Fixtures are stored in `tests/conformance/fixtures/python_rich.json` with this structure:
 
 ```json

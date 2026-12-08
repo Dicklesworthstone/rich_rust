@@ -10,9 +10,14 @@
 //! disable representation highlighting. Keyword highlighting is controlled
 //! independently by [`RichLogger::keywords`].
 //!
+//! Structured `log` fields are appended as literal `key=value` text in source
+//! order. With rich tracebacks enabled, `ERROR` records containing `:err` fields
+//! render their actual error source chains alongside the message.
+//!
 //! Optional tracing integration is available via `RichTracingLayer` when the
 //! `tracing` feature is enabled.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use crate::sync::lock_recover;
@@ -36,6 +41,42 @@ use crate::renderables::traceback::TracebackFrame;
 const DEFAULT_KEYWORDS: [&str; 8] = [
     "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "PATCH",
 ];
+
+/// Snapshot a record's user-provided fields before any output or logger lock.
+/// Neither `count` nor `get` is used: their defaults would visit the source again.
+struct RecordFields<'a> {
+    message: &'a mut Text,
+    capture_errors: bool,
+    error_reports: Vec<Traceback>,
+}
+
+impl<'kvs> log::kv::VisitSource<'kvs> for RecordFields<'_> {
+    fn visit_pair(
+        &mut self,
+        key: log::kv::Key<'kvs>,
+        value: log::kv::Value<'kvs>,
+    ) -> Result<(), log::kv::Error> {
+        // Finish formatting before appending so a failing value cannot leave a
+        // partial field. Values and keys never pass through the markup parser.
+        let mut rendered = String::new();
+        write!(&mut rendered, "{value}")?;
+        if !self.message.is_empty() {
+            self.message.append(" ");
+        }
+        self.message.append(key.as_str());
+        self.message.append("=");
+        self.message.append(&rendered);
+
+        if self.capture_errors
+            && let Some(error) = value.to_borrowed_error()
+        {
+            self.error_reports.push(
+                Traceback::from_error(error).exception_type(format!("Error ({})", key.as_str())),
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Rich-style logger for the `log` crate.
 ///
@@ -180,9 +221,14 @@ impl RichLogger {
 
     /// Enable Rich-style tracebacks for error logs.
     ///
-    /// When enabled, `ERROR`-level records will be followed by a rendered
-    /// [`Traceback`] (captured backtrace when `backtrace` feature is enabled,
-    /// otherwise a single-frame traceback at the log callsite).
+    /// When enabled, typed errors in `ERROR`-level records render their real
+    /// [`std::error::Error::source`] chains, labeled by field name. Capture
+    /// errors with `log::error!(error:err = error; "operation failed")`.
+    /// Other structured fields remain literal message text. Source cycles and
+    /// depth are bounded by [`Traceback::from_error`].
+    ///
+    /// Records without typed error fields retain the callsite [`Traceback`]
+    /// (captured backtrace when `backtrace` is enabled, otherwise a single frame).
     ///
     /// With `RichTracingLayer`, typed error fields instead render their real
     /// [`std::error::Error::source`] chains, labeled by field name. Record an
@@ -251,7 +297,7 @@ impl RichLogger {
             .unwrap_or_else(|_| self.console.get_style("logging.level.notset"))
     }
 
-    fn format_message(&self, record: &Record<'_>) -> Text {
+    fn format_message(&self, record: &Record<'_>) -> (Text, Vec<Traceback>) {
         let mut message = if self.markup {
             markup::render_or_plain_with_style_resolver(&record.args().to_string(), |name| {
                 self.console.get_style(name)
@@ -259,8 +305,26 @@ impl RichLogger {
         } else {
             Text::new(record.args().to_string())
         };
+        let error_reports = {
+            let mut fields = RecordFields {
+                message: &mut message,
+                capture_errors: self.rich_tracebacks && record.level() == Level::Error,
+                error_reports: Vec::new(),
+            };
+            if let Err(error) = record.key_values().visit(&mut fields) {
+                // Preserve the message and any fields already obtained. The
+                // facade cannot return this error, so make missing data visible.
+                if !fields.message.is_empty() {
+                    fields.message.append(" ");
+                }
+                fields
+                    .message
+                    .append(&format!("[log fields unavailable: {error}]"));
+            }
+            fields.error_reports
+        };
         self.highlight_message(&mut message);
-        message
+        (message, error_reports)
     }
 
     fn highlight_message(&self, message: &mut Text) {
@@ -301,8 +365,12 @@ impl RichLogger {
         Some(text)
     }
 
-    fn format_record(&self, record: &Record<'_>) -> Table {
-        self.format_record_with_message(record, self.format_message(record))
+    fn format_record(&self, record: &Record<'_>) -> (Table, Vec<Traceback>) {
+        let (message, error_reports) = self.format_message(record);
+        (
+            self.format_record_with_message(record, message),
+            error_reports,
+        )
     }
 
     fn format_record_with_message(&self, record: &Record<'_>, message: Text) -> Table {
@@ -446,8 +514,8 @@ impl Log for RichLogger {
             return;
         }
 
-        let grid = self.format_record(record);
-        self.print_formatted_record(record, &grid, &[]);
+        let (grid, error_reports) = self.format_record(record);
+        self.print_formatted_record(record, &grid, &error_reports);
     }
 
     fn flush(&self) {}
@@ -770,7 +838,7 @@ mod tests {
     use crate::theme::Theme;
 
     fn formatted_text(logger: &RichLogger, record: &Record<'_>) -> Text {
-        let grid = logger.format_record(record);
+        let (grid, _) = logger.format_record(record);
         let mut text = Text::new("");
         for segment in Renderable::render(&grid, &logger.console, &logger.console.options()) {
             if let Some(style) = segment.style {
