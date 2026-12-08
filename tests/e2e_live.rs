@@ -4526,3 +4526,62 @@ fn user_supplied_live_rates_fail_before_owning_a_terminal_or_starting_a_worker()
     live.stop().unwrap();
     assert!(buffer.contents().contains("valid display"));
 }
+
+#[test]
+fn nested_live_refresh_stops_dispatching_factories_after_viewport_overflow() {
+    use rich_rust::live::VerticalOverflowMethod::{Crop, Ellipsis, Visible};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Raw(&'static str);
+    impl rich_rust::renderables::Renderable for Raw {
+        fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+            vec![Segment::plain(self.0)]
+        }
+    }
+
+    for mode in [Crop, Ellipsis, Visible] {
+        let buffer = SharedBuffer::new();
+        let console = Console::builder()
+            .force_terminal(true)
+            .width(9)
+            .height(2)
+            .no_color()
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared();
+        let options = LiveOptions {
+            vertical_overflow: mode,
+            ..lifecycle_options()
+        };
+        let root = Live::with_options(console.clone(), options.clone())
+            .renderable(Raw("top\nsecond\nthird\n"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let child = Live::with_options(console.clone(), options).get_renderable(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Box::new(Raw("child"))
+        });
+        root.start(false).unwrap();
+        child.start(false).unwrap();
+        buffer.clear();
+        root.refresh().unwrap();
+        let frame = buffer.contents();
+        match mode {
+            Crop => assert_eq!(frame, "top\nsecond"),
+            Ellipsis => assert_eq!(frame, "top\n   ...   "),
+            Visible => assert_eq!(frame, "top\nsecond\nthird\nchild"),
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(mode == Visible));
+
+        console.set_height(Some(4));
+        buffer.clear();
+        root.refresh().unwrap();
+        assert!(buffer.contents().ends_with("top\nsecond\nthird\nchild"));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1 + usize::from(mode == Visible)
+        );
+        child.stop().unwrap();
+        root.stop().unwrap();
+    }
+}

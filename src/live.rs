@@ -737,25 +737,10 @@ impl LiveInner {
                     },
                 )
             } else {
-                let mut raw = Self::render_stack_segments(&lives, console, &options);
-                // A renderable's final newline terminates its last row.
-                // Remove just that terminator from the active frame, retaining
-                // preceding newlines as intentional blank rows. Final output
-                // keeps its original endings through the separate stop path.
-                if let Some(segment) = raw
-                    .iter_mut()
-                    .rfind(|segment| !segment.is_control() && !segment.text.is_empty())
-                    && segment.text.ends_with('\n')
-                {
-                    segment.text.to_mut().pop();
-                }
+                let overflow = self.options().vertical_overflow;
+                let raw = Self::render_stack_segments(&lives, console, &options, overflow);
                 let mut render = LiveRender::default();
-                let segments = Self::render_live_segments(
-                    &mut render,
-                    &options,
-                    self.options().vertical_overflow,
-                    raw,
-                );
+                let segments = Self::render_live_segments(&mut render, &options, overflow, raw);
                 (segments, render)
             }
         });
@@ -977,9 +962,15 @@ impl LiveInner {
         lives: &[Arc<Self>],
         console: &Console,
         options: &ConsoleOptions,
+        overflow: VerticalOverflowMethod,
     ) -> Vec<Segment<'static>> {
         let mut output = Vec::new();
         let mut needs_separator = false;
+        let mut remaining =
+            (overflow != VerticalOverflowMethod::Visible).then_some(options.size.height);
+        if remaining == Some(0) {
+            return output;
+        }
         for live in lives {
             let segments = live.current_renderable(console, options);
             // Like Group, join only unterminated visible children. A control
@@ -990,10 +981,47 @@ impl LiveInner {
             {
                 if needs_separator {
                     output.push(Segment::line());
+                    if let Some(rows) = &mut remaining {
+                        *rows -= 1;
+                    }
                 }
                 needs_separator = !last.text.ends_with('\n');
             }
-            output.extend(segments);
+            for mut segment in segments {
+                if let Some(rows) = &mut remaining
+                    && !segment.is_control()
+                    && !segment.text.is_empty()
+                {
+                    // Once another row actually exists, retain the newline
+                    // after the last visible row as evidence for Ellipsis.
+                    // Later factories cannot contribute to this active frame.
+                    if *rows == 0 {
+                        return output;
+                    }
+                    for (index, _) in segment.text.match_indices('\n') {
+                        *rows -= 1;
+                        if *rows == 0 {
+                            let end = index + 1;
+                            if end < segment.text.len() {
+                                segment.text = segment.text[..end].to_owned().into();
+                                output.push(segment);
+                                return output;
+                            }
+                            break;
+                        }
+                    }
+                }
+                output.push(segment);
+            }
+        }
+        // A complete frame ending in a newline fits its last row. Unlike
+        // the overflow case above this terminator does not add a blank row.
+        if let Some(segment) = output
+            .iter_mut()
+            .rfind(|segment| !segment.is_control() && !segment.text.is_empty())
+            && segment.text.ends_with('\n')
+        {
+            segment.text.to_mut().pop();
         }
         output
     }
