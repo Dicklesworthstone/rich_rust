@@ -263,27 +263,27 @@ impl AnsiDecoder {
     }
 
     fn apply_sgr(&mut self, params: &str) {
-        let mut codes: Vec<u8> = Vec::new();
-        if params.is_empty() {
-            codes.push(0);
-        } else {
-            for part in params.split(';') {
-                if part.is_empty() {
-                    codes.push(0);
-                    continue;
-                }
-                let Ok(value) = part.parse::<u16>() else {
-                    continue;
-                };
-                codes.push(value.min(255) as u8);
-            }
-            if codes.is_empty() {
-                return;
-            }
+        // Private CSI functions and sequences with intermediate bytes may also
+        // end in 'm'. None of their parameters are SGR attributes.
+        if !params
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+        {
+            return;
         }
-
-        let mut iter = codes.into_iter();
-        while let Some(code) = iter.next() {
+        let mut fields = params.split(';').peekable();
+        while let Some(field) = fields.next() {
+            if let Some((channel, subparams)) = field.split_once(':') {
+                if matches!(channel, "38" | "48")
+                    && let Some(color) = colon_color(subparams)
+                {
+                    self.set_extended_color(channel == "38", color);
+                }
+                continue;
+            }
+            let Some(code) = sgr_number(field) else {
+                continue;
+            };
             match code {
                 0 => self.style = Style::null(),
                 1 => {
@@ -426,65 +426,34 @@ impl AnsiDecoder {
                         .clone()
                         .combine(&style_with_bg(Color::from_ansi(n)));
                 }
-                38 => {
-                    // Foreground extended color.
-                    let Some(color_type) = iter.next() else {
-                        break;
+                38 | 48 => {
+                    // A colon group starts a distinct attribute, even when a
+                    // preceding semicolon color was truncated.
+                    let mut next = || fields.next_if(|s| !s.contains(':')).and_then(sgr_number);
+                    let color = match next() {
+                        Some(5) => next().map(Color::from_ansi),
+                        Some(2) => match (next(), next(), next()) {
+                            (Some(r), Some(g), Some(b)) => Some(Color::from_rgb(r, g, b)),
+                            _ => None,
+                        },
+                        _ => None,
                     };
-                    match color_type {
-                        5 => {
-                            if let Some(n) = iter.next() {
-                                self.style = self
-                                    .style
-                                    .clone()
-                                    .combine(&style_with_fg(Color::from_ansi(n)));
-                            }
-                        }
-                        2 => {
-                            let (Some(r), Some(g), Some(b)) =
-                                (iter.next(), iter.next(), iter.next())
-                            else {
-                                break;
-                            };
-                            self.style = self
-                                .style
-                                .clone()
-                                .combine(&style_with_fg(Color::from_rgb(r, g, b)));
-                        }
-                        _ => {}
-                    }
-                }
-                48 => {
-                    // Background extended color.
-                    let Some(color_type) = iter.next() else {
-                        break;
-                    };
-                    match color_type {
-                        5 => {
-                            if let Some(n) = iter.next() {
-                                self.style = self
-                                    .style
-                                    .clone()
-                                    .combine(&style_with_bg(Color::from_ansi(n)));
-                            }
-                        }
-                        2 => {
-                            let (Some(r), Some(g), Some(b)) =
-                                (iter.next(), iter.next(), iter.next())
-                            else {
-                                break;
-                            };
-                            self.style = self
-                                .style
-                                .clone()
-                                .combine(&style_with_bg(Color::from_rgb(r, g, b)));
-                        }
-                        _ => {}
+                    if let Some(color) = color {
+                        self.set_extended_color(code == 38, color);
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    fn set_extended_color(&mut self, foreground: bool, color: Color) {
+        let overlay = if foreground {
+            style_with_fg(color)
+        } else {
+            style_with_bg(color)
+        };
+        self.style = self.style.clone().combine(&overlay);
     }
 
     fn normalize_style_nullness(&mut self) {
@@ -498,6 +467,44 @@ impl AnsiDecoder {
         {
             self.style = Style::null();
         }
+    }
+}
+
+fn sgr_number(field: &str) -> Option<u8> {
+    if field.is_empty() {
+        Some(0)
+    } else {
+        field.parse::<u16>().ok().map(|value| value.min(255) as u8)
+    }
+}
+
+/// Parse a single colon-delimited color attribute. Accept RGB with an
+/// omitted, empty, or zero color-space identifier and indexed palette colors.
+fn colon_color(params: &str) -> Option<Color> {
+    let mut fields = params.split(':');
+    match fields.next()? {
+        "5" => {
+            let index = fields.next()?.parse().ok()?;
+            fields.next().is_none().then(|| Color::from_ansi(index))
+        }
+        "2" => {
+            let first = fields.next()?;
+            let second = fields.next()?;
+            let third = fields.next()?;
+            let (r, g, b) = match fields.next() {
+                None => (first, second, third),
+                Some(last) if matches!(first, "" | "0") && fields.next().is_none() => {
+                    (second, third, last)
+                }
+                _ => return None,
+            };
+            Some(Color::from_rgb(
+                r.parse().ok()?,
+                g.parse().ok()?,
+                b.parse().ok()?,
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -661,6 +668,53 @@ mod tests {
         // There should be at least one styled segment (the "Hi").
         assert!(rendered.iter().any(|seg| seg.text.as_ref().contains("Hi")));
         assert_eq!(text.plain(), "Hi!");
+    }
+
+    #[test]
+    fn extended_colors_decode_with_either_parameter_separator() {
+        for fg in [
+            "38;2;12;34;56",
+            "38:2:12:34:56",
+            "38:2::12:34:56",
+            "38:2:0:12:34:56",
+        ] {
+            for bg in ["48;5;201", "48:5:201"] {
+                let text = Text::from_ansi(&format!("\x1b[1;{fg};{bg}mA\nB\x1b[0m!"));
+                assert_eq!(text.plain(), "A\nB!");
+                assert_eq!(text.spans().len(), 2);
+                for span in text.spans() {
+                    assert_eq!(span.style.color, Some(Color::from_rgb(12, 34, 56)));
+                    assert_eq!(span.style.bgcolor, Some(Color::from_ansi(201)));
+                    assert!(span.style.attributes.contains(Attributes::BOLD));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colon_groups_preserve_other_attributes_and_decoder_state() {
+        let mut decoder = AnsiDecoder::new();
+        let _ = decoder.decode_line("\x1b[34m\x1b]8;;https://example.org\x07");
+        assert!(decoder.decode_line_if_complete("\x1b[48:2::1:2").is_none());
+        let text = decoder
+            .decode_line_if_complete(
+                "\x1b[48:2::1:2:3;38:5:222mX\x1b[38:2:1:2;48:5:260;3mY\x1b[?1;31mZ",
+            )
+            .unwrap();
+        assert_eq!(text.plain(), "XYZ");
+        assert_eq!(text.spans().len(), 3);
+        for span in text.spans() {
+            assert_eq!(span.style.bgcolor, Some(Color::from_rgb(1, 2, 3)));
+            assert_eq!(span.style.color, Some(Color::from_ansi(222)));
+            assert_eq!(span.style.link.as_deref(), Some("https://example.org"));
+        }
+        assert!(
+            text.spans()[1]
+                .style
+                .attributes
+                .contains(Attributes::ITALIC)
+        );
+        assert_eq!(text.spans()[1].style, text.spans()[2].style);
     }
 
     #[test]
