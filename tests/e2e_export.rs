@@ -10,6 +10,78 @@ use common::init_test_logging;
 use rich_rust::prelude::*;
 
 #[test]
+fn recorded_writers_match_exports_and_only_clear_flushed_output() {
+    use std::io::{self, Write};
+    struct Sink<F>(Vec<u8>, F);
+    impl<F: FnMut() -> io::Result<()>> Write for Sink<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.1()
+        }
+    }
+    let console = Console::builder()
+        .record(true)
+        .file(Box::new(io::sink()))
+        .build();
+    console.print("[bold]ready[/]");
+    let html = console.export_html(false);
+    let mut failing = Sink(Vec::new(), || {
+        console.print_plain("during flush");
+        Err(io::Error::other("flush failed"))
+    });
+    assert!(
+        console
+            .write_recorded_html(&mut failing, &ExportHtmlOptions::default())
+            .is_err()
+    );
+    assert_eq!(failing.0, html.as_bytes());
+    assert_eq!(
+        console.export_recorded_text(false, false),
+        "ready\nduring flush\n"
+    );
+
+    let svg = console.export_svg(false);
+    let mut output = Sink(Vec::new(), || {
+        console.print_plain("next");
+        Ok(())
+    });
+    console
+        .write_recorded_svg(
+            &mut output,
+            &ExportSvgOptions {
+                clear: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(output.0, svg.as_bytes());
+    assert_eq!(console.export_recorded_text(false, false), "next\n");
+
+    let mut nested = Sink(Vec::new(), || {
+        assert_eq!(console.export_recorded_text(true, false), "next\n");
+        console.begin_capture();
+        console.print_plain("new session");
+        Ok(())
+    });
+    let expected = console.export_recorded_text(false, true);
+    console
+        .write_recorded_text(&mut nested, true, true)
+        .unwrap();
+    assert_eq!(nested.0, expected.as_bytes());
+    assert_eq!(console.export_recorded_text(false, false), "new session\n");
+    console.end_capture();
+    assert_eq!(
+        console
+            .write_recorded_text(&mut io::sink(), false, false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn html_export_preserves_literal_template_fields_and_escapes_link_attributes() {
     let console = Console::builder()
         .record(true)

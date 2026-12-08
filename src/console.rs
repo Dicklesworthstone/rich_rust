@@ -420,6 +420,28 @@ struct PreparedRenderHooks {
     driver: Option<(Arc<LiveInner>, usize)>,
 }
 
+#[derive(Default)]
+struct RecordingBuffer {
+    segments: Vec<Segment<'static>>,
+    /// Absolute position of the first retained segment across drains and resets.
+    start: u128,
+}
+
+impl RecordingBuffer {
+    fn take(&mut self) -> Vec<Segment<'static>> {
+        self.start += self.segments.len() as u128;
+        std::mem::take(&mut self.segments)
+    }
+
+    fn clear_through(&mut self, end: u128) {
+        let count = end
+            .saturating_sub(self.start)
+            .min(self.segments.len() as u128) as usize;
+        self.segments.drain(..count);
+        self.start += count as u128;
+    }
+}
+
 // A Console is borrowed for the entire callback, so its address is stable.
 // Keeping the stack thread-local lets background writers use a shared console.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -519,7 +541,7 @@ pub struct Console {
     // under the writer lock so prepared region updates cannot cross sessions.
     screen_generation: AtomicUsize,
     /// Recording buffer.
-    buffer: Mutex<Vec<Segment<'static>>>,
+    buffer: Mutex<RecordingBuffer>,
     /// Cached terminal detection.
     is_terminal: bool,
     /// Detected/configured color system.
@@ -547,7 +569,7 @@ impl std::fmt::Debug for Console {
             .field("height", &dimensions.height)
             .field("safe_box", &self.safe_box)
             .field("file", &"<dyn Write>")
-            .field("buffer_len", &lock_recover(&self.buffer).len())
+            .field("buffer_len", &lock_recover(&self.buffer).segments.len())
             .field("is_terminal", &self.is_terminal)
             .field("detected_color_system", &self.detected_color_system)
             .finish_non_exhaustive()
@@ -611,7 +633,7 @@ impl Console {
             },
             file: Mutex::new(file),
             screen_generation: AtomicUsize::new(0),
-            buffer: Mutex::new(Vec::new()),
+            buffer: Mutex::new(RecordingBuffer::default()),
             is_terminal,
             detected_color_system,
             render_hooks: Mutex::new(Vec::new()),
@@ -1216,7 +1238,7 @@ impl Console {
     /// until [`end_capture`](Self::end_capture) is called.
     pub fn begin_capture(&self) {
         let mut buffer = lock_recover(&self.buffer);
-        buffer.clear();
+        drop(buffer.take());
         self.record.store(true, Ordering::Release);
     }
 
@@ -1227,7 +1249,7 @@ impl Console {
     pub fn end_capture(&self) -> Vec<Segment<'static>> {
         let mut buffer = lock_recover(&self.buffer);
         self.record.store(false, Ordering::Release);
-        std::mem::take(&mut *buffer)
+        buffer.take()
     }
 
     /// Collect formatted print output on the calling thread without writing it
@@ -1595,18 +1617,95 @@ impl Console {
         if !styles {
             return Self::segments_to_plain(&segments);
         }
-        let mut text = String::new();
+        let mut bytes = Vec::new();
+        Self::write_transcript(&mut bytes, &segments, styles).expect("writing to Vec cannot fail");
+        String::from_utf8(bytes).expect("transcript contains UTF-8 text and ANSI codes")
+    }
+
+    fn write_transcript(
+        writer: &mut (impl Write + ?Sized),
+        segments: &[Segment<'_>],
+        styles: bool,
+    ) -> io::Result<()> {
         for segment in segments.iter().filter(|segment| !segment.is_control()) {
-            if let Some(style) = &segment.style {
+            if styles && let Some(style) = &segment.style {
                 let codes = style.render_ansi(ColorSystem::TrueColor);
-                text.push_str(&codes.0);
-                text.push_str(&segment.text);
-                text.push_str(&codes.1);
+                writer.write_all(codes.0.as_bytes())?;
+                writer.write_all(segment.text.as_bytes())?;
+                writer.write_all(codes.1.as_bytes())?;
             } else {
-                text.push_str(&segment.text);
+                writer.write_all(segment.text.as_bytes())?;
             }
         }
-        text
+        Ok(())
+    }
+
+    /// Write and flush a snapshot of the recording to a file or other writer.
+    /// With `clear`, consume only the successfully delivered prefix. Output
+    /// recorded during delivery stays available. On failure the recording is
+    /// retained, although the destination may have received partial output.
+    /// Recording must be enabled or this returns `InvalidInput`.
+    pub fn write_recorded_text(
+        &self,
+        writer: &mut (impl Write + ?Sized),
+        clear: bool,
+        styles: bool,
+    ) -> io::Result<()> {
+        self.write_recording(writer, clear, |writer, segments| {
+            Self::write_transcript(writer, segments, styles)
+        })
+    }
+
+    /// Write and flush the recorded HTML document. See [`Self::write_recorded_text`]
+    /// for the behavior of clearing and delivery failures.
+    pub fn write_recorded_html(
+        &self,
+        writer: &mut (impl Write + ?Sized),
+        options: &ExportHtmlOptions,
+    ) -> io::Result<()> {
+        self.write_recording(writer, options.clear, |writer, segments| {
+            writer.write_all(export_segments_to_html_rich(segments, options).as_bytes())
+        })
+    }
+
+    /// Write and flush the recorded SVG document. See [`Self::write_recorded_text`]
+    /// for the behavior of clearing and delivery failures.
+    pub fn write_recorded_svg(
+        &self,
+        writer: &mut (impl Write + ?Sized),
+        options: &ExportSvgOptions,
+    ) -> io::Result<()> {
+        self.write_recording(writer, options.clear, |writer, segments| {
+            writer
+                .write_all(export_segments_to_svg_rich(segments, self.width(), options).as_bytes())
+        })
+    }
+
+    fn write_recording<W: Write + ?Sized>(
+        &self,
+        writer: &mut W,
+        clear: bool,
+        encode: impl FnOnce(&mut W, &[Segment<'_>]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (segments, end) = {
+            let buffer = lock_recover(&self.buffer);
+            if !self.record.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "console recording is disabled",
+                ));
+            }
+            (
+                buffer.segments.clone(),
+                buffer.start + buffer.segments.len() as u128,
+            )
+        };
+        encode(writer, &segments)?;
+        writer.flush()?;
+        if clear {
+            lock_recover(&self.buffer).clear_through(end);
+        }
+        Ok(())
     }
 
     /// Export recorded output to HTML.
@@ -1889,9 +1988,9 @@ impl Console {
             "To export console contents call Console::begin_capture() first"
         );
         if clear {
-            std::mem::take(&mut *buffer)
+            buffer.take()
         } else {
-            buffer.clone()
+            buffer.segments.clone()
         }
     }
 
@@ -2021,7 +2120,9 @@ impl Console {
         if self.record.load(Ordering::Acquire) {
             let mut buffer = lock_recover(&self.buffer);
             if self.record.load(Ordering::Relaxed) {
-                buffer.extend(segments.iter().cloned().map(Segment::into_owned));
+                buffer
+                    .segments
+                    .extend(segments.iter().cloned().map(Segment::into_owned));
             }
         }
         self.encode_segments(writer, segments, console_output)
