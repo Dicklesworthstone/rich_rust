@@ -1648,13 +1648,6 @@ impl Progress {
     /// represent its refresh interval as a [`Duration`].
     #[must_use]
     pub fn with_options(console: Arc<Console>, options: LiveOptions) -> Self {
-        assert!(
-            options.refresh_per_second.is_finite()
-                && options.refresh_per_second > 0.0
-                && Duration::try_from_secs_f64(1.0 / options.refresh_per_second)
-                    .is_ok_and(|interval| !interval.is_zero()),
-            "refresh_per_second must describe a finite positive refresh interval"
-        );
         let state = Arc::new(Mutex::new(ProgressState::default()));
         let render_state = Arc::clone(&state);
         let interactive = console.is_interactive();

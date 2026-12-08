@@ -4483,3 +4483,46 @@ fn automatic_refresh_reports_first_failure_after_recovery_and_resets_on_restart(
     live.start(true).unwrap();
     live.stop().unwrap();
 }
+
+#[test]
+fn user_supplied_live_rates_fail_before_owning_a_terminal_or_starting_a_worker() {
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(true)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    for rate in [
+        f64::NAN,
+        -1.0,
+        0.0,
+        f64::INFINITY,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+    ] {
+        let error = Live::try_with_options(
+            console.clone(),
+            LiveOptions {
+                refresh_per_second: rate,
+                ..lifecycle_options()
+            },
+        )
+        .err()
+        .expect("unrepresentable refresh interval");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+    assert!(buffer.contents().is_empty());
+    let live = Live::try_with_options(
+        console,
+        LiveOptions {
+            auto_refresh: true,
+            refresh_per_second: 0.01,
+            ..lifecycle_options()
+        },
+    )
+    .unwrap()
+    .renderable(Text::new("valid display"));
+    live.start(true).unwrap();
+    live.stop().unwrap();
+    assert!(buffer.contents().contains("valid display"));
+}

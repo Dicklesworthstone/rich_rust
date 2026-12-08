@@ -49,6 +49,20 @@ pub struct LiveOptions {
     pub vertical_overflow: VerticalOverflowMethod,
 }
 
+impl LiveOptions {
+    pub(crate) fn refresh_interval(&self) -> io::Result<Duration> {
+        Duration::try_from_secs_f64(self.refresh_per_second.recip())
+            .ok()
+            .filter(|interval| !interval.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refresh_per_second must be > 0 and produce a finite, nonzero refresh interval",
+                )
+            })
+    }
+}
+
 impl Default for LiveOptions {
     fn default() -> Self {
         Self {
@@ -316,6 +330,7 @@ struct RefreshWorker {
 pub(crate) struct LiveInner {
     console: Arc<Console>,
     options: Mutex<LiveOptions>,
+    refresh_interval: Duration,
     renderable: RwLock<Option<Arc<dyn Renderable + Send + Sync>>>,
     get_renderable: Mutex<Option<RenderableFactory>>,
     user_handles: AtomicUsize,
@@ -350,7 +365,7 @@ impl Drop for LiveStartup<'_> {
             // A callback may have re-registered this driver as a nested
             // display before the old attempt failed. Its deferred start still
             // needs a worker even when the generation no longer matches.
-            self.live.inner.start_refresh_thread_if_current();
+            let _ = self.live.inner.start_refresh_thread_if_current();
         }
     }
 }
@@ -363,19 +378,26 @@ impl Live {
     }
 
     /// Create a Live instance with explicit options.
+    ///
+    /// # Panics
+    /// Panics if the refresh rate cannot produce a finite, nonzero interval.
+    /// Use [`Self::try_with_options`] for user-supplied refresh rates.
     #[must_use]
     pub fn with_options(console: Arc<Console>, options: LiveOptions) -> Self {
-        assert!(
-            options.refresh_per_second > 0.0,
-            "refresh_per_second must be > 0"
-        );
-        let mut options = options;
+        Self::try_with_options(console, options).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Create a display, returning [`io::ErrorKind::InvalidInput`] for an invalid
+    /// refresh rate. Validation happens before terminal setup or worker startup.
+    pub fn try_with_options(console: Arc<Console>, mut options: LiveOptions) -> io::Result<Self> {
+        let refresh_interval = options.refresh_interval()?;
         if options.screen {
             options.transient = true;
         }
-        Self {
+        Ok(Self {
             inner: Arc::new(LiveInner {
                 console,
+                refresh_interval,
                 options: Mutex::new(options),
                 renderable: RwLock::new(None),
                 get_renderable: Mutex::new(None),
@@ -388,7 +410,7 @@ impl Live {
                 live_render: Mutex::new(LiveRender::default()),
                 stdio_redirect: Mutex::new(None),
             }),
-        }
+        })
     }
 
     /// Set a static renderable to display.
@@ -500,7 +522,7 @@ impl Live {
         // left a nested display using its driver. Launch only for a driver
         // still registered on this console, and publish the worker before a
         // concurrent stop can begin its join.
-        self.inner.start_refresh_thread_if_current();
+        self.inner.start_refresh_thread_if_current()?;
         startup.generation = None;
         Ok(())
     }
@@ -665,12 +687,12 @@ impl LiveInner {
         // An initial render may have started a child before failing or
         // unwinding. Preserve the original driver's refresh policy for it.
         if !render_final {
-            self.start_refresh_thread_if_current();
+            self.start_refresh_thread_if_current()?;
         }
         Ok(())
     }
 
-    fn start_refresh_thread_if_current(self: &Arc<Self>) {
+    fn start_refresh_thread_if_current(self: &Arc<Self>) -> io::Result<()> {
         let _transition = self.console.live_transition();
         if self.console.is_interactive()
             && self.options().auto_refresh
@@ -680,8 +702,9 @@ impl LiveInner {
                 .is_some_and(|driver| Arc::ptr_eq(self, &driver))
             && !self.console.live_stack_snapshot().is_empty()
         {
-            self.start_refresh_thread();
+            self.start_refresh_thread()?;
         }
+        Ok(())
     }
 
     pub(crate) fn invalidate_render(&self) {
@@ -834,14 +857,20 @@ impl LiveInner {
         } else {
             Ok(())
         };
-        if matches!(&finished, Ok(Ok(false))) {
-            self.start_refresh_thread_if_current();
-        }
+        let resumed = if matches!(&finished, Ok(Ok(false))) {
+            self.start_refresh_thread_if_current()
+        } else {
+            Ok(())
+        };
         if let Some(payload) = render_panic {
             panic::resume_unwind(payload);
         }
         match finished {
-            Ok(result) => refreshed.and(result.map(|_| ())).and(flushed).and(restored),
+            Ok(result) => refreshed
+                .and(result.map(|_| ()))
+                .and(flushed)
+                .and(restored)
+                .and(resumed),
             Err(payload) => panic::resume_unwind(payload),
         }
     }
@@ -1028,22 +1057,19 @@ impl LiveInner {
         flattened
     }
 
-    fn start_refresh_thread(self: &Arc<Self>) {
+    fn start_refresh_thread(self: &Arc<Self>) -> io::Result<()> {
         // Publish the thread handle before a stop can try to wake/join it.
         let mut refresh_thread = lock_recover(&self.refresh_thread);
         if refresh_thread.is_some() {
-            return;
+            return Ok(());
         }
 
         let inner = Arc::clone(self);
-        let interval = {
-            let options = self.options();
-            Duration::from_secs_f64(1.0 / options.refresh_per_second)
-        };
+        let interval = self.refresh_interval;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
 
-        let handle = thread::spawn(move || {
+        let handle = thread::Builder::new().spawn(move || {
             let mut result = Ok(());
             while !worker_stop.load(Ordering::Relaxed) {
                 // An unpark token is retained if stop runs immediately before
@@ -1056,9 +1082,10 @@ impl LiveInner {
                 }
             }
             result
-        });
+        })?;
 
         *refresh_thread = Some(RefreshWorker { handle, stop });
+        Ok(())
     }
 
     fn stop_refresh_thread(&self) -> io::Result<()> {

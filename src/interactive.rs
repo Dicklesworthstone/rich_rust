@@ -328,17 +328,7 @@ impl Status {
         message: impl Into<Text>,
         options: StatusOptions,
     ) -> io::Result<Self> {
-        let refresh_rate = options.live_options.refresh_per_second;
-        if !refresh_rate.is_finite()
-            || refresh_rate <= 0.0
-            || !Duration::try_from_secs_f64(1.0 / refresh_rate)
-                .is_ok_and(|interval| !interval.is_zero())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "status refresh rate must produce a finite, positive interval",
-            ));
-        }
+        options.live_options.refresh_interval()?;
 
         let display = StatusDisplay {
             state: Arc::new(Mutex::new(StatusState {
