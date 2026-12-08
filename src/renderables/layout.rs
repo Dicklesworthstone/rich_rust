@@ -380,7 +380,12 @@ impl Layout {
 /// ```
 #[derive(Clone)]
 pub struct SharedLayout {
-    layout: Arc<Mutex<Layout>>,
+    state: Arc<Mutex<SharedLayoutState>>,
+}
+
+struct SharedLayoutState {
+    layout: Layout,
+    revision: u64,
 }
 
 impl SharedLayout {
@@ -388,7 +393,10 @@ impl SharedLayout {
     #[must_use]
     pub fn new(layout: Layout) -> Self {
         Self {
-            layout: Arc::new(Mutex::new(layout)),
+            state: Arc::new(Mutex::new(SharedLayoutState {
+                layout,
+                revision: 0,
+            })),
         }
     }
 
@@ -398,17 +406,66 @@ impl SharedLayout {
     /// to update the shared dashboard.
     #[must_use]
     pub fn snapshot(&self) -> Layout {
-        lock_recover(&self.layout).clone()
+        lock_recover(&self.state).layout.clone()
+    }
+
+    /// Publish related changes to pane contents, geometry, or the split tree together.
+    ///
+    /// The callback edits a private snapshot and runs once, without holding
+    /// the dashboard lock. Readers continue to see the previous dashboard
+    /// until the complete edit commits. An error or panic discards the edit.
+    /// If another writer publishes in the meantime, this returns
+    /// [`io::ErrorKind::WouldBlock`] and preserves the other writer's changes.
+    /// A caller may retry against a fresh snapshot. Renderables in a snapshot
+    /// share their underlying values, so changes to a renderable's own interior
+    /// state and other callback side effects are outside this transaction.
+    ///
+    /// ```
+    /// use rich_rust::renderables::Layout;
+    /// use rich_rust::text::Text;
+    ///
+    /// let mut root = Layout::new();
+    /// root.split_row(vec![Layout::new().name("status"), Layout::new().name("result")]);
+    /// let dashboard = root.shared();
+    /// dashboard.try_edit(|layout| {
+    ///     layout["status"].update(Text::new("Complete"));
+    ///     layout["result"].update(Text::new("42 records"));
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn try_edit<T>(&self, edit: impl FnOnce(&mut Layout) -> io::Result<T>) -> io::Result<T> {
+        let (mut draft, revision) = {
+            let state = lock_recover(&self.state);
+            (state.layout.clone(), state.revision)
+        };
+        let value = edit(&mut draft)?;
+        {
+            let mut state = lock_recover(&self.state);
+            if state.revision != revision {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "shared layout changed during edit",
+                ));
+            }
+            std::mem::swap(&mut state.layout, &mut draft);
+            state.revision = state.revision.wrapping_add(1);
+        }
+        // Replaced renderables can run application code in Drop.
+        drop(draft);
+        Ok(value)
     }
 
     // Only library-defined closures enter this helper. Returning replaced
     // values lets callers drop arbitrary renderables after the guard is gone.
     fn edit<T>(&self, name: &str, edit: impl FnOnce(&mut Layout) -> T) -> io::Result<T> {
-        let mut layout = lock_recover(&self.layout);
-        let pane = layout.get_mut(name).ok_or_else(|| {
+        let mut state = lock_recover(&self.state);
+        let pane = state.layout.get_mut(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("no layout named {name:?}"))
         })?;
-        Ok(edit(pane))
+        let result = edit(pane);
+        state.revision = state.revision.wrapping_add(1);
+        Ok(result)
     }
 
     /// Replace a named pane's contents, retaining its geometry and children.

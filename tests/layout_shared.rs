@@ -303,3 +303,47 @@ fn concurrent_named_updates_keep_every_workers_changes() {
         );
     }
 }
+
+#[test]
+fn multi_pane_edit_publishes_one_frame_and_preserves_intervening_updates() {
+    completes(|| {
+        let mut root = Layout::new();
+        root.split_row(vec![
+            Layout::from_renderable(Text::new("A")).name("left"),
+            Layout::from_renderable(Text::new("B")).name("right"),
+        ]);
+        let shared = root.shared();
+        let console = Console::builder().width(8).height(1).build();
+        let frame = || plain(&shared, &console, 8, 1);
+        let value = shared
+            .try_edit(|draft| {
+                draft["left"].set_size(Some(3));
+                draft["left"].update(Text::new("C"));
+                assert_eq!(frame(), "A   B   ");
+                draft["right"].update(Text::new("D"));
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(frame(), "C  D    ");
+
+        let error = shared
+            .try_edit(|draft| {
+                draft.unsplit();
+                shared.update("right", Text::new("new"))?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(frame(), "C  new  ");
+
+        let error = shared
+            .try_edit(|draft| {
+                draft["left"].set_visible(false);
+                Err::<(), _>(io::Error::other("input unavailable"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "input unavailable");
+        assert_eq!(frame(), "C  new  ");
+    });
+}
