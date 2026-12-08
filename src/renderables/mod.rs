@@ -246,7 +246,6 @@ fn truncate_rendered_height(segments: Vec<Segment<'_>>, height: usize) -> Vec<Se
     truncate_rendered_prefix(segments, height, false)
 }
 
-#[cfg(any(feature = "syntax", feature = "markdown"))]
 fn truncate_rendered_prefix(
     mut segments: Vec<Segment<'_>>,
     height: usize,

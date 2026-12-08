@@ -474,7 +474,9 @@ impl From<Vec<Cell>> for Row {
 /// [`ConsoleOptions::height_limit`] limits output to a prefix of physical rows.
 /// An explicit [`ConsoleOptions::height`] also limits the prefix, capped by
 /// [`ConsoleOptions::max_height`]. Without either bound, the full table is
-/// rendered for normal scrolling output.
+/// rendered for normal scrolling output. If all columns are top-aligned, the
+/// table passes its remaining row budget to nested renderables. Middle and
+/// bottom alignment use the natural height of every cell to position content.
 #[derive(Debug, Clone)]
 pub struct Table {
     /// Column definitions.
@@ -1378,9 +1380,9 @@ impl Table {
                 let console = resolve_console();
                 Self::measure_child(child, console, &console.options(), width)
             },
-            |child, width| {
+            |child, width, height_limit| {
                 let console = resolve_console();
-                Self::render_child(child, console, &console.options(), width)
+                Self::render_child(child, console, &console.options(), width, height_limit)
             },
         )
     }
@@ -1405,6 +1407,7 @@ impl Table {
         console: &Console,
         options: &ConsoleOptions,
         width: usize,
+        height_limit: Option<usize>,
     ) -> Text {
         if width == 0 {
             return Text::new("");
@@ -1414,11 +1417,14 @@ impl Table {
         options.max_width = width;
         options.size.width = width;
         options.height = None;
-        // Vertical alignment depends on the complete natural height of every
-        // cell in this row, including content below the visible table prefix.
-        options.height_limit = None;
+        options.height_limit = height_limit;
         let mut text = Text::new("");
-        for segment in child.render(console, &options) {
+        let segments = child.render(console, &options);
+        // Custom renderables may ignore the prefix budget. Discard hidden
+        // rows before copying their text and style spans into a table cell.
+        let segments =
+            super::truncate_rendered_prefix(segments, height_limit.unwrap_or(usize::MAX), true);
+        for segment in segments {
             if segment.is_control() {
                 continue;
             }
@@ -1441,17 +1447,18 @@ impl Table {
     fn resolve_cells<'a>(
         entries: impl Iterator<Item = Option<&'a TableEntry>>,
         widths: &[usize],
-        render_child: &impl Fn(&dyn Renderable, usize) -> Text,
+        height_limit: Option<usize>,
+        render_child: &impl Fn(&dyn Renderable, usize, Option<usize>) -> Text,
     ) -> Vec<Cow<'a, Text>> {
         entries
             .zip(widths)
             .map(|(entry, &width)| match entry {
                 Some(TableEntry::Text(cell)) => Cow::Borrowed(&cell.content),
                 Some(TableEntry::Renderable(child)) => {
-                    Cow::Owned(render_child(child.as_ref(), width))
+                    Cow::Owned(render_child(child.as_ref(), width, height_limit))
                 }
                 Some(TableEntry::Measurable(child)) => {
-                    Cow::Owned(render_child(child.as_ref(), width))
+                    Cow::Owned(render_child(child.as_ref(), width, height_limit))
                 }
                 None => Cow::Owned(Text::new("")),
             })
@@ -1463,7 +1470,7 @@ impl Table {
         options: TableRenderOptions<'_>,
         styles: &TableRoleStyles,
         measure_child: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
-        render_child: impl Fn(&dyn Renderable, usize) -> Text,
+        render_child: impl Fn(&dyn Renderable, usize, Option<usize>) -> Text,
     ) -> Vec<Segment<'static>> {
         let TableRenderOptions {
             max_width,
@@ -1497,6 +1504,9 @@ impl Table {
         }
 
         let mut segments = TableRenderBuffer::new(height);
+        // Middle and bottom offsets require every cell's natural height,
+        // even when only the first physical row can reach the screen.
+        let top_aligned = self.columns.iter().all(|c| c.vertical == VerticalAlign::Top);
         let has_body_rows = !self.rows.is_empty();
         let has_footer = self.show_footer && !self.columns.is_empty();
 
@@ -1546,6 +1556,7 @@ impl Table {
                 let header_cells = Self::resolve_cells(
                     self.columns.iter().map(|c| Some(&c.header)),
                     &widths,
+                    segments.remaining_lines.filter(|_| top_aligned),
                     &render_child,
                 );
                 segments.extend(self.render_row_content(
@@ -1627,6 +1638,7 @@ impl Table {
                 let cells = Self::resolve_cells(
                     (0..widths.len()).map(|index| row.cells.get(index)),
                     &widths,
+                    segments.remaining_lines.filter(|_| top_aligned),
                     &render_child,
                 );
                 segments.extend(self.render_row_content(
@@ -1711,6 +1723,7 @@ impl Table {
                 let footer_cells = Self::resolve_cells(
                     self.columns.iter().map(|c| Some(&c.footer)),
                     &widths,
+                    segments.remaining_lines.filter(|_| top_aligned),
                     &render_child,
                 );
                 segments.extend(self.render_row_content(
@@ -1879,6 +1892,8 @@ impl Table {
         let mut row_cells_lines: Vec<Vec<Vec<Segment<'static>>>> = Vec::with_capacity(widths.len());
         let mut row_cells_styles = Vec::with_capacity(widths.len());
         let mut max_height = 0;
+        let wrap_visible = height != usize::MAX
+            && self.columns.iter().all(|c| c.vertical == VerticalAlign::Top);
 
         for (i, (&width, cell)) in widths.iter().zip(cells.iter()).enumerate() {
             let cell = cell.borrow();
@@ -1896,14 +1911,28 @@ impl Table {
             }
             combined_style = combined_style.combine(cell.style());
 
-            let mut cell_text = cell.clone();
-            cell_text.set_style(combined_style.clone());
-
             let column = &self.columns[i];
-            cell_text.overflow = column.overflow;
-            cell_text.no_wrap |= column.no_wrap;
-            cell_text.justify = column.justify;
-            let lines = cell_text.wrap(width);
+            let no_wrap = cell.no_wrap || column.no_wrap;
+            let lines = if width == 0 {
+                vec![Text::new("")]
+            } else if wrap_visible {
+                cell.wrap_visible_with_remainder(
+                    width,
+                    height,
+                    column.justify,
+                    column.overflow,
+                    no_wrap,
+                    &combined_style,
+                )
+                .0
+            } else {
+                let mut cell_text = cell.clone();
+                cell_text.set_style(combined_style.clone());
+                cell_text.overflow = column.overflow;
+                cell_text.no_wrap = no_wrap;
+                cell_text.justify = column.justify;
+                cell_text.wrap(width)
+            };
             let justify = column.justify;
             let mut cell_lines_segments = Vec::with_capacity(lines.len());
 
@@ -2168,7 +2197,7 @@ impl Renderable for Table {
             },
             &self.role_styles(Some(console)),
             &|child, width| Self::measure_child(child, console, options, width),
-            |child, width| Self::render_child(child, console, options, width),
+            |child, width, limit| Self::render_child(child, console, options, width, limit),
         )
     }
 }
@@ -2487,6 +2516,136 @@ mod tests {
         assert_eq!(measures.load(Ordering::SeqCst), 2);
         assert_eq!(first_renders.load(Ordering::SeqCst), 1);
         assert_eq!(hidden_renders.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn top_aligned_nested_cells_receive_the_remaining_prefix_in_every_row_role() {
+        use std::sync::Mutex;
+        struct Probe {
+            text: &'static str,
+            seen: Arc<Mutex<Vec<Option<usize>>>>,
+        }
+        impl Renderable for Probe {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert_eq!(options.height, None);
+                self.seen.lock().unwrap().push(options.height_limit);
+                vec![Segment::styled(self.text, Style::new().bold())]
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let probe = |text| {
+            TableEntry::renderable(Probe {
+                text,
+                seen: Arc::clone(&seen),
+            })
+        };
+        let table = Table::grid()
+            .show_header(true)
+            .show_footer(true)
+            .with_column_entries(
+                Column::from_entries(probe("head\n"), probe("end\n\nhidden")).width(4),
+            )
+            .with_row_cells([probe("one\ntwo\n")]);
+        let console = Console::builder().height(1).build();
+        let options = console.options().update_height_limit(5);
+        let visible = Renderable::render(&table, &console, &options);
+        assert_eq!(*seen.lock().unwrap(), [Some(5), Some(4), Some(2)]);
+        assert_eq!(
+            visible.iter().map(|s| s.text.as_ref()).collect::<String>(),
+            "head\none \ntwo \nend \n    \n"
+        );
+        assert!(visible.iter().any(|s| {
+            s.text == "end"
+                && s.style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+        }));
+    }
+
+    #[test]
+    fn vertically_aligned_peer_keeps_nested_cells_at_natural_height() {
+        struct Tall;
+        impl Renderable for Tall {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert_eq!(options.height_limit, None);
+                vec![Segment::new("1\n2\n3\n4\n5", None)]
+            }
+        }
+        let console = Console::new();
+        for align in [VerticalAlign::Middle, VerticalAlign::Bottom] {
+            let table = Table::grid()
+                .with_column(Column::default().width(1))
+                .with_column(Column::default().width(1).vertical(align))
+                .with_row_cells([TableEntry::renderable(Tall), "X".into()]);
+            let rows =
+                Renderable::render(&table, &console, &console.options().update_height_limit(2));
+            assert_eq!(
+                rows.iter().map(|s| s.text.as_ref()).collect::<String>(),
+                "1 \n2 \n"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_table_wraps_only_visible_text_and_preserves_styled_rows() {
+        let console = Console::builder().width(20).build();
+        let base = Style::parse("red on blue").unwrap();
+        let mut content = Text::styled("a b one 界\n\nnext\tword", Style::new().italic());
+        content.stylize(0, 1, Style::new().bold());
+        content.stylize(2, 3, Style::parse("bold red").unwrap());
+        for width in [1, 4, 6, 12] {
+            for justify in [
+                JustifyMethod::Left,
+                JustifyMethod::Center,
+                JustifyMethod::Full,
+            ] {
+                for overflow in [
+                    OverflowMethod::Fold,
+                    OverflowMethod::Crop,
+                    OverflowMethod::Ellipsis,
+                    OverflowMethod::Ignore,
+                ] {
+                    let table = Table::grid()
+                        .with_column(
+                            Column::default()
+                                .width(width)
+                                .style(base.clone())
+                                .justify(justify)
+                                .overflow(overflow),
+                        )
+                        .with_row_cells([content.clone()]);
+                    let full = table.render(width);
+                    let full_lines = crate::segment::split_lines(full.into_iter());
+                    for height in [1, 2, 3] {
+                        let visible = Renderable::render(
+                            &table,
+                            &console,
+                            &console.options().update_width(width).update_height_limit(height),
+                        );
+                        let visible_lines = crate::segment::split_lines(visible.into_iter());
+                        assert_eq!(
+                            &visible_lines[..visible_lines.len() - 1],
+                            &full_lines[..height.min(full_lines.len() - 1)],
+                            "width={width}, height={height}, justify={justify:?}, overflow={overflow:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // The next logical row cannot be eagerly expanded in memory.
+        let mut text = Text::new("ok\n\t");
+        text.tab_size = usize::MAX;
+        let table = Table::grid()
+            .with_column(Column::default().width(4))
+            .with_row_cells([text]);
+        let rows = Renderable::render(&table, &console, &console.options().update_height_limit(1));
+        assert_eq!(
+            rows.iter().map(|s| s.text.as_ref()).collect::<String>(),
+            "ok  \n"
+        );
     }
 
     #[test]

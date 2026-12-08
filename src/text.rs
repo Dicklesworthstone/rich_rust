@@ -1520,18 +1520,19 @@ impl Text {
         overflow: OverflowMethod,
         no_wrap: bool,
     ) -> Vec<Self> {
-        self.wrap_visible_with_remainder(width, height, justify, overflow, no_wrap)
+        self.wrap_visible_with_remainder(width, height, justify, overflow, no_wrap, self.style())
             .0
     }
 
     /// Return whether a logical row remains without laying out hidden content.
-    fn wrap_visible_with_remainder(
+    pub(crate) fn wrap_visible_with_remainder(
         &self,
         width: usize,
         height: usize,
         justify: JustifyMethod,
         overflow: OverflowMethod,
         no_wrap: bool,
+        base_style: &Style,
     ) -> (Vec<Self>, bool) {
         let mut cursor = RenderLines::new(self, width, overflow, no_wrap);
         let mut rows = Vec::new();
@@ -1540,6 +1541,7 @@ impl Text {
                 break;
             };
             let mut row = self.blank_copy();
+            row.style.clone_from(base_style);
             row.justify = justify;
             row.overflow = overflow;
             row.no_wrap = no_wrap;
@@ -1857,7 +1859,14 @@ impl Renderable for Text {
             text.no_wrap = no_wrap;
             (text.wrap(width), false)
         } else {
-            self.wrap_visible_with_remainder(width, height, justify, overflow, no_wrap)
+            self.wrap_visible_with_remainder(
+                width,
+                height,
+                justify,
+                overflow,
+                no_wrap,
+                self.style(),
+            )
         };
 
         let mut segments = Vec::new();
