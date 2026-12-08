@@ -372,6 +372,15 @@ token colors, theme precedence and fallback, nested/table reflow, emphasis,
 hyperlinks and literal unknown-language source. Existing Python fixtures remain
 unchanged; these tests specify the Rust registry composition API.
 
+Supplementary-grammar regressions in `tests/e2e_syntax.rs` check explicit TOML,
+TypeScript and embedded TSX styles, source fidelity, aliases, filename/extension
+and shebang detection, and original/custom registry precedence. Excerpt cases
+retain multiline state, source links and bounded row styles across default, RGB
+and ANSI themes. An inline Syntax regression checks that supplementary-only
+extensions with duplicate grammar names keep their owning registry. Two Markdown
+cases exercise nested fences and linked inline table code, plus custom registry
+isolation. These specify Rust grammar coverage without changing Python fixtures.
+
 Four further Syntax E2E regressions check custom Rust grammar selection and
 source-range styling in clipped highlights. They assert independent custom
 scope colors, exact visible span bounds, Unicode/tab coordinates, hyperlink and

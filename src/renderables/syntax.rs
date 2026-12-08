@@ -70,9 +70,10 @@
 //!
 //! # Supported Languages
 //!
-//! Call [`Syntax::available_languages()`] to list all supported languages. Syntect includes
-//! syntax definitions for 100+ languages including Rust, Python, JavaScript, TypeScript,
-//! Go, Java, C/C++, Ruby, and many more.
+//! Call [`Syntax::available_languages()`] to list all supported languages. The bundled
+//! Syntect definitions and supplementary two-face grammars cover Rust, Python,
+//! JavaScript, TypeScript/TSX, TOML, Dockerfile, Go, Java, and many more.
+//! Existing Syntect grammars take precedence; caller-supplied syntax sets remain isolated.
 //!
 //! # Known Limitations
 //!
@@ -107,6 +108,7 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet, Synta
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static EXTRA_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 const PYTHON_RICH_THEME: &str = "python-rich-default";
@@ -492,31 +494,68 @@ impl Syntax {
     pub fn from_source_path(code: impl Into<String>, path: impl AsRef<Path>) -> Self {
         let code = code.into();
         let path = path.as_ref();
-        let language = Self::detect_language(&SYNTAX_SET, path, &code);
+        let language = Self::detect_syntax(None, path, &code)
+            .map_or("Plain Text", |(_, syntax)| syntax.name.as_str());
         Self {
             source_path: Some(path.to_owned()),
             ..Self::new(code, language)
         }
     }
 
-    fn detect_language<'a>(set: &'a SyntaxSet, path: &Path, code: &str) -> &'a str {
+    /// Keep each grammar with the registry that owns its linked context IDs.
+    /// The supplementary pack is initialized only if a lookup reaches it.
+    fn syntax_sets(custom: Option<&SyntaxSet>) -> impl Iterator<Item = &SyntaxSet> {
+        custom.into_iter().chain(
+            [&SYNTAX_SET, &EXTRA_SYNTAX_SET]
+                .into_iter()
+                .take(if custom.is_none() { 2 } else { 0 })
+                .map(LazyLock::force),
+        )
+    }
+
+    fn detect_syntax<'a>(
+        custom: Option<&'a SyntaxSet>,
+        path: &Path,
+        code: &str,
+    ) -> Option<(&'a SyntaxSet, &'a SyntaxReference)> {
         let filename = path.file_name().and_then(|name| name.to_str());
         let extension = path.extension().and_then(|ext| ext.to_str());
         filename
-            .and_then(|name| set.find_syntax_by_extension(name))
-            .or_else(|| extension.and_then(|ext| set.find_syntax_by_extension(ext)))
+            .and_then(|name| {
+                Self::syntax_sets(custom).find_map(|set| {
+                    set.find_syntax_by_extension(name)
+                        .map(|syntax| (set, syntax))
+                })
+            })
             .or_else(|| {
-                extension
-                    .and_then(|ext| set.find_syntax_by_token(&Self::extension_to_language(ext)))
+                extension.and_then(|ext| {
+                    Self::syntax_sets(custom).find_map(|set| {
+                        set.find_syntax_by_extension(ext)
+                            .map(|syntax| (set, syntax))
+                    })
+                })
+            })
+            .or_else(|| {
+                extension.and_then(|ext| {
+                    let language = Self::extension_to_language(ext);
+                    Self::syntax_sets(custom).find_map(|set| {
+                        set.find_syntax_by_token(&language)
+                            .map(|syntax| (set, syntax))
+                    })
+                })
             })
             .or_else(|| {
                 code.strip_prefix('\u{feff}')
                     .unwrap_or(code)
                     .split(['\n', '\r'])
                     .next()
-                    .and_then(|line| set.find_syntax_by_first_line(line))
+                    .and_then(|line| {
+                        Self::syntax_sets(custom).find_map(|set| {
+                            set.find_syntax_by_first_line(line)
+                                .map(|syntax| (set, syntax))
+                        })
+                    })
             })
-            .map_or("Plain Text", |syntax| syntax.name.as_str())
     }
 
     /// Select an explicit language, including for files with ambiguous names.
@@ -563,7 +602,9 @@ impl Syntax {
     #[must_use]
     pub fn syntax_set(mut self, syntax_set: Arc<SyntaxSet>) -> Self {
         if let Some(path) = &self.source_path {
-            self.language = Self::detect_language(&syntax_set, path, &self.code).to_owned();
+            self.language = Self::detect_syntax(Some(&syntax_set), path, &self.code)
+                .map_or("Plain Text", |(_, syntax)| syntax.name.as_str())
+                .to_owned();
         }
         self.custom_syntax_set = Some(syntax_set);
         self
@@ -772,13 +813,14 @@ impl Syntax {
         themes
     }
 
-    /// Get the list of available languages.
+    /// Get the sorted, deduplicated list of built-in and supplementary languages.
     #[must_use]
     pub fn available_languages() -> Vec<String> {
-        SYNTAX_SET
-            .syntaxes()
-            .iter()
-            .map(|s| s.name.clone())
+        Self::syntax_sets(None)
+            .flat_map(SyntaxSet::syntaxes)
+            .map(|syntax| syntax.name.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -792,18 +834,22 @@ impl Syntax {
     }
 
     fn resolve_syntax(&self) -> Option<(&SyntaxSet, &SyntaxReference)> {
-        let set = self.custom_syntax_set.as_deref().unwrap_or(&SYNTAX_SET);
-        if self.source_path.is_some() {
+        if let Some(path) = &self.source_path {
+            // A supplementary grammar may add extensions to an existing name
+            // (e.g. Clojure's .edn). Retain the registry selected by detection
+            // instead of looking the name up again in the primary registry.
             return Some(
-                set.find_syntax_by_name(&self.language)
-                    .map_or_else(|| self.plain_text_syntax(), |syntax| (set, syntax)),
+                Self::detect_syntax(self.custom_syntax_set.as_deref(), path, &self.code)
+                    .unwrap_or_else(|| self.plain_text_syntax()),
             );
         }
-        if let Some(syntax) = set
-            .find_syntax_by_token(&self.language)
-            .or_else(|| set.find_syntax_by_extension(&self.language))
-        {
-            return Some((set, syntax));
+        let mut sets = Self::syntax_sets(self.custom_syntax_set.as_deref());
+        if let Some(syntax) = sets.find_map(|set| {
+            set.find_syntax_by_token(&self.language)
+                .or_else(|| set.find_syntax_by_extension(&self.language))
+                .map(|syntax| (set, syntax))
+        }) {
+            return Some(syntax);
         }
         // User-loaded sets need not contain the built-in plain text definition.
         matches!(
@@ -2253,6 +2299,29 @@ fn fit_segments_to_width(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn file_detection_keeps_supplementary_grammars_with_duplicate_names() {
+        for (filename, name) in [("config.edn", "Clojure"), ("Jenkinsfile", "Groovy")] {
+            let detected = Syntax::from_source_path("value", filename);
+            let (set, grammar) = detected.resolve_syntax().unwrap();
+            assert!(std::ptr::eq(set, &raw const *EXTRA_SYNTAX_SET));
+            assert!(std::ptr::eq(
+                grammar,
+                EXTRA_SYNTAX_SET.find_syntax_by_name(name).unwrap()
+            ));
+
+            // Explicit names still select the original grammar, and a caller's
+            // language override clears filename-based detection.
+            let overridden = detected.language(name);
+            let (set, grammar) = overridden.resolve_syntax().unwrap();
+            assert!(std::ptr::eq(set, &raw const *SYNTAX_SET));
+            assert_eq!(grammar.name, name);
+        }
+        let original = Syntax::from_source_path("value", "config.clj");
+        let (set, _) = original.resolve_syntax().unwrap();
+        assert!(std::ptr::eq(set, &raw const *SYNTAX_SET));
+    }
 
     #[test]
     fn cropped_tokens_retain_full_source_styles_and_multiline_state() {

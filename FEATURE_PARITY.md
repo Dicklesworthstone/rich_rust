@@ -196,6 +196,17 @@ Four E2E regressions cover custom rules, theme fallback, CRLF/tab normalization,
 Unicode, source links, style precedence, wrapping and explicit height. The
 bundled grammar's existing Python compatibility behavior remains unchanged.
 
+The optional Syntax feature supplements Syntect's original registry with
+two-face grammars, adding TypeScript/TSX, TOML, Dockerfiles, Kotlin, Swift and
+PowerShell without replacing existing named/extension matches. Detected grammars
+remain paired with their owning registry, including supplementary-only file
+extensions whose grammar name also exists in the original bundle. Custom
+registries remain isolated. Public Syntax and Markdown regressions cover token
+styles, embedded TSX, filename/extension/shebang detection, custom precedence,
+multiline excerpts, source links, explicit heights, nested fences and inline
+table code. Existing Python fixture expectations are unchanged; grammar coverage
+does not claim complete Pygments classification parity.
+
 Syntax retains only the highlighted source prefix required by a cropped or
 height-limited display while advancing lexer state through the complete physical
 line. The Rust scanner borrows tokens, and the RGB path avoids collecting an

@@ -49,6 +49,241 @@ fn syntax_style_at(text: &Text, needle: &str) -> Style {
         .unwrap_or_default()
 }
 
+#[test]
+fn supplementary_grammars_highlight_modern_languages_and_embedded_code() {
+    for (language, source) in [
+        ("toml", "[package]\nname = \"界\"\ncount = 42\n# comment"),
+        (
+            "typescript",
+            "const name: string = \"界\";\nconst count: number = 42;\n// comment",
+        ),
+        (
+            "tsx",
+            "const node = <section title=\"界\">{42}</section>;\n// comment",
+        ),
+    ] {
+        let syntax = Syntax::new(source, language);
+        let segments = syntax.render(None).expect("bundled modern grammar");
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            source,
+            "{language} retains every source character"
+        );
+        let text = syntax.highlight(source);
+        assert_eq!(text.plain(), format!("{source}\n"));
+        for (token, color) in [
+            ("界", Color::from_rgb(230, 219, 116)),
+            ("42", Color::from_rgb(174, 129, 255)),
+            ("comment", Color::from_rgb(149, 144, 119)),
+        ] {
+            assert_eq!(
+                syntax_style_at(&text, token).color,
+                Some(color),
+                "{language}: {token}"
+            );
+        }
+        if language == "tsx" {
+            assert_eq!(
+                syntax_style_at(&text, "section").color,
+                Some(Color::from_rgb(255, 70, 137)),
+                "TSX preserves the embedded tag grammar"
+            );
+        }
+    }
+
+    let languages = Syntax::available_languages();
+    assert!(languages.len() > 100);
+    assert!(languages.windows(2).all(|pair| pair[0] < pair[1]));
+    for language in [
+        "TypeScript",
+        "TOML",
+        "Dockerfile",
+        "Kotlin",
+        "Swift",
+        "PowerShell",
+    ] {
+        assert!(languages.iter().any(|name| name == language), "{language}");
+    }
+}
+
+#[test]
+fn supplementary_grammars_detect_filenames_extensions_and_language_aliases() {
+    for (filename, language, source) in [
+        ("Cargo.toml", "toml", "[package]\nname = \"demo\""),
+        (
+            "Cargo.lock",
+            "toml",
+            "version = 4\n[[package]]\nname = \"demo\"",
+        ),
+        ("module.ts", "typescript", "const value: number = 42;"),
+        (
+            "module.mts",
+            "typescript",
+            "export const value: number = 42;",
+        ),
+        ("component.tsx", "tsx", "const view = <main>{42}</main>;"),
+        ("component.TSX", "tsx", "const view = <main>{42}</main>;"),
+        ("config.edn", "edn", "{:answer 42}"),
+        ("Jenkinsfile", "Jenkinsfile", "def answer = 42"),
+        (
+            "Dockerfile",
+            "dockerfile",
+            "FROM alpine\nRUN echo \"ready\"",
+        ),
+        ("program.kt", "kotlin", "val message = \"ready\""),
+        ("program.swift", "swift", "let message = \"ready\""),
+        ("program.ps1", "powershell", "$message = \"ready\""),
+        // A supplementary first-line rule also works without a file extension.
+        (
+            "script",
+            "swift",
+            "#!/usr/bin/env swift\nlet message = \"ready\"",
+        ),
+        // A recognized file extension wins over a conflicting first line.
+        ("module.ts", "ts", "#!/usr/bin/python\nconst value = 42;"),
+        // Existing first-line detection still works for extensionless scripts.
+        ("script", "python", "#!/usr/bin/env python3\nprint(42)"),
+    ] {
+        let detected = Syntax::from_source_path(source, filename);
+        let explicit = Syntax::new(source, language);
+        let expected = explicit.render(None).expect("language is bundled");
+        assert_eq!(detected.plain_text(), source);
+        assert_eq!(detected.render(None).unwrap(), expected, "{filename}");
+        assert_ne!(
+            expected,
+            Syntax::new(source, "text").render(None).unwrap(),
+            "{filename} actually applies token styles"
+        );
+    }
+}
+
+#[test]
+fn supplementary_grammars_preserve_existing_and_custom_registry_precedence() {
+    let original = std::sync::Arc::new(syntect::parsing::SyntaxSet::load_defaults_newlines());
+    for (language, source) in [
+        ("rust", "fn main() { println!(\"hello\"); }"),
+        ("python", "def main():\n    return 42"),
+        ("javascript", "const greet = () => \"hello\";"),
+    ] {
+        let syntax = Syntax::new(source, language).theme("InspiredGitHub");
+        assert_eq!(
+            syntax.render(None).unwrap(),
+            syntax
+                .clone()
+                .syntax_set(std::sync::Arc::clone(&original))
+                .render(None)
+                .unwrap(),
+            "existing {language} grammar retains priority"
+        );
+    }
+
+    let source = "value = 42";
+    let custom = custom_rust_grammar();
+    let isolated = Syntax::new(source, "toml").syntax_set(std::sync::Arc::clone(&custom));
+    assert!(matches!(
+        isolated.render(None),
+        Err(SyntaxError::UnknownLanguage(_))
+    ));
+    assert_eq!(
+        isolated.highlight(source).render(""),
+        Syntax::new(source, "text").highlight(source).render(""),
+        "a supplied set does not silently import supplementary grammars"
+    );
+    let detected = Syntax::from_source_path(source, "Cargo.toml").syntax_set(custom);
+    assert_eq!(
+        detected.render(None).unwrap(),
+        Syntax::new(source, "text").render(None).unwrap()
+    );
+
+    let definition = syntect::parsing::SyntaxDefinition::load_from_str(
+        r"%YAML 1.2
+---
+name: TOML
+file_extensions: [toml]
+scope: source.toml
+contexts:
+  main:
+    - match: '\b42\b'
+      scope: comment.line.custom-toml
+",
+        true,
+        None,
+    )
+    .unwrap();
+    let mut builder = syntect::parsing::SyntaxSetBuilder::new();
+    builder.add(definition);
+    let custom = std::sync::Arc::new(builder.build());
+    for syntax in [
+        Syntax::new(source, "toml"),
+        Syntax::from_source_path(source, "Cargo.toml"),
+    ] {
+        let highlighted = syntax
+            .syntax_set(std::sync::Arc::clone(&custom))
+            .highlight(source);
+        assert_eq!(
+            syntax_style_at(&highlighted, "42").color,
+            Some(Color::from_rgb(149, 144, 119))
+        );
+    }
+}
+
+#[test]
+fn supplementary_grammar_excerpts_keep_multiline_state_styles_and_bounded_rows() {
+    use rich_rust::renderables::Renderable;
+
+    let source = "/* open\r\n\tinside 界 comment\r\n*/\r\nconst answer = 42;";
+    let link = "https://example.org/source/2";
+    let syntax = Syntax::new(source, "ts")
+        .line_range(2..=4)
+        .line_numbers(true)
+        .highlight_lines([4])
+        .word_wrap(Some(12))
+        .stylize_range(Style::new().underline().link(link), (2, 4)..(2, 10));
+    let highlighted = syntax.highlight_range(source, 2..=2);
+    assert_eq!(highlighted.plain(), "/* open\n    inside 界 comment\n");
+    let inside = syntax_style_at(&highlighted, "inside");
+    assert_eq!(inside.color, Some(Color::from_rgb(149, 144, 119)));
+    assert_eq!(inside.link.as_deref(), Some(link));
+    assert!(
+        inside
+            .attributes
+            .contains(rich_rust::style::Attributes::UNDERLINE)
+    );
+
+    let console = Console::builder().width(16).build();
+    for theme in ["python-rich-default", "InspiredGitHub", "ansi_dark"] {
+        let syntax = syntax.clone().theme(theme);
+        let full = Renderable::render(&syntax, &console, &console.options());
+        let linked: String = full
+            .iter()
+            .filter(|segment| {
+                segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.link.as_deref() == Some(link))
+            })
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(linked, "inside", "{theme}");
+        for height in 1..=4 {
+            let limited =
+                Renderable::render(&syntax, &console, &console.options().update_height(height));
+            let expected: Vec<_> = rich_rust::segment::split_lines(full.iter().cloned())
+                .into_iter()
+                .take(height)
+                .collect();
+            let mut actual = rich_rust::segment::split_lines(limited.into_iter());
+            if actual.last().is_some_and(Vec::is_empty) {
+                let _ = actual.pop();
+            }
+            assert_eq!(actual, expected, "{theme}, height {height}");
+        }
+    }
+}
+
 fn custom_rust_grammar() -> std::sync::Arc<syntect::parsing::SyntaxSet> {
     let definition = syntect::parsing::SyntaxDefinition::load_from_str(
         r"%YAML 1.2

@@ -3106,6 +3106,18 @@ custom grammar named Rust uses its own parser and lexical scopes, including
 multiline state and filename detection. The Rust compatibility scanner applies
 only to the bundled registry.
 
+The `syntax` feature adds a lazy supplementary two-face grammar registry.
+Explicit language lookup tries the original Syntect registry first. File
+detection searches filenames, extensions, aliases and first lines in that order,
+preserving original-registry priority within each step. This supplies common
+missing languages such as TypeScript/TSX, TOML, Dockerfiles, Kotlin, Swift and
+PowerShell. A detected grammar retains its owning SyntaxSet through parsing;
+resolving a shared grammar name again must not discard supplementary filename
+matches. Explicit custom registries remain authoritative, with no supplementary
+fallback. `available_languages` lists sorted unique names from both default
+registries. Console, direct Syntax and Markdown block/inline highlighting share
+this selection behavior, including embedded-language contexts.
+
 When Syntax wrapping is enabled, the effective code width is the smaller of
 the requested wrap limit and the allocated frame minus actual horizontal
 padding and the line-number gutter. Reserving that space before wrapping keeps

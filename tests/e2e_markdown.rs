@@ -1136,6 +1136,84 @@ fn test_md_highlighted_block_respects_explicit_style() {
     assert_eq!(color_for("3"), Some(Color::from_rgb(174, 129, 255)));
 }
 
+/// Supplementary grammars are shared by nested fences and linked inline code.
+#[cfg(feature = "syntax")]
+#[test]
+fn supplementary_grammars_highlight_markdown_fences_and_linked_table_code() {
+    for (language, code) in [
+        ("toml", "count = 42"),
+        ("ts", "const count: number = 42;"),
+        ("tsx", "const view = <main>{42}</main>;"),
+    ] {
+        let source = format!(
+            "> ```{language}\n> {code}\n> ```\n\n| Code |\n| --- |\n| [**`{code}`**](https://example.org/code) |"
+        );
+        let markdown = Markdown::new(&source)
+            .inline_code_lexer(language)
+            .code_style(Style::new().italic());
+        for width in [36, 72] {
+            let segments = markdown.render(width);
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(
+                plain
+                    .lines()
+                    .all(|line| rich_rust::cells::cell_len(line) <= width)
+            );
+            assert_eq!(plain.matches("42").count(), 2, "{language}, width {width}");
+            let numbers: Vec<_> = segments
+                .iter()
+                .filter(|segment| segment.text.contains("42"))
+                .collect();
+            assert_eq!(numbers.len(), 2);
+            for number in numbers {
+                assert_eq!(
+                    number.style.as_ref().and_then(|style| style.color.clone()),
+                    Some(Color::from_rgb(174, 129, 255)),
+                    "{language}: both fenced and inline code use the supplementary grammar"
+                );
+            }
+            let mut linked = String::new();
+            for segment in &segments {
+                if let Some(style) = &segment.style
+                    && style.link.as_deref() == Some("https://example.org/code")
+                {
+                    assert!(style.attributes.contains(Attributes::BOLD));
+                    assert!(style.attributes.contains(Attributes::ITALIC));
+                    linked.extend(segment.text.chars().filter(|ch| !ch.is_whitespace()));
+                }
+            }
+            assert_eq!(
+                linked,
+                code.chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>()
+            );
+        }
+        assert_eq!(markdown.source(), source);
+    }
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn markdown_custom_registries_do_not_import_supplementary_grammars() {
+    let scoped = Markdown::new("`count = 42`\n\n```toml\ncount = 42\n```")
+        .inline_code_lexer("toml")
+        .syntax_set(markdown_test_grammars());
+    let plain = Markdown::new("`count = 42`\n\n```text\ncount = 42\n```")
+        .inline_code_lexer("text")
+        .syntax_set(markdown_test_grammars());
+    assert_eq!(scoped.render(40), plain.render(40));
+    let rendered: String = scoped
+        .render(40)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(rendered.matches("count = 42").count(), 2);
+}
+
 /// Inline token colors retain their enclosing styles and links after prose wrapping.
 #[cfg(feature = "syntax")]
 #[test]

@@ -1450,6 +1450,15 @@ let syntax = Syntax::new(code, "rust")
 console.print_renderable(&syntax);
 ```
 
+The `syntax` feature includes supplementary grammars for TypeScript, TSX, TOML,
+Dockerfiles, Kotlin, Swift, PowerShell, and other languages beyond Syntect's
+default bundle. Existing bundled grammars retain priority; the supplementary
+registry supplies missing names, filename matches, extensions and shebangs.
+This also applies to Console code printing and Markdown fenced/inline code.
+`Syntax::available_languages()` returns the sorted, deduplicated language list.
+Custom `syntax_set(...)` registries remain authoritative and do not silently
+fall back to the supplementary pack.
+
 The default non-Rust palette follows the lexer's scopes: quoted operators stay
 strings, comments retain their classification across excerpts, and embedded
 expressions and escapes receive their own styles. Plain-text fallbacks retain
