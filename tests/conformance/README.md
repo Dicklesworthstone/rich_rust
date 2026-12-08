@@ -67,6 +67,14 @@ collapsed markers, fixed guide alphabets, and styled borrowed renderables.
 Nested Markdown tests exercise container order, hanging indents, width bounds,
 and styled content using the Rust renderer's existing visual conventions.
 
+Syntax retained-prefix regressions in `src/renderables/syntax.rs` check borrowed
+tokens, lazy style construction, UTF-8/tab boundary equivalence and lexer-state
+continuation after cropped suffixes or hidden preludes. Public tests in
+`tests/e2e_syntax.rs` cover large source lines, CRLF, source links and overlays,
+dedenting, line-number gutters, wrapping and explicit heights with compatibility,
+ANSI and RGB palettes. They bound retained highlighted output, not Syntect's
+parsing operations, and preserve the existing Python fixtures.
+
 Markdown measurement tests in `tests/e2e_markdown.rs` assert visible-text minimum
 and maximum widths, container/heading/code/table geometry, link visibility,
 image fallbacks, custom tab stops and syntax-feature differences. Composition

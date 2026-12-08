@@ -3104,6 +3104,16 @@ for subsequent visible lines. Direct `Syntax::render(None)` and
 `Syntax::render(Some(0))` retain natural-width output. Clipping preserves styles
 and hyperlinks on retained segments in both renderables.
 
+Syntax selects the UTF-8 source prefix needed for the visible code cells before
+retaining highlighted Text. The prefix includes a boundary-crossing character
+for the existing tab/wide-character cropper and keeps boundary combining marks.
+The Rust compatibility scanner emits borrowed slices into a bounded sink;
+scope and RGB palettes share that sink and create Rich styles only for retained
+tokens. RGB highlighting consumes Syntect's iterator directly. All tokenizers
+continue through hidden suffixes and excerpt preludes to preserve the following
+line's lexical state. This bounds retained styled output, not source normalization
+or Syntect's physical-line parsing operations.
+
 Markdown implements `RichMeasure` using its shared parsed events. Adjacent
 inline formatting runs remain one measurement run, with Text's longest-word
 minimum and natural-line maximum. Visible image labels, footnote references,

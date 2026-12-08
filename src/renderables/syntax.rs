@@ -2327,6 +2327,142 @@ mod tests {
     }
 
     #[test]
+    fn tokenizers_retain_visible_prefixes_and_advance_through_cropped_suffixes() {
+        let source = format!(
+            "{}/* opened outside the viewport\n",
+            "let x = 1; ".repeat(4096)
+        );
+        let continuation = "inside */ let next = 2;\n";
+        for theme_name in [PYTHON_RICH_THEME, "ansi_dark", "base16-ocean.dark"] {
+            let syntax = Syntax::new("", "rust").theme(theme_name);
+            let (settings, theme, rich_theme) = syntax.console_highlight_settings();
+            let background = syntax.theme_background(theme, rich_theme);
+            let mut tokenize =
+                syntax.line_tokenizer(settings, theme, rich_theme, &background, false);
+            let mut visible = Text::new("");
+            tokenize(
+                &source,
+                Some(TokenOutput {
+                    text: &mut visible,
+                    remaining: display_prefix_len(&source, 10, 4),
+                }),
+            );
+            assert_eq!(visible.plain(), "let x = 1; ");
+            assert!(visible.spans().len() <= 11);
+            let mut actual = Text::new("");
+            tokenize(
+                continuation,
+                Some(TokenOutput {
+                    text: &mut actual,
+                    remaining: usize::MAX,
+                }),
+            );
+
+            let mut reference =
+                syntax.line_tokenizer(settings, theme, rich_theme, &background, false);
+            reference("/*\n", None);
+            let mut expected = Text::new("");
+            reference(
+                continuation,
+                Some(TokenOutput {
+                    text: &mut expected,
+                    remaining: usize::MAX,
+                }),
+            );
+            assert_eq!(actual.render(""), expected.render(""), "{theme_name}");
+
+            let mut excerpt =
+                syntax.line_tokenizer(settings, theme, rich_theme, &background, false);
+            excerpt(&source, None);
+            let mut after_hidden_line = Text::new("");
+            excerpt(
+                continuation,
+                Some(TokenOutput {
+                    text: &mut after_hidden_line,
+                    remaining: usize::MAX,
+                }),
+            );
+            assert_eq!(
+                after_hidden_line.render(""),
+                expected.render(""),
+                "{theme_name} hidden prelude"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_source_prefixes_preserve_utf8_tabs_and_boundary_styles() {
+        let sources = [
+            "let 界 = \"e\u{301}🙂\";\t// hidden\n",
+            "\t界\u{301}end\n",
+            "x \u{301}y\tend\n",
+            "界\u{301}\u{200d}🙂suffix\n",
+        ];
+        for theme_name in [PYTHON_RICH_THEME, "ansi_dark", "base16-ocean.dark"] {
+            let syntax = Syntax::new("", "rust").theme(theme_name);
+            let (settings, theme, rich_theme) = syntax.console_highlight_settings();
+            let background = syntax.theme_background(theme, rich_theme);
+            for source in sources {
+                for tab_size in [4, usize::MAX] {
+                    for width in [0, 1, 2, 4, 11, 80] {
+                        let mut full_tokenizer =
+                            syntax.line_tokenizer(settings, theme, rich_theme, &background, false);
+                        let mut full = Text::new("");
+                        full_tokenizer(
+                            source,
+                            Some(TokenOutput {
+                                text: &mut full,
+                                remaining: usize::MAX,
+                            }),
+                        );
+                        let expected = expand_tabs_for_display(&full, tab_size, Some(width));
+
+                        let mut bounded_tokenizer =
+                            syntax.line_tokenizer(settings, theme, rich_theme, &background, false);
+                        let mut bounded = Text::new("");
+                        bounded_tokenizer(
+                            source,
+                            Some(TokenOutput {
+                                text: &mut bounded,
+                                remaining: display_prefix_len(source, width, tab_size),
+                            }),
+                        );
+                        let actual = expand_tabs_for_display(&bounded, tab_size, Some(width));
+                        assert_eq!(
+                            actual.render(""),
+                            expected.render(""),
+                            "{theme_name}, source={source:?}, tab_size={tab_size}, width={width}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_tokens_do_not_construct_styles_for_hidden_source() {
+        let source = "let x = 42; ".repeat(4096);
+        let mut text = Text::new("");
+        let mut output = TokenOutput {
+            text: &mut text,
+            remaining: 3,
+        };
+        let mut styled_tokens = 0;
+        let mut visited_bytes = 0;
+        Syntax::python_rich_rust_highlight(&source, &mut RustLexState::Normal, |token, _kind| {
+            visited_bytes += token.len();
+            output.append(token, || {
+                styled_tokens += 1;
+                Style::new().bold()
+            });
+        });
+        assert_eq!(visited_bytes, source.len());
+        assert_eq!(styled_tokens, 1);
+        assert_eq!(text.plain(), "let");
+        assert_eq!(text.spans().len(), 1);
+    }
+
+    #[test]
     fn padded_wrap_at_natural_width_keeps_the_requested_code_width() {
         let syntax = Syntax::new("abcdefghij", "text")
             .word_wrap(Some(4))

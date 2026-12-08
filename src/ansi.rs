@@ -16,7 +16,7 @@ use crate::style::{Attributes, Style};
 use crate::text::Text;
 
 /// Filter non-text terminal protocols before interpreting line separators, UTF-8,
-/// or ANSI styles. A LiveWriter may receive either end of a string across writes.
+/// or ANSI styles. A `LiveWriter` may receive either end of a string across writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ControlStringFilter {
     #[default]
@@ -609,7 +609,7 @@ mod tests {
         // An interrupted CSI cannot be completed by the suffix after an image.
         let aborted = Text::from_ansi("\x1b[3\x1b_Gpayload\x1b\\1mplain");
         assert_eq!(aborted.plain(), "1mplain");
-        assert!(aborted.spans().is_empty());
+        assert_eq!(aborted.spans(), []);
         for cancel in ['\u{18}', '\u{1a}'] {
             assert_eq!(
                 Text::from_ansi(&format!("a\x1bPdata{cancel}b")).plain(),
@@ -627,7 +627,7 @@ mod tests {
         let mut decoder = AnsiDecoder::new();
         let first = decoder.decode_line("\x1b[34mleft\x1bPqdata");
         assert_eq!(first.plain(), "left");
-        assert!(decoder.decode("hidden\n\x1b[31mhidden too").is_empty());
+        assert_eq!(decoder.decode("hidden\n\x1b[31mhidden too"), []);
         assert!(decoder.decode_line("\x1b]8;;wrong\x07\x1b").is_empty());
 
         // A rejected probe must not commit an ST or change the blue style.

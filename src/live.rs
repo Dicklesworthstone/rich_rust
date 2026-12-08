@@ -2587,7 +2587,7 @@ mod tests {
         for _ in 0..32 {
             writer.write_all(&payload).unwrap();
         }
-        assert!(writer.buffer.is_empty());
+        assert_eq!(writer.buffer.as_slice(), b"");
         writer.finish().unwrap();
         writer.write_all(b"next\n").unwrap();
         assert_eq!(buffer.text(), "next\n");

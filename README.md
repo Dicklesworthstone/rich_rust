@@ -1426,6 +1426,13 @@ newline-sensitive and tab-sensitive grammar rules. Tabs expand at terminal cell
 stops, including after wide Unicode characters; indentation guides are drawn
 after highlighting.
 
+Cropped or height-limited code retains only the highlighted source prefix needed
+for display, including partial tabs and boundary characters. Hidden excerpt lines
+and cropped suffixes still advance lexical state, so later comments and strings
+keep their correct styles. The Rust scanner borrows source tokens; Syntect tokens
+are consumed without an extra collected token vector. The source and Syntect's
+own parsing operations remain complete.
+
 Use `Syntax::dedent(true)` for indented snippets embedded in Rust source. It
 removes the whitespace prefix shared by nonblank lines while preserving relative
 indentation and physical source line numbers. `plain_text()` retains the

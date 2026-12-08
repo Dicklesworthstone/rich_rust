@@ -196,6 +196,14 @@ Four E2E regressions cover custom rules, theme fallback, CRLF/tab normalization,
 Unicode, source links, style precedence, wrapping and explicit height. The
 bundled grammar's existing Python compatibility behavior remains unchanged.
 
+Syntax retains only the highlighted source prefix required by a cropped or
+height-limited display while advancing lexer state through the complete physical
+line. The Rust scanner borrows tokens, and the RGB path avoids collecting an
+additional Syntect token vector. Regression tests cover retained token storage and
+style creation, cropped multiline state, UTF-8 boundaries, extreme tabs, CRLF,
+excerpts, wrapping and source overlays across all palettes. Source normalization
+and Syntect parser working storage are not bounded by this output budget.
+
 Tables also honor explicit height across titles, borders, headers, body rows,
 padding, leading, footers, and captions. Zero dimensions avoid child callbacks;
 fully offscreen cells skip rendering while all rows still contribute width

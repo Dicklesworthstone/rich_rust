@@ -2312,7 +2312,7 @@ mod tests {
             );
             capture.resolve();
             let resolved = Traceback::parse_backtrace(&capture);
-            assert!(!resolved.is_empty());
+            assert_ne!(resolved, []);
             assert_eq!(unresolved, resolved);
             // Stripped executables may have no names at all. Keep each
             // unknown PC in caller order, excluding the null sentinel.

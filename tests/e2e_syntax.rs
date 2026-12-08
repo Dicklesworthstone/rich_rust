@@ -1481,6 +1481,91 @@ fn test_syntax_html_export_has_colors() {
 // =============================================================================
 
 #[test]
+fn large_cropped_lines_keep_lexer_state_and_source_overlays_in_the_next_row() {
+    use rich_rust::renderables::Renderable;
+    use rich_rust::style::Attributes;
+
+    let source = format!(
+        "{}/* beyond the visible cells\r\ninside */ let next = 2;\r\nlast",
+        "let x = 1; ".repeat(4096)
+    );
+    let console = Console::builder().width(12).force_terminal(false).build();
+    let destination = "https://example.com/source#L2";
+    for theme in ["python-rich-default", "ansi_dark", "base16-ocean.dark"] {
+        let syntax = Syntax::new(&source, "rust")
+            .theme(theme)
+            .stylize_range(Style::new().bold().link(destination), (2, 0)..(2, 6));
+        let segments = Renderable::render(&syntax, &console, &console.options().update_height(2));
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(
+            plain.lines().collect::<Vec<_>>(),
+            ["let x = 1; l", "inside */ le"],
+            "{theme}"
+        );
+        let reference = Syntax::new("", "rust")
+            .theme(theme)
+            .highlight("/*\ninside */ let next = 2;\n");
+        let expected_color = syntax_style_at(&reference, "inside").color;
+        let mut marked = String::new();
+        for segment in &segments {
+            if let Some(style) = &segment.style
+                && style.link.as_deref() == Some(destination)
+            {
+                assert_eq!(style.color, expected_color, "{theme}");
+                assert!(style.attributes.contains(Attributes::BOLD));
+                marked.push_str(&segment.text);
+            }
+        }
+        assert_eq!(marked, "inside", "{theme}");
+        assert_eq!(syntax.plain_text(), source);
+    }
+}
+
+#[test]
+fn long_hidden_preludes_preserve_wrapped_excerpt_geometry_and_styles() {
+    use rich_rust::renderables::Renderable;
+
+    let tail = "    界\tinside */ let next = 2;\r\n    end";
+    let source = format!(
+        "    {}/* beyond the viewport\r\n{tail}",
+        "let x = 1; ".repeat(2048)
+    );
+    let reference = format!("    /*\r\n{tail}");
+    for theme in ["python-rich-default", "ansi_dark", "base16-ocean.dark"] {
+        let configured = |code: &str| {
+            Syntax::new(code, "rust")
+                .theme(theme)
+                .dedent(true)
+                .line_range(2..=3)
+                .line_numbers(true)
+                .padding(0, 1)
+                .word_wrap(Some(usize::MAX))
+                .stylize_range(
+                    Style::new().underline().link("https://example.com/excerpt"),
+                    (2, 0)..(2, 10),
+                )
+        };
+        let syntax = configured(&source);
+        let expected = configured(&reference);
+        for (width, height) in [(12, 1), (12, 3), (20, 2)] {
+            let console = Console::builder()
+                .width(width)
+                .force_terminal(false)
+                .build();
+            let options = console.options().update_height(height);
+            assert_eq!(
+                Renderable::render(&syntax, &console, &options),
+                Renderable::render(&expected, &console, &options),
+                "{theme}, width={width}, height={height}"
+            );
+        }
+    }
+}
+
+#[test]
 fn padded_wrapping_uses_content_width_for_implicit_and_fixed_columns() {
     let console = Console::builder().width(10).force_terminal(false).build();
     for (wrap, code_width, expected) in [
