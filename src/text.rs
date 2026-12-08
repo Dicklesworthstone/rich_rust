@@ -431,6 +431,10 @@ impl<'a> RenderLines<'a> {
                 return Some(row);
             };
             let size = crate::cells::get_character_cell_size(ch);
+            // An oversized glyph in a one-cell prose column remains a word
+            // character for line breaking, but occupies one styled space.
+            let replacement = self.fold && !self.preserve_whitespace && size > self.width;
+            let size = if replacement { 1 } else { size };
             let overflows = cells.saturating_add(size) > self.width;
 
             if !self.fold {
@@ -496,8 +500,9 @@ impl<'a> RenderLines<'a> {
                     self.characters.skip_break_whitespace();
                 }
                 if !ch.is_whitespace() {
+                    let (ch, source) = self.characters.next().expect("peeked character");
                     self.pending
-                        .push(self.characters.next().expect("peeked character"));
+                        .push((if replacement { ' ' } else { ch }, source));
                 }
                 cells = self
                     .pending
@@ -514,8 +519,9 @@ impl<'a> RenderLines<'a> {
                     return Some((row, final_line));
                 }
             } else {
+                let (ch, source) = self.characters.next().expect("peeked character");
                 self.pending
-                    .push(self.characters.next().expect("peeked character"));
+                    .push((if replacement { ' ' } else { ch }, source));
                 cells += size;
             }
         }
@@ -1212,60 +1218,36 @@ impl Text {
             return;
         }
 
-        match overflow {
-            OverflowMethod::Crop | OverflowMethod::Fold => {
-                // Find character position that fits - iterate directly without collecting
-                let (cut_pos, width) = self.find_truncation_point(max_width);
-                *self = self.slice(0, cut_pos);
-
-                if pad && width < max_width {
-                    let padding = " ".repeat(max_width - width);
-                    self.append(&padding);
-                }
-            }
-            OverflowMethod::Ellipsis => {
-                if max_width < 3 {
-                    let (cut_pos, _) = self.find_truncation_point(max_width);
-                    *self = self.slice(0, cut_pos);
-                    return;
-                }
-
-                let target_width = max_width - 3;
-                let (cut_pos, _) = self.find_truncation_point(target_width);
-
-                *self = self.slice(0, cut_pos);
-                self.append("...");
-
-                if pad {
-                    let final_width = self.cell_len();
-                    if final_width < max_width {
-                        let padding = " ".repeat(max_width - final_width);
-                        self.append(&padding);
-                    }
-                }
-            }
-            OverflowMethod::Ignore => {
-                // Do nothing
-            }
+        if overflow == OverflowMethod::Ignore {
+            return;
         }
-    }
-
-    /// Find the character position and cell width for truncation at `max_width`.
-    /// Returns `(cut_position, accumulated_width)`.
-    fn find_truncation_point(&self, max_width: usize) -> (usize, usize) {
+        let suffix = if overflow == OverflowMethod::Ellipsis && max_width >= 3 {
+            "..."
+        } else {
+            ""
+        };
+        let target = max_width - suffix.len();
         let mut width = 0;
-        let mut cut_pos = 0;
-
-        for (i, c) in self.plain.chars().enumerate() {
-            let char_width = crate::cells::get_character_cell_size(c);
-            if width + char_width > max_width {
-                break;
+        for (index, (byte, ch)) in self.plain.char_indices().enumerate() {
+            let size = crate::cells::get_character_cell_size(ch);
+            if size > target - width {
+                // Match Segment::split_at_cell: the visible half of a wide
+                // glyph is a space with the same spans as the source glyph.
+                let partial = width < target;
+                self.plain.truncate(byte);
+                if partial {
+                    self.plain.push(' ');
+                }
+                self.length = index + usize::from(partial);
+                self.spans.retain_mut(|span| {
+                    span.end = span.end.min(self.length);
+                    span.start < span.end
+                });
+                self.append(suffix);
+                return;
             }
-            width += char_width;
-            cut_pos = i + 1;
+            width += size;
         }
-
-        (cut_pos, width)
     }
 
     /// Pad text to a specific width.
@@ -1597,6 +1579,11 @@ impl Text {
 
     /// Expand inter-word spaces on a nonfinal wrapped line.
     fn justify_full(&mut self, width: usize) {
+        // A one-cell row has no inter-word gaps to stretch. Preserve its
+        // styled cell even when it represents a cropped double-width glyph.
+        if width == 1 {
+            return;
+        }
         let mut ranges = Vec::new();
         let mut start = 0;
         for (index, character) in self.plain.chars().enumerate() {
@@ -1733,7 +1720,7 @@ impl Text {
                     if i < current_line_start {
                         continue;
                     }
-                    let char_width = crate::cells::get_character_cell_size(*c);
+                    let char_width = crate::cells::get_character_cell_size(*c).min(width);
 
                     if c.is_whitespace() && *c != '\n' {
                         last_space = Some(i);
@@ -1772,7 +1759,8 @@ impl Text {
                         // Recalculate width from new start
                         for j in current_line_start..=i {
                             if j < chars.len() {
-                                current_width += crate::cells::get_character_cell_size(chars[j]);
+                                current_width +=
+                                    crate::cells::get_character_cell_size(chars[j]).min(width);
                             }
                         }
                     } else {
@@ -1785,6 +1773,17 @@ impl Text {
                     ranges.push(current_line_start..chars.len());
                 }
                 result = line.slice_rows(ranges);
+                if width == 1 {
+                    for row in &mut result {
+                        if let Some((byte, ch)) = row
+                            .plain
+                            .char_indices()
+                            .find(|&(_, ch)| crate::cells::get_character_cell_size(ch) > width)
+                        {
+                            row.plain.replace_range(byte..byte + ch.len_utf8(), " ");
+                        }
+                    }
+                }
             }
             OverflowMethod::Crop | OverflowMethod::Ellipsis => {
                 return line.wrap_without_folding_words(width);
@@ -2276,13 +2275,15 @@ mod tests {
         wide.no_wrap = true;
         wide.overflow = OverflowMethod::Crop;
         let options = console.options().update_width(1).update_height_limit(1);
-        assert_eq!(Renderable::render(&wide, &console, &options), []);
+        let first = Renderable::render(&wide, &console, &options);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].text, " ");
         wide.append("\nhidden");
         let cropped: String = Renderable::render(&wide, &console, &options)
             .iter()
             .map(|segment| segment.text.as_ref())
             .collect();
-        assert_eq!(cropped, "\n");
+        assert_eq!(cropped, " ");
     }
 
     #[test]
@@ -3410,6 +3411,61 @@ mod tests {
         let mut text = Text::new("hello world");
         text.truncate(5, OverflowMethod::Crop, false);
         assert_eq!(text.plain(), "hello");
+    }
+
+    #[test]
+    fn truncated_wide_glyph_retains_its_visible_cell_and_styles() {
+        let mut source = Text::new("e\u{301}界\u{302}xyz");
+        let link = Style::new().underline().link("https://example.org");
+        source.stylize(2, 4, link.clone());
+        source.stylize(3, 5, Style::new().bold());
+        // The retained accent belongs to e. The hidden accent belongs to 界.
+        for (width, overflow, expected) in [
+            (0, OverflowMethod::Crop, ""),
+            (1, OverflowMethod::Crop, "e\u{301}"),
+            (2, OverflowMethod::Crop, "e\u{301} "),
+            (2, OverflowMethod::Fold, "e\u{301} "),
+            (2, OverflowMethod::Ellipsis, "e\u{301} "),
+            (3, OverflowMethod::Crop, "e\u{301}界\u{302}"),
+            (5, OverflowMethod::Ellipsis, "e\u{301} ..."),
+        ] {
+            for pad in [false, true] {
+                let mut cropped = source.clone();
+                cropped.truncate(width, overflow, pad);
+                assert_eq!(cropped.plain(), expected);
+                assert_eq!(cropped.len(), expected.chars().count());
+                assert_eq!(cropped.cell_len(), width);
+                if expected.contains(' ') {
+                    assert_eq!(cropped.spans(), [Span::new(2, 3, link.clone())]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_cell_fold_keeps_glyph_styles_and_marks_in_visible_rows() {
+        let mut source = Text::new("A界\u{301}😀Z");
+        source.justify = JustifyMethod::Full;
+        let linked = Style::new().link("https://example.org");
+        source.stylize(1, 4, linked.clone());
+        source.stylize(2, 3, Style::new().italic());
+        let rows = source.wrap(1);
+        assert_eq!(
+            rows.iter().map(Text::plain).collect::<Vec<_>>(),
+            ["A", " \u{301}", " ", "Z"]
+        );
+        assert_eq!(
+            rows[1].spans(),
+            [
+                Span::new(0, 2, linked.clone()),
+                Span::new(1, 2, Style::new().italic())
+            ]
+        );
+        assert_eq!(rows[2].spans(), [Span::new(0, 1, linked)]);
+        for height in 1..=rows.len() {
+            let visible = source.wrap_visible(1, height, source.justify, source.overflow, false);
+            assert_eq!(visible.as_slice(), &rows[..height]);
+        }
     }
 
     #[test]
