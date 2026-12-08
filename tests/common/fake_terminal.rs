@@ -515,7 +515,10 @@ impl FakeTerminal {
         if params.is_empty() {
             return vec![0];
         }
-        params.split(';').filter_map(|s| s.parse().ok()).collect()
+        params
+            .split(';')
+            .filter_map(|s| s.parse::<u8>().ok())
+            .collect()
     }
 
     /// Apply SGR codes to the active style state.

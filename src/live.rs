@@ -2853,7 +2853,38 @@ mod tests {
     #[test]
     fn windows_capture_restores_both_handles_while_console_still_uses_bypass() {
         use std::os::windows::io::AsRawHandle;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
+
+        const TEST: &str =
+            "live::tests::windows_capture_restores_both_handles_while_console_still_uses_bypass";
+        const WRITER: &str = "RICH_RUST_TEST_WINDOWS_INHERITED_WRITER";
+        const READY: &str = "windows inherited stderr";
+        if std::env::var_os(WRITER).is_some() {
+            let mut out = os_pipe::dup_stdout().unwrap();
+            let mut err = os_pipe::dup_stderr().unwrap();
+            out.write_all(b"windows inherited stdout\n").unwrap();
+            writeln!(err, "{READY}").unwrap();
+            // Losing the controller closes stdin, including if its watchdog
+            // terminates it. Never leave a descendant waiting for a signal.
+            let mut release = [0];
+            if io::stdin().read_exact(&mut release).is_err() || release != [1] {
+                std::process::exit(2);
+            }
+            let out_closed = out.write_all(b"unexpected late child stdout").is_err();
+            let err_closed = err.write_all(b"unexpected late child stderr").is_err();
+            // libtest would otherwise write its own trailer to a closed pipe.
+            std::process::exit(if out_closed && err_closed { 0 } else { 3 });
+        }
+
+        struct WaitForWriter(std::sync::mpsc::Sender<()>);
+        impl RenderHook for WaitForWriter {
+            fn process(&self, _: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                if segments.iter().any(|segment| segment.text.contains(READY)) {
+                    let _ = self.0.send(());
+                }
+                segments.to_vec()
+            }
+        }
 
         const CHILD: &str = "RICH_RUST_TEST_WINDOWS_RESTORE_DESTINATION";
         if let Ok(destination) = std::env::var(CHILD) {
@@ -2873,6 +2904,7 @@ mod tests {
             let console = Console::builder()
                 .stderr(destination == "stderr")
                 .force_terminal(false)
+                .width(160)
                 .build()
                 .shared();
             let live = Live::new(Arc::clone(&console));
@@ -2893,6 +2925,20 @@ mod tests {
             out.write_all(b"windows captured stdout").unwrap();
             err.write_all(b"windows captured stderr").unwrap();
 
+            let (seen, ready) = std::sync::mpsc::channel();
+            console.push_render_hook(Arc::new(WaitForWriter(seen)));
+            let mut writer = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(WRITER, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+            ready
+                .recv_timeout(Duration::from_secs(10))
+                .expect("inherited stderr did not reach the capture pump");
+
             let mut redirect = lock_recover(&live.inner.stdio_redirect).take().unwrap();
             redirect.restore_stdio().unwrap();
             let restored = (io::stdout().as_raw_handle(), io::stderr().as_raw_handle());
@@ -2903,6 +2949,15 @@ mod tests {
             // Keeping duplicate writers open cannot extend shutdown.
             assert!(out.write_all(b"late").is_err());
             assert!(err.write_all(b"late").is_err());
+            assert!(
+                writer.try_wait().unwrap().is_none(),
+                "shutdown must finish with the inherited writer alive"
+            );
+            writer.stdin.take().unwrap().write_all(&[1]).unwrap();
+            assert!(
+                writer.wait().unwrap().success(),
+                "a late write through an inherited pipe succeeded"
+            );
             console.print_plain("windows restored marker");
             drop(done);
             watchdog.join().unwrap();
@@ -2911,11 +2966,7 @@ mod tests {
 
         for destination in ["stdout", "stderr"] {
             let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "live::tests::windows_capture_restores_both_handles_while_console_still_uses_bypass",
-                    "--nocapture",
-                ])
+                .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD, destination)
                 .output()
                 .unwrap();
@@ -2932,6 +2983,8 @@ mod tests {
                 "windows captured stderr",
                 "windows bypass marker",
                 "windows restored marker",
+                "windows inherited stdout",
+                READY,
             ] {
                 assert_eq!(selected.matches(marker).count(), 1, "{selected}");
                 assert!(!other.contains(marker), "{other}");
