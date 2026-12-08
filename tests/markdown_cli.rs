@@ -1,0 +1,140 @@
+#![cfg(feature = "markdown")]
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn viewer() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rich-markdown"));
+    command
+        .env_remove("NO_COLOR")
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm-256color");
+    command
+}
+
+fn pipe(args: &[&str], input: &[u8]) -> Output {
+    let mut child = viewer()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn renders_file_and_stdin_with_the_same_layout() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/README.md");
+    let source = std::fs::read(&path).unwrap();
+    let stdin = pipe(&["--width=51", "-"], &source);
+    let file = viewer()
+        .args(["-w", "51", "--"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(stdin.status.success() && file.status.success());
+    assert!(!stdin.stdout.is_empty());
+    assert_eq!(stdin.stdout, file.stdout);
+    assert!(stdin.stderr.is_empty() && file.stderr.is_empty());
+    assert!(!stdin.stdout.contains(&0x1b));
+
+    let small = pipe(&["--width", "8", "-"], b"**one** two three");
+    assert_eq!(small.stdout, b"one two \nthree   \n");
+}
+
+#[test]
+fn redirected_output_and_paging_preserve_link_modes() {
+    let input = b"[docs](https://example.org)";
+    let plain = pipe(&["--width", "40", "--page", "-"], input);
+    assert!(plain.status.success());
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    assert_eq!(plain.trim_end(), "docs (https://example.org)");
+
+    let mut child = viewer()
+        .args(["-w", "40", "-p", "-c", "-y", "-"])
+        .env("PAGER", "true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let color = child.wait_with_output().unwrap();
+    assert!(color.status.success());
+    let color = String::from_utf8(color.stdout).unwrap();
+    assert!(color.contains("\x1b]8;") && color.contains("https://example.org"));
+    assert!(color.contains("docs") && !color.contains("(https://example.org)"));
+}
+
+#[test]
+fn reports_help_usage_and_input_failures_to_the_correct_streams() {
+    let help = viewer().arg("--help").output().unwrap();
+    assert!(help.status.success() && help.stderr.is_empty());
+    assert!(String::from_utf8(help.stdout).unwrap().contains("<FILE|->"));
+    for args in [
+        &[][..],
+        &["-w", "0", "-"],
+        &["-w", "bad", "-"],
+        &["one", "two"],
+        &["--wrong"],
+    ] {
+        let output = viewer().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty() && !output.stderr.is_empty());
+    }
+    let absent = viewer()
+        .arg("missing-rich-markdown-file/not-here.md")
+        .output()
+        .unwrap();
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(absent.stdout.is_empty());
+    assert!(
+        String::from_utf8(absent.stderr)
+            .unwrap()
+            .contains("not-here.md")
+    );
+    let invalid = pipe(&["-"], &[0xff]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("standard input")
+    );
+}
+
+#[test]
+fn syntax_options_match_the_compiled_features() {
+    let args = [
+        "--code-theme",
+        "ansi_dark",
+        "--inline-code-lexer",
+        "rust",
+        "--inline-code-theme",
+        "ansi_light",
+        "-",
+    ];
+    let result = if cfg!(feature = "syntax") {
+        pipe(&args, b"Use `let n = 1;`")
+    } else {
+        viewer().args(args).output().unwrap()
+    };
+    if cfg!(feature = "syntax") {
+        assert!(result.status.success());
+        assert!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .contains("let n = 1;")
+        );
+    } else {
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("syntax feature")
+        );
+    }
+}

@@ -2,6 +2,7 @@
 name = "rich_rust"
 version = "0.2.4"
 edition = "2024"
+default-run = "demo_showcase"
 description = "A Rust port of Python's Rich library for beautiful terminal output"
 authors = ["Jeffrey Emanuel"]
 license = "MIT"
@@ -124,6 +125,11 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[[bin]]
+name = "rich-markdown"
+path = "src/bin/rich-markdown.rs"
+required-features = ["markdown"]
 
 [[example]]
 name = "basic"

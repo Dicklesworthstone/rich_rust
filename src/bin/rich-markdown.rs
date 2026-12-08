@@ -1,0 +1,159 @@
+//! Render a Markdown document from a file or standard input.
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use rich_rust::console::Console;
+use rich_rust::interactive::Pager;
+use rich_rust::renderables::Markdown;
+use rich_rust::text::JustifyMethod;
+
+const HELP: &str = "\
+Usage: rich-markdown [OPTIONS] <FILE|->
+
+Render a UTF-8 Markdown file. Use - to read from standard input.
+
+  -w, --width COLUMNS          Set the output width (1 to 65535)
+  -j, --justify                Fully justify paragraphs
+  -y, --hyperlinks             Use terminal hyperlinks instead of printing URLs
+  -c, --force-color            Enable terminal styling when output is redirected
+  -p, --page                   Open the document in the terminal pager
+  -t, --code-theme NAME        Select a fenced-code theme (requires syntax)
+  -i, --inline-code-lexer NAME Highlight inline code in this language (requires syntax)
+      --inline-code-theme NAME Select an inline-code theme (requires syntax)
+  -h, --help                   Show this help
+";
+
+#[derive(Default)]
+struct Options {
+    path: PathBuf,
+    width: Option<usize>,
+    justify: bool,
+    hyperlinks: bool,
+    force_color: bool,
+    page: bool,
+    code_theme: Option<String>,
+    inline_lexer: Option<String>,
+    inline_theme: Option<String>,
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>, String> {
+        let mut options = Self::default();
+        let mut path = None;
+        let mut positional = false;
+        while let Some(arg) = args.next() {
+            if !positional && arg == "--" {
+                positional = true;
+                continue;
+            }
+            let flag = arg
+                .to_str()
+                .filter(|s| !positional && s.starts_with('-') && *s != "-");
+            let Some(flag) = flag else {
+                if path.replace(PathBuf::from(arg)).is_some() {
+                    return Err("expected one input file".into());
+                }
+                continue;
+            };
+            let (name, attached) = flag
+                .split_once('=')
+                .map_or((flag, None), |(k, v)| (k, Some(v)));
+            let mut value = || {
+                attached
+                    .map(str::to_owned)
+                    .or_else(|| args.next()?.into_string().ok())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{name} requires a value"))
+            };
+            match name {
+                "-w" | "--width" => {
+                    let width = value()?
+                        .parse::<std::num::NonZeroU16>()
+                        .map_err(|_| "width must be an integer from 1 to 65535".to_owned())?;
+                    options.width = Some(usize::from(width.get()));
+                }
+                "-t" | "--code-theme" => options.code_theme = Some(value()?),
+                "-i" | "--inline-code-lexer" => options.inline_lexer = Some(value()?),
+                "--inline-code-theme" => options.inline_theme = Some(value()?),
+                "-h" | "--help" if attached.is_none() => return Ok(None),
+                "-j" | "--justify" if attached.is_none() => options.justify = true,
+                "-y" | "--hyperlinks" if attached.is_none() => options.hyperlinks = true,
+                "-c" | "--force-color" if attached.is_none() => options.force_color = true,
+                "-p" | "--page" if attached.is_none() => options.page = true,
+                _ => return Err(format!("unrecognized option {flag}")),
+            }
+        }
+        options.path =
+            path.ok_or_else(|| "expected a file path or - for standard input".to_owned())?;
+        if !cfg!(feature = "syntax")
+            && (options.code_theme.is_some()
+                || options.inline_lexer.is_some()
+                || options.inline_theme.is_some())
+        {
+            return Err("code highlighting options require a build with the syntax feature".into());
+        }
+        Ok(Some(options))
+    }
+
+    fn render(self) -> io::Result<()> {
+        let source = if self.path.as_os_str() == "-" {
+            io::read_to_string(io::stdin().lock())
+                .map_err(|error| io::Error::new(error.kind(), format!("standard input: {error}")))?
+        } else {
+            fs::read_to_string(&self.path).map_err(|error| {
+                io::Error::new(error.kind(), format!("{}: {error}", self.path.display()))
+            })?
+        };
+        let mut document = Markdown::new(source).hyperlinks(self.hyperlinks);
+        if self.justify {
+            document = document.justify(JustifyMethod::Full);
+        }
+        if let Some(theme) = self.code_theme {
+            document = document.code_theme(theme);
+        }
+        if let Some(lexer) = self.inline_lexer {
+            document = document.inline_code_lexer(lexer);
+        }
+        if let Some(theme) = self.inline_theme {
+            document = document.inline_code_theme(theme);
+        }
+        let mut builder = Console::builder();
+        if let Some(width) = self.width {
+            builder = builder.width(width);
+        }
+        if self.force_color {
+            builder = builder.force_terminal(true);
+        }
+        let console = builder.build();
+        // A forced color palette can be used in a redirected report. Only
+        // a physical terminal should hand that report to an interactive pager.
+        if self.page && io::stdout().is_terminal() {
+            Pager::new().page(&console, |console| console.print_renderable(&document))
+        } else {
+            console.try_print_renderable(&document)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let result = match Options::parse(env::args_os().skip(1)) {
+        Ok(Some(options)) => options.render(),
+        Ok(None) => io::stdout().lock().write_all(HELP.as_bytes()),
+        Err(message) => {
+            eprintln!("rich-markdown: {message}\nTry rich-markdown --help for usage.");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rich-markdown: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
