@@ -59,6 +59,85 @@ fn test_prompt_basic_text_input() {
     assert_eq!(result, "Alice");
 }
 
+#[test]
+fn stdin_prompts_release_input_before_validation_and_skip_it_for_defaults() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "RICH_RUST_TEST_NESTED_STDIN_PROMPTS";
+    if std::env::var_os(CHILD).is_some() {
+        // Bound a regression that recursively locks the nonreentrant stdin.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            std::process::exit(124);
+        });
+        let console = Arc::new(interactive_console());
+        let followup = Arc::clone(&console);
+        let count = IntPrompt::new("Count")
+            .validate(move |&count| {
+                assert_eq!(count, 42);
+                let label = Prompt::new("Label")
+                    .validate({
+                        let console = Arc::clone(&followup);
+                        move |_| {
+                            assert!(Confirm::new("Keep?").ask(&console).unwrap());
+                            Ok(())
+                        }
+                    })
+                    .ask(&followup)
+                    .unwrap();
+                assert_eq!(label, "blue");
+                Ok(())
+            })
+            .ask(&console)
+            .unwrap();
+        assert_eq!(count, 42);
+
+        // No default lookup should need a lock or consume the sentinel line.
+        let stdin = io::stdin();
+        let mut locked = stdin.lock();
+        let pipe = non_interactive_console();
+        assert_eq!(
+            Prompt::new("Name").default("Alex").ask(&pipe).unwrap(),
+            "Alex"
+        );
+        assert_eq!(IntPrompt::new("Count").default(7).ask(&pipe).unwrap(), 7);
+        assert_eq!(
+            Select::new("Size")
+                .choice("S")
+                .default("s")
+                .ask(&pipe)
+                .unwrap(),
+            "S"
+        );
+        assert!(Confirm::new("Ready?").default(true).ask(&pipe).unwrap());
+        let mut sentinel = String::new();
+        io::BufRead::read_line(&mut locked, &mut sentinel).unwrap();
+        assert_eq!(sentinel, "untouched\n");
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stdin_prompts_release_input_before_validation_and_skip_it_for_defaults",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"42\nblue\ny\nuntouched\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// Test: Prompt with default returns default on empty input.
 #[test]
 fn test_prompt_default_on_empty_input() {

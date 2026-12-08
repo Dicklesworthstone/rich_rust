@@ -928,8 +928,7 @@ impl Prompt {
                 process,
             );
         }
-        let mut reader = stdin.lock();
-        self.ask_from_processed(console, &mut reader, process)
+        self.ask_from_processed(console, PromptInput::Stdin, process)
     }
 
     /// Ask for input from a provided reader (useful for tests).
@@ -942,43 +941,47 @@ impl Prompt {
         console: &Console,
         reader: &mut R,
     ) -> Result<String, PromptError> {
-        self.ask_from_processed(console, reader, |value, _| Ok(value.to_owned()))
+        self.ask_from_processed(console, PromptInput::Provided(reader), |value, _| {
+            Ok(value.to_owned())
+        })
     }
 
-    fn ask_from_processed<R: io::BufRead, T>(
+    fn ask_from_processed<T>(
         &self,
         console: &Console,
-        reader: &mut R,
+        mut input: PromptInput<'_>,
         process: impl FnMut(&str, bool) -> Result<T, String>,
     ) -> Result<T, PromptError> {
         self.ask_with(
             console,
             || {
-                self.print_prompt(console, false)?;
-                if self.password {
-                    // Allow one CRLF terminator without charging it to the secret's
-                    // byte budget. Storage remains bounded to at most limit + 2.
-                    let line = read_line_limited(reader, self.max_length.saturating_add(2))
-                        .map_err(|error| match error {
-                            PromptError::InputTooLong { received, .. } => {
-                                PromptError::InputTooLong {
-                                    limit: self.max_length,
-                                    received: received.saturating_sub(2),
+                input.with_reader(|reader| {
+                    self.print_prompt(console, false)?;
+                    if self.password {
+                        // Allow one CRLF terminator without charging it to the secret's
+                        // byte budget. Storage remains bounded to at most limit + 2.
+                        let line = read_line_limited(reader, self.max_length.saturating_add(2))
+                            .map_err(|error| match error {
+                                PromptError::InputTooLong { received, .. } => {
+                                    PromptError::InputTooLong {
+                                        limit: self.max_length,
+                                        received: received.saturating_sub(2),
+                                    }
                                 }
-                            }
-                            error => error,
-                        })?;
-                    let received = trim_password_newline(&line).len();
-                    if received > self.max_length {
-                        return Err(PromptError::InputTooLong {
-                            limit: self.max_length,
-                            received,
-                        });
+                                error => error,
+                            })?;
+                        let received = trim_password_newline(&line).len();
+                        if received > self.max_length {
+                            return Err(PromptError::InputTooLong {
+                                limit: self.max_length,
+                                received,
+                            });
+                        }
+                        Ok(line)
+                    } else {
+                        read_line_limited(reader, self.max_length)
                     }
-                    Ok(line)
-                } else {
-                    read_line_limited(reader, self.max_length)
-                }
+                })
             },
             process,
         )
@@ -1243,10 +1246,11 @@ impl<T: FromStr> TypedPrompt<T> {
         console: &Console,
         reader: &mut R,
     ) -> Result<T, PromptError> {
-        self.prompt
-            .ask_from_processed(console, reader, |value, uses_default| {
-                self.process_response(value, uses_default)
-            })
+        self.prompt.ask_from_processed(
+            console,
+            PromptInput::Provided(reader),
+            |value, uses_default| self.process_response(value, uses_default),
+        )
     }
 
     fn process_response(&self, input: &str, uses_default: bool) -> Result<T, String> {
@@ -1564,6 +1568,23 @@ fn spawn_pager(console: &Console, command: &str, args: &[String], content: &str)
     }
 }
 
+enum PromptInput<'a> {
+    Stdin,
+    Provided(&'a mut dyn io::BufRead),
+}
+
+impl PromptInput<'_> {
+    // Serialize the displayed question and its read. Release stdin before a
+    // parser or validator runs: either may ask another question. Defaults
+    // returned without a read never contend for the process input lock.
+    fn with_reader<T>(&mut self, read: impl FnOnce(&mut dyn io::BufRead) -> T) -> T {
+        match self {
+            Self::Stdin => read(&mut io::stdin().lock()),
+            Self::Provided(reader) => read(*reader),
+        }
+    }
+}
+
 /// Read a line from input with a maximum byte length limit.
 ///
 /// Unlike `BufRead::read_line`, this function enforces the limit *during* reading
@@ -1572,7 +1593,7 @@ fn spawn_pager(console: &Console, command: &str, args: &[String], content: &str)
 /// Returns the line as a `String` (including trailing newline if present).
 /// On EOF with no data, returns `Err(PromptError::Eof)`.
 /// On exceeding the limit, returns `Err(PromptError::InputTooLong)`.
-fn read_line_limited<R: io::BufRead>(
+fn read_line_limited<R: io::BufRead + ?Sized>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<String, PromptError> {
@@ -1760,9 +1781,7 @@ impl Select {
 
     /// Ask for selection using stdin.
     pub fn ask(&self, console: &Console) -> Result<String, PromptError> {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        self.ask_from(console, &mut reader)
+        self.ask_with_input(console, PromptInput::Stdin)
     }
 
     /// Ask for selection from a provided reader (useful for tests).
@@ -1770,6 +1789,14 @@ impl Select {
         &self,
         console: &Console,
         reader: &mut R,
+    ) -> Result<String, PromptError> {
+        self.ask_with_input(console, PromptInput::Provided(reader))
+    }
+
+    fn ask_with_input(
+        &self,
+        console: &Console,
+        mut input: PromptInput<'_>,
     ) -> Result<String, PromptError> {
         if self.choices.is_empty() {
             return Err(PromptError::Validation("No choices provided".to_string()));
@@ -1792,10 +1819,11 @@ impl Select {
         }
 
         loop {
-            self.print_choices(console, default)?;
-            self.print_prompt(console, default)?;
-
-            let line = read_line_limited(reader, self.max_length)?;
+            let line = input.with_reader(|reader| {
+                self.print_choices(console, default)?;
+                self.print_prompt(console, default)?;
+                read_line_limited(reader, self.max_length)
+            })?;
             let input = trim_newline(&line).trim();
 
             // Empty input uses default
@@ -1941,9 +1969,7 @@ impl Confirm {
 
     /// Ask for confirmation using stdin.
     pub fn ask(&self, console: &Console) -> Result<bool, PromptError> {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        self.ask_from(console, &mut reader)
+        self.ask_with_input(console, PromptInput::Stdin)
     }
 
     /// Ask for confirmation from a provided reader (useful for tests).
@@ -1952,14 +1978,23 @@ impl Confirm {
         console: &Console,
         reader: &mut R,
     ) -> Result<bool, PromptError> {
+        self.ask_with_input(console, PromptInput::Provided(reader))
+    }
+
+    fn ask_with_input(
+        &self,
+        console: &Console,
+        mut input: PromptInput<'_>,
+    ) -> Result<bool, PromptError> {
         if !console.is_terminal() {
             return self.default.ok_or(PromptError::NotInteractive);
         }
 
         loop {
-            self.print_prompt(console)?;
-
-            let line = read_line_limited(reader, self.max_length)?;
+            let line = input.with_reader(|reader| {
+                self.print_prompt(console)?;
+                read_line_limited(reader, self.max_length)
+            })?;
             let input = trim_newline(&line).trim().to_lowercase();
 
             if input.is_empty() {
