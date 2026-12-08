@@ -13,6 +13,8 @@ use unicode_width::UnicodeWidthChar;
 
 /// Minimum string length to cache (shorter strings have minimal overhead).
 const CACHE_MIN_LEN: usize = 8;
+/// Bound retained UTF-8 key data to 512 KiB across the 1024-entry cache.
+const CACHE_MAX_LEN: usize = 512;
 
 /// LRU cache for `cell_len` calculations.
 /// Per `RICH_SPEC.md` Section 12.4, string widths should be cached.
@@ -34,6 +36,9 @@ pub fn get_character_cell_size(c: char) -> usize {
 /// using the same logic as `get_character_cell_size`.
 #[inline]
 fn compute_cell_width(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.bytes().filter(|b| !b.is_ascii_control()).count();
+    }
     text.chars().map(get_character_cell_size).sum()
 }
 
@@ -43,11 +48,11 @@ fn compute_cell_width(text: &str) -> usize {
 /// wide characters that take 2 cells. Control characters have 0 width.
 ///
 /// Per `RICH_SPEC.md` Section 12.4, results are cached using an LRU cache
-/// for strings of 8+ characters to avoid repeated calculations.
+/// for strings of 8 through 512 UTF-8 bytes. Longer strings are measured
+/// directly so a long-running process does not retain entire log messages.
 #[must_use]
 pub fn cell_len(text: &str) -> usize {
-    // Short strings: compute directly (cache overhead not worth it)
-    if text.len() < CACHE_MIN_LEN {
+    if !(CACHE_MIN_LEN..=CACHE_MAX_LEN).contains(&text.len()) {
         return compute_cell_width(text);
     }
 
@@ -865,4 +870,15 @@ mod tests {
         // '1' = 1 cell, combining enclosing keycap = 0
         assert!(keycap_width >= 1);
     }
+}
+#[test]
+fn long_measurements_preserve_width_without_retaining_source() {
+    let ascii: String = (0..=127).map(char::from).collect();
+    assert_eq!(
+        cell_len(&ascii),
+        ascii.chars().map(get_character_cell_size).sum::<usize>()
+    );
+    let text = format!("{}界e\u{301}", ascii.repeat(1024));
+    assert_eq!(cell_len(&text), 95 * 1024 + 3);
+    assert!(!lock_recover(&CELL_LEN_CACHE).contains(text.as_str()));
 }
