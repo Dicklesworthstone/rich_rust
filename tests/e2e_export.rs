@@ -108,6 +108,36 @@ fn html_export_preserves_literal_template_fields_and_escapes_link_attributes() {
 }
 
 #[test]
+fn svg_remains_valid_xml_for_raw_recordings_and_titles() {
+    let console = Console::builder()
+        .record(true)
+        .width(80)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let forbidden: String = (0..32u8)
+        .filter(|byte| !matches!(*byte, 9 | 10 | 13))
+        .map(char::from)
+        .collect();
+    let payload = format!("A{forbidden}界 &<\u{fffe}X\u{ffff}");
+    console.print_segments(&[Segment::styled(payload.clone(), Style::new().bold())]);
+    let options = ExportSvgOptions {
+        clear: false,
+        title: format!("Title{forbidden}\t🐱"),
+        ..Default::default()
+    };
+    let svg = console.export_svg_with_options(&options);
+    assert!(svg.contains(">A界&#160;&amp;&lt;�X�</text>"));
+    assert!(svg.contains(">Title\t🐱</text>"));
+    assert!(
+        !svg.contains(|ch: char| forbidden.contains(ch) || matches!(ch, '\u{fffe}' | '\u{ffff}'))
+    );
+    let mut written = Vec::new();
+    console.write_recorded_svg(&mut written, &options).unwrap();
+    assert_eq!(written, svg.as_bytes());
+    assert_eq!(console.export_recorded_text(false, false), payload);
+}
+
+#[test]
 fn svg_export_preserves_template_fields_in_titles_and_recorded_text() {
     let console = Console::builder()
         .record(true)

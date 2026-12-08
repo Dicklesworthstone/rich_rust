@@ -2802,8 +2802,6 @@ fn export_segments_to_svg_rich(
         }
     };
 
-    let escape_text = |text: &str| -> String { escape_html_rich(text).replace(' ', "&#160;") };
-
     let segments: Vec<Segment<'static>> = segments
         .iter()
         .cloned()
@@ -2890,7 +2888,7 @@ fn export_segments_to_svg_rich(
                     (x_cells as f64) * char_width,
                     (y as f64) * line_height + char_height,
                     char_width * (text_length as f64),
-                    escape_text(text)
+                    escape_svg_text(text)
                 ));
             }
 
@@ -2943,7 +2941,7 @@ fn export_segments_to_svg_rich(
             &mut chrome,
             format_args!(
                 "<text class=\"{unique_id}-title\" fill=\"{title_fill}\" text-anchor=\"middle\" x=\"{title_x}\" y=\"{title_y}\">{}</text>",
-                escape_text(&options.title)
+                escape_svg_text(&options.title)
             ),
         );
     }
@@ -3025,6 +3023,25 @@ fn svg_identifier(value: &str) -> String {
         let _ = write!(identifier, "-{byte:02x}");
     }
     identifier
+}
+
+/// Escape recorded content for an XML 1.0 text node. Terminal payloads may
+/// contain zero-width control characters which XML forbids even as references.
+fn escape_svg_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            ' ' => escaped.push_str("&#160;"),
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' => {}
+            '\u{fffe}' | '\u{ffff}' => escaped.push('\u{fffd}'),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn escape_html_rich(text: &str) -> String {
