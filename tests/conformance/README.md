@@ -140,6 +140,14 @@ intervals/speed, direct measured composition, viewport bounds and progress
 completion markers. These establish the Rust status/clock API without changing
 Python fixtures or claiming the full Python spinner catalog.
 
+The same Status suite covers owned/shared renderable content, widest-frame
+multiline alignment, measured fitting Panels, active Console themes and
+explicit child allocations. Table, Panel, SharedLayout and Progress children
+exercise public composition; callback counters verify measurement does not
+render. Further cases check reentrant rendering/measurement/destruction,
+concurrent changes between content types, interactive Live refreshes, and
+noninteractive retry after a failed writer or panicking renderer.
+
 `pager_preserves_console_output_stream_in_pipelines` runs isolated subprocesses
 with independently captured stdout and stderr. A successful test pager transforms
 its input, proving that the external-child path ran; failed pagers must replay

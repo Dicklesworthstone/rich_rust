@@ -1051,7 +1051,7 @@ builds, which terminate without unwinding.
 
 ### Status Displays
 
-`Status` combines a configurable spinner with plain or styled `Text`. Its
+`Status` combines a configurable spinner with text or a rich renderable. Its
 default remains the simple spinner, a 10Hz refresh, and transient output.
 Use `StatusOptions` to select another spinner, animation speed, or Live options:
 
@@ -1082,10 +1082,31 @@ Use `refresh` for manual refresh, `is_started` to inspect the lifecycle, and
 `start` to restart after stopping. Explicit lifecycle calls return output errors;
 dropping Status still attempts cleanup. Status itself is renderable for composition.
 
-On files and pipes, starting prints the current message once without animation.
+Wrap a table, panel, shared layout, or progress display in
+`StatusContent::renderable(child)`. Use `StatusContent::measurable(child)` to
+retain a child's natural-width measurement, including inside fitting Panels:
+
+```rust
+let summary = Panel::default()
+    .expand(false)
+    .with_measurable(Pretty::owned(vec!["downloaded", "verified"]));
+let status = Status::new(&console, StatusContent::measurable(summary))?;
+status.update("Installing");
+status.stop()?;
+```
+
+Structured content sits beside a stable column sized for the widest spinner
+frame. Multiline children align with their first row, and receive the active
+Console, remaining width, and explicit height. Status and StatusContent both
+implement `RichMeasure`; measurement never renders the child. When the allocation
+cannot fit both columns, only the spinner is rendered. Updates can switch between
+text and structured content, and shared children can update in place.
+
+On files and pipes, starting prints the current content once without animation.
 Updates, refreshes, and stopping stay silent; restarting prints the latest
-message once. Message state is shared safely across threads, and rendering takes
-a snapshot before invoking Console hooks or writing output.
+content once. State is shared safely across threads; rendering, measurement,
+output and destruction of replaced children happen outside the status lock.
+Failed writes and unwinding renderers leave noninteractive starts retryable.
 
 ### Layouts
 

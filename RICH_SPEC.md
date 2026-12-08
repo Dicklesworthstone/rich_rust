@@ -3043,18 +3043,29 @@ the same frame selection with task active elapsed time, retaining paused and
 finished-task behavior.
 
 `StatusOptions` combines a Spinner with LiveOptions. `Status::new` and
-`with_options` start immediately and accept `Into<Text>` messages, preserving
+`with_options` start immediately and accept `Into<StatusContent>`, preserving
 styles, links and literal strings. Defaults retain the simple 100ms spinner,
 10Hz refresh and transient display. `update` replaces the message without I/O;
 `set_spinner` replaces the animation; `update_with_spinner` changes both under
 one state lock. Rendering snapshots the state before resolving the active
 `status.spinner` theme or performing output. An explicit spinner style, including
-an empty style, takes precedence. Status implements Renderable for composition.
+an empty style, takes precedence. Status implements Renderable and RichMeasure
+for composition. Text-compatible inputs retain the existing inline layout.
+`StatusContent::renderable` stores an owned or shared child;
+`StatusContent::measurable` also preserves its RichMeasure implementation.
+Structured children use a borderless grid with a fixed widest-frame spinner
+column and a one-cell gap, retaining active Console styling and child width/height
+allocations. Too-narrow viewports show only the spinner and do not invoke the
+child. Measurement never renders content; unmeasured children reserve the
+available width. Child render, measure and replacement-drop callbacks execute
+after the state lock is released, allowing reentrant updates.
 `start`, `stop` and `refresh` are fallible, `is_started` reports active state,
 and `console` exposes the owning Console. Invalid refresh rates return
-InvalidInput. Noninteractive start writes the current styled message once per
+InvalidInput. Noninteractive start writes the current content once per
 start cycle through the fallible Console path; updates, refresh and stop produce
 no additional output. Drop attempts cleanup, while explicit stop exposes errors.
+Writer failure or an unwinding child renderer rolls back the failed start for
+retry without cancelling a newer reentrant start.
 `Live::is_started` reports its shared registration state without changing it.
 
 Pretty and Inspect support opt-in presentation limits through `max_depth`,

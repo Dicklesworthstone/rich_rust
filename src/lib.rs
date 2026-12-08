@@ -207,7 +207,7 @@ pub mod prelude {
     pub use crate::highlighter::{Highlighter, NullHighlighter, RegexHighlighter, ReprHighlighter};
     pub use crate::interactive::{
         Choice, Confirm, FloatPrompt, IntPrompt, Pager, Prompt, PromptError, Select, Status,
-        StatusOptions, TypedPrompt,
+        StatusContent, StatusOptions, TypedPrompt,
     };
     pub use crate::live::{Live, LiveOptions, VerticalOverflowMethod};
     pub use crate::logging::RichLogger;

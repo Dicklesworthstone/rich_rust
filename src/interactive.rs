@@ -207,7 +207,9 @@ use crossterm::terminal;
 
 use crate::console::{Console, ConsoleOptions, PrintOptions};
 use crate::live::{Live, LiveOptions};
-use crate::renderables::{Renderable, Spinner};
+use crate::measure::{Measurement, RichMeasure};
+use crate::protocol::RichRenderable;
+use crate::renderables::{Column, Renderable, Spinner, Table, TableEntry};
 use crate::segment::Segment;
 use crate::style::Style;
 use crate::text::Text;
@@ -219,6 +221,81 @@ use crate::text::Text;
 ///
 /// See the module-level RFC documentation for the rationale behind this value.
 pub const DEFAULT_MAX_INPUT_LENGTH: usize = 64 * 1024;
+
+/// Text or structured content displayed beside a status spinner.
+///
+/// Strings and [`Text`] retain inline text wrapping. Other renderables occupy
+/// a separate column, keeping continuation rows aligned with their first row.
+/// Owned children and shared [`Arc`] handles must be `Send + Sync + 'static`
+/// because an interactive status may render on its Live refresh thread.
+#[derive(Clone)]
+pub enum StatusContent {
+    /// Literal text, including its styles, links, and wrapping options.
+    Text(Box<Text>),
+    /// A renderable whose column uses the remaining available width.
+    Renderable(Arc<dyn Renderable + Send + Sync>),
+    /// A renderable that supplies its natural width without being rendered.
+    Measurable(Arc<dyn RichRenderable + Send + Sync>),
+}
+
+impl StatusContent {
+    /// Display an owned or shared renderable beside the spinner.
+    #[must_use]
+    pub fn renderable(content: impl Renderable + Send + Sync + 'static) -> Self {
+        Self::Renderable(Arc::new(content))
+    }
+
+    /// Display a naturally sized child, retaining its measurement protocol.
+    #[must_use]
+    pub fn measurable(content: impl RichRenderable + Send + Sync + 'static) -> Self {
+        Self::Measurable(Arc::new(content))
+    }
+
+    fn print(&self, console: &Console) -> io::Result<()> {
+        match self {
+            Self::Text(text) => console.try_print_text(text),
+            Self::Renderable(content) => console.try_print_renderable(content.as_ref()),
+            Self::Measurable(content) => console.try_print_renderable(content.as_ref()),
+        }
+    }
+}
+
+impl<T: Into<Text>> From<T> for StatusContent {
+    fn from(value: T) -> Self {
+        Self::Text(Box::new(value.into()))
+    }
+}
+
+impl std::fmt::Debug for StatusContent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(text) => std::fmt::Debug::fmt(text, formatter),
+            Self::Renderable(_) => formatter.write_str("Renderable(..)"),
+            Self::Measurable(_) => formatter.write_str("Measurable(..)"),
+        }
+    }
+}
+
+impl Renderable for StatusContent {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        match self {
+            Self::Text(text) => Renderable::render(text.as_ref(), console, options),
+            Self::Renderable(content) => content.render(console, options),
+            Self::Measurable(content) => content.render(console, options),
+        }
+    }
+}
+
+impl RichMeasure for StatusContent {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        match self {
+            Self::Text(text) => text.rich_measure(console, options),
+            Self::Renderable(_) => Measurement::get(console, options, None),
+            Self::Measurable(content) => content.rich_measure(console, options),
+        }
+        .with_maximum(options.max_width)
+    }
+}
 
 /// Configure a status animation and its interactive Live display.
 #[derive(Debug, Clone)]
@@ -245,11 +322,28 @@ impl Default for StatusOptions {
 }
 
 struct StatusState {
-    message: Text,
+    message: StatusContent,
     spinner: Spinner,
     animation_started: Instant,
     fallback_started: bool,
     fallback_generation: usize,
+}
+
+struct StatusStart<'a> {
+    state: &'a Mutex<StatusState>,
+    generation: usize,
+    completed: bool,
+}
+
+impl Drop for StatusStart<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = crate::sync::lock_recover(self.state);
+            if state.fallback_generation == self.generation {
+                state.fallback_started = false;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -258,16 +352,16 @@ struct StatusDisplay {
 }
 
 impl StatusDisplay {
-    fn text(&self, console: &Console) -> Text {
-        let (message, spinner, elapsed) = {
-            let state = crate::sync::lock_recover(&self.state);
-            (
-                state.message.clone(),
-                state.spinner.clone(),
-                state.animation_started.elapsed(),
-            )
-        };
-        let frame = spinner.render_at_with_style(elapsed, console.get_style("status.spinner"));
+    fn snapshot(&self) -> (StatusContent, Spinner, Duration) {
+        let state = crate::sync::lock_recover(&self.state);
+        (
+            state.message.clone(),
+            state.spinner.clone(),
+            state.animation_started.elapsed(),
+        )
+    }
+
+    fn inline_text(frame: Segment<'_>, message: &Text) -> Text {
         let mut text = Text::new("");
         text.justify = message.justify;
         text.overflow = message.overflow;
@@ -277,18 +371,139 @@ impl StatusDisplay {
         text.append_styled(&frame.text, frame.style.unwrap_or_default());
         if !message.is_empty() {
             text.append(" ");
-            text.append_text(&message);
+            text.append_text(message);
         }
         text
+    }
+
+    fn grid(
+        content: StatusContent,
+        frame: Text,
+        spinner_width: usize,
+        content_width: usize,
+        height: Option<usize>,
+    ) -> Table {
+        let measured = matches!(content, StatusContent::Measurable(_));
+        let child = StatusChild {
+            content,
+            max_width: content_width,
+            height,
+        };
+        let entry = if measured {
+            TableEntry::measurable(child)
+        } else {
+            TableEntry::renderable(child)
+        };
+        let mut table = Table::grid()
+            .padding(1, 0)
+            .with_column(Column::new("").width(spinner_width).no_wrap())
+            .with_column(Column::new(""));
+        table.add_row_cells([TableEntry::from(frame), entry]);
+        table
+    }
+}
+
+/// A status has one top-aligned content row, so a fixed-height status may pass
+/// that height to its child. General tables remove child height constraints to
+/// determine natural row heights and support other vertical alignments.
+struct StatusChild {
+    content: StatusContent,
+    max_width: usize,
+    height: Option<usize>,
+}
+
+impl Renderable for StatusChild {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+        let mut options = options.clone();
+        options.height = self.height;
+        if let Some(height) = self.height {
+            options.max_height = height;
+        }
+        self.content.render(console, &options)
+    }
+}
+
+impl RichMeasure for StatusChild {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        let mut options = options.update_width(self.max_width);
+        options.size.width = options.max_width;
+        self.content.rich_measure(console, &options)
     }
 }
 
 impl Renderable for StatusDisplay {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
-        <Text as Renderable>::render(&self.text(console), console, options)
-            .into_iter()
-            .map(Segment::into_owned)
-            .collect()
+        let height = options.height.map(|height| height.min(options.max_height));
+        if options.max_width == 0 || height == Some(0) {
+            return Vec::new();
+        }
+        let (content, spinner, elapsed) = self.snapshot();
+        let frame = spinner.render_at_with_style(elapsed, console.get_style("status.spinner"));
+        match content {
+            StatusContent::Text(message) => {
+                Renderable::render(&Self::inline_text(frame, &message), console, options)
+                    .into_iter()
+                    .map(Segment::into_owned)
+                    .collect()
+            }
+            content => {
+                let spinner_width = spinner.rich_measure(console, options).maximum;
+                let frame = Text::styled(frame.text.as_ref(), frame.style.unwrap_or_default());
+                let content_width = options
+                    .max_width
+                    .saturating_sub(spinner_width)
+                    .saturating_sub(1);
+                if content_width == 0 {
+                    return Renderable::render(&frame, console, options)
+                        .into_iter()
+                        .map(Segment::into_owned)
+                        .collect();
+                }
+                let table = Self::grid(content, frame, spinner_width, content_width, height);
+                Renderable::render(&table, console, options)
+                    .into_iter()
+                    .map(Segment::into_owned)
+                    .collect()
+            }
+        }
+    }
+}
+
+impl RichMeasure for StatusDisplay {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        if options.max_width == 0 {
+            return Measurement::zero();
+        }
+        let (content, spinner, _) = self.snapshot();
+        let spinner_width = spinner.rich_measure(console, options).maximum;
+        let frame = " ".repeat(spinner_width);
+        match content {
+            StatusContent::Text(message) => {
+                // Use the widest prefix for stable natural sizing. Spaces
+                // preserve the message's tab stops without inventing a word.
+                let text = Self::inline_text(Segment::plain(frame), &message);
+                let mut size = text.rich_measure(console, options);
+                size.minimum = size.minimum.max(spinner_width);
+                size.with_maximum(options.max_width)
+            }
+            content => {
+                let content_width = options
+                    .max_width
+                    .saturating_sub(spinner_width)
+                    .saturating_sub(1);
+                if content_width == 0 {
+                    return Measurement::exact(spinner_width);
+                }
+                Self::grid(
+                    content,
+                    Text::new(frame),
+                    spinner_width,
+                    content_width,
+                    None,
+                )
+                .rich_measure(console, options)
+            }
+        }
     }
 }
 
@@ -300,8 +515,10 @@ impl Renderable for StatusDisplay {
 /// On noninteractive consoles, each start prints the current message once; updates,
 /// refreshes, and stop do not produce additional output.
 ///
-/// Strings remain literal. Pass a [`Text`] to retain styles, links, and layout options.
-/// The status itself implements [`Renderable`] for snapshots and composition.
+/// Strings remain literal. Pass a [`Text`] to retain styles, links, and layout options,
+/// or [`StatusContent::renderable`] / [`StatusContent::measurable`] for a structured
+/// report beside the spinner. The status implements [`Renderable`] and [`RichMeasure`]
+/// for snapshots and composition. Measuring a status never renders its children.
 ///
 /// `Status` is `Send + Sync`. Message and spinner updates replace a shared snapshot
 /// without doing I/O. An automatic Live refresh displays the latest snapshot; with
@@ -315,7 +532,7 @@ pub struct Status {
 
 impl Status {
     /// Start a status with the default spinner and refresh settings.
-    pub fn new(console: &Arc<Console>, message: impl Into<Text>) -> io::Result<Self> {
+    pub fn new(console: &Arc<Console>, message: impl Into<StatusContent>) -> io::Result<Self> {
         Self::with_options(console, message, StatusOptions::default())
     }
 
@@ -325,7 +542,7 @@ impl Status {
     /// refresh interval. Startup and noninteractive output errors are returned.
     pub fn with_options(
         console: &Arc<Console>,
-        message: impl Into<Text>,
+        message: impl Into<StatusContent>,
         options: StatusOptions,
     ) -> io::Result<Self> {
         options.live_options.refresh_interval()?;
@@ -353,9 +570,14 @@ impl Status {
     }
 
     /// Update the message without forcing a refresh or resetting the animation.
-    pub fn update(&self, message: impl Into<Text>) {
+    pub fn update(&self, message: impl Into<StatusContent>) {
         let message = message.into();
-        crate::sync::lock_recover(&self.display.state).message = message;
+        let previous = {
+            let mut state = crate::sync::lock_recover(&self.display.state);
+            std::mem::replace(&mut state.message, message)
+        };
+        // A renderable's destructor may call back into this status.
+        drop(previous);
     }
 
     /// Replace the spinner and begin its animation at the first frame.
@@ -366,12 +588,15 @@ impl Status {
     }
 
     /// Change a phase's message and spinner together, without an intermediate frame.
-    pub fn update_with_spinner(&self, message: impl Into<Text>, spinner: Spinner) {
+    pub fn update_with_spinner(&self, message: impl Into<StatusContent>, spinner: Spinner) {
         let message = message.into();
-        let mut state = crate::sync::lock_recover(&self.display.state);
-        state.message = message;
-        state.spinner = spinner;
-        state.animation_started = Instant::now();
+        let previous = {
+            let mut state = crate::sync::lock_recover(&self.display.state);
+            state.spinner = spinner;
+            state.animation_started = Instant::now();
+            std::mem::replace(&mut state.message, message)
+        };
+        drop(previous);
     }
 
     /// Start the display if stopped. Repeated starts do not reset its animation.
@@ -391,14 +616,16 @@ impl Status {
             state.fallback_generation = state.fallback_generation.wrapping_add(1);
             (state.fallback_generation, state.message.clone())
         };
-        let result = self.console.try_print_text(&message);
-        if result.is_err() {
-            let mut state = crate::sync::lock_recover(&self.display.state);
-            if state.fallback_generation == generation {
-                state.fallback_started = false;
-            }
-        }
-        result
+        // A custom renderer can also unwind. Leave failed starts retriable
+        // without cancelling a newer start performed by a reentrant callback.
+        let mut startup = StatusStart {
+            state: &self.display.state,
+            generation,
+            completed: false,
+        };
+        message.print(&self.console)?;
+        startup.completed = true;
+        Ok(())
     }
 
     /// Stop this display and report any Live cleanup or output error.
@@ -443,6 +670,12 @@ impl Status {
 impl Renderable for Status {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         self.display.render(console, options)
+    }
+}
+
+impl RichMeasure for Status {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        self.display.rich_measure(console, options)
     }
 }
 

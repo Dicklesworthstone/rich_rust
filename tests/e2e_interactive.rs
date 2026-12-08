@@ -1662,10 +1662,12 @@ fn test_status_drop_safety() {
 
 mod status_runtime {
     use super::*;
+    use rich_rust::interactive::StatusContent;
+    use rich_rust::measure::RichMeasure;
     use rich_rust::renderables::Renderable;
     use std::io::Write;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Barrier, Mutex, mpsc};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex, Weak, mpsc};
     use std::thread;
     use std::time::Duration;
 
@@ -1823,6 +1825,407 @@ mod status_runtime {
     }
 
     #[test]
+    fn structured_status_reserves_spinner_width_and_preserves_multiline_styles() {
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .width(20)
+                .theme(Theme::from_style_definitions([("status.spinner", "red")], true).unwrap())
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        let status = Status::with_options(&console, "initial", options(".")).unwrap();
+        let message_style = Style::new().bold().link("https://example.test/report");
+        let mut spinner = Spinner::custom(vec![".", "界"]).speed(0.0);
+        status.update_with_spinner(
+            StatusContent::measurable(Text::styled("One\nTwo", message_style.clone())),
+            spinner.clone(),
+        );
+        let rendered = snapshot(&status, &console);
+        assert_eq!(plain(&rendered), ".  One\n   Two\n");
+        assert_eq!(rendered[0].style, Some(Style::parse("red").unwrap()));
+        for word in ["One", "Two"] {
+            assert_eq!(
+                rendered
+                    .iter()
+                    .find(|segment| segment.text == word)
+                    .unwrap()
+                    .style,
+                Some(message_style.clone())
+            );
+        }
+        assert_eq!(
+            status.rich_measure(&console, &console.options()),
+            Measurement::exact(6)
+        );
+        spinner.next_frame();
+        status.set_spinner(spinner);
+        assert_eq!(plain(&snapshot(&status, &console)), "界 One\n   Two\n");
+        assert_eq!(
+            status.rich_measure(&console, &console.options()),
+            Measurement::exact(6)
+        );
+
+        // Text retains its established inline continuation behavior, while its
+        // measurement reserves every possible frame's width.
+        status.update("alpha beta");
+        assert_eq!(
+            status.rich_measure(&console, &console.options()),
+            Measurement::new(5, 13)
+        );
+        assert_eq!(plain(&snapshot(&status, &console)), "界 alpha beta");
+        assert_eq!(sink.output(), "initial\n");
+    }
+
+    #[test]
+    fn structured_status_measures_without_rendering_and_forwards_the_viewport() {
+        struct Report {
+            renders: AtomicUsize,
+            measures: AtomicUsize,
+            options: Mutex<Vec<ConsoleOptions>>,
+        }
+        impl Renderable for Report {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                self.renders.fetch_add(1, Ordering::SeqCst);
+                self.options.lock().unwrap().push(options.clone());
+                let text = Text::styled("abcdefg\nhijklmn\nlast", console.get_style("report.body"));
+                Renderable::render(&text, console, options)
+                    .into_iter()
+                    .map(Segment::into_owned)
+                    .collect()
+            }
+        }
+        impl RichMeasure for Report {
+            fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
+                self.measures.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(options.min_width, 0);
+                assert_eq!(options.size.width, options.max_width);
+                assert!(options.height.is_none());
+                Measurement::new(3, 7).with_maximum(options.max_width)
+            }
+        }
+
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .width(30)
+                .theme(Theme::from_style_definitions([("report.body", "cyan")], true).unwrap())
+                .file(Box::new(sink))
+                .build(),
+        );
+        let report = Arc::new(Report {
+            renders: AtomicUsize::new(0),
+            measures: AtomicUsize::new(0),
+            options: Mutex::new(Vec::new()),
+        });
+        let status = Status::with_options(&console, "initial", options("界")).unwrap();
+        status.update(StatusContent::measurable(Arc::clone(&report)));
+        assert_eq!(
+            status.rich_measure(&console, &console.options()),
+            Measurement::new(6, 10)
+        );
+        assert_eq!(report.measures.load(Ordering::SeqCst), 1);
+        assert_eq!(report.renders.load(Ordering::SeqCst), 0);
+
+        let mut viewport = console.options().update_height(2);
+        viewport.max_height = 1;
+        viewport.markup = Some(false);
+        viewport.highlight = Some(false);
+        let rendered = status.render(&console, &viewport);
+        assert_eq!(plain(&rendered).lines().collect::<Vec<_>>(), ["界 abcdefg"]);
+        assert!(rendered.iter().any(|segment| segment.text == "abcdefg"
+            && segment.style == Some(Style::parse("cyan").unwrap())));
+        let observed = report.options.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (observed.min_width, observed.max_width, observed.size.width),
+            (7, 7, 7)
+        );
+        assert_eq!((observed.height, observed.max_height), (Some(1), 1));
+        assert_eq!(observed.markup, Some(false));
+        assert_eq!(observed.highlight, Some(false));
+
+        let panel = Panel::default()
+            .expand(false)
+            .padding(0)
+            .with_measurable(&status);
+        let before = report.renders.load(Ordering::SeqCst);
+        let rendered = Renderable::render(&panel, &console, &console.options());
+        assert_eq!(report.renders.load(Ordering::SeqCst), before + 1);
+        assert_eq!(
+            plain(&rendered)
+                .lines()
+                .map(rich_rust::cells::cell_len)
+                .max(),
+            Some(12)
+        );
+
+        // Passing an unmeasured child deliberately reserves the remaining width
+        // and never invokes an accidentally available measurement implementation.
+        status.update(StatusContent::renderable(Arc::clone(&report)));
+        let before_measures = report.measures.load(Ordering::SeqCst);
+        assert_eq!(
+            status.rich_measure(&console, &console.options()).maximum,
+            30
+        );
+        assert_eq!(report.measures.load(Ordering::SeqCst), before_measures);
+        let _ = status.render(&console, &viewport);
+        assert_eq!(report.options.lock().unwrap().last().unwrap().max_width, 27);
+
+        let before_renders = report.renders.load(Ordering::SeqCst);
+        for width in 0..=3 {
+            let narrow = viewport.update_width(width);
+            let rendered = status.render(&console, &narrow);
+            assert!(
+                plain(&rendered)
+                    .lines()
+                    .all(|line| rich_rust::cells::cell_len(line) <= width)
+            );
+        }
+        assert!(
+            status
+                .render(&console, &viewport.update_height(0))
+                .is_empty()
+        );
+        assert_eq!(report.renders.load(Ordering::SeqCst), before_renders);
+
+        let other = Console::builder()
+            .force_terminal(false)
+            .theme(Theme::from_style_definitions([("report.body", "yellow")], true).unwrap())
+            .build();
+        let rendered = status.render(&other, &viewport);
+        assert!(rendered.iter().any(|segment| segment.text == "abcdefg"
+            && segment.style == Some(Style::parse("yellow").unwrap())));
+    }
+
+    #[test]
+    fn structured_status_can_show_shared_dashboards_tables_and_progress() {
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .width(24)
+                .file(Box::new(Sink::default()))
+                .build(),
+        );
+        let status = Status::with_options(&console, "initial", options("+")).unwrap();
+        let dashboard = Layout::from_renderable(Text::styled("waiting", Style::new().bold()))
+            .name("body")
+            .shared();
+        status.update(StatusContent::measurable(dashboard.clone()));
+        let viewport = console.options().update_height(2);
+        assert!(plain(&status.render(&console, &viewport)).contains("waiting"));
+        dashboard
+            .update("body", Text::new("download complete"))
+            .unwrap();
+        assert!(plain(&status.render(&console, &viewport)).contains("download complete"));
+
+        let mut table = Table::grid().padding(1, 0);
+        table.add_row_cells(["files", "12"]);
+        table.add_row_cells(["bytes", "4096"]);
+        status.update(StatusContent::measurable(table));
+        assert_eq!(
+            plain(&snapshot(&status, &console)),
+            "+ files 12  \n  bytes 4096\n"
+        );
+
+        let panel = Panel::default()
+            .expand(false)
+            .padding(0)
+            .with_measurable(Text::styled("done", Style::new().bold()));
+        status.update(StatusContent::measurable(panel));
+        let rendered = snapshot(&status, &console);
+        assert_eq!(plain(&rendered).lines().count(), 3);
+        assert!(rendered.iter().any(|segment| {
+            segment.text.contains("done")
+                && segment
+                    .style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+        }));
+
+        let progress = ProgressBar::new().width(8).show_percentage(false);
+        status.update(StatusContent::renderable(progress));
+        for width in [24, 12, 6] {
+            let rendered = status.render(&console, &viewport.update_width(width));
+            assert!(!rendered.is_empty());
+            assert!(
+                plain(&rendered)
+                    .lines()
+                    .all(|line| rich_rust::cells::cell_len(line) <= width)
+            );
+        }
+        status.update_with_spinner("finished", Spinner::custom(vec!["✓"]));
+        assert_eq!(plain(&snapshot(&status, &console)), "✓ finished");
+    }
+
+    #[test]
+    fn structured_fallback_prints_once_and_recovers_from_errors_and_panics() {
+        struct Report {
+            renders: AtomicUsize,
+            panic_once: AtomicBool,
+        }
+        impl Renderable for Report {
+            fn render<'a>(
+                &'a self,
+                _console: &Console,
+                _options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                self.renders.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    !self.panic_once.swap(false, Ordering::SeqCst),
+                    "report panicked"
+                );
+                vec![Segment::plain("report\nsecond row\n")]
+            }
+        }
+
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        let report = Arc::new(Report {
+            renders: AtomicUsize::new(0),
+            panic_once: AtomicBool::new(false),
+        });
+        let status = Status::with_options(
+            &console,
+            StatusContent::renderable(Arc::clone(&report)),
+            options("A"),
+        )
+        .unwrap();
+        assert_eq!(sink.output(), "report\nsecond row\n");
+        status.start().unwrap();
+        status.refresh().unwrap();
+        assert_eq!(report.renders.load(Ordering::SeqCst), 1);
+        status.stop().unwrap();
+        sink.fail.store(true, Ordering::SeqCst);
+        assert_eq!(
+            status.start().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!status.is_started());
+        sink.fail.store(false, Ordering::SeqCst);
+        report.panic_once.store(true, Ordering::SeqCst);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| status.start())).is_err());
+        assert!(!status.is_started());
+        status.start().unwrap();
+        assert!(status.is_started());
+        assert_eq!(sink.output(), "report\nsecond row\nreport\nsecond row\n");
+        assert_eq!(report.renders.load(Ordering::SeqCst), 4);
+        status.stop().unwrap();
+    }
+
+    #[test]
+    fn content_render_measure_and_drop_callbacks_can_reenter_status() {
+        #[derive(Clone, Copy)]
+        enum Hook {
+            Render,
+            Measure,
+            Drop,
+            DropWithSpinner,
+        }
+        struct Reentrant {
+            status: Weak<Status>,
+            hook: Hook,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Reentrant {
+            fn callback(&self) {
+                let status = self.status.upgrade().unwrap();
+                status.update("reentered");
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Renderable for Reentrant {
+            fn render<'a>(
+                &'a self,
+                _console: &Console,
+                _options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                if matches!(self.hook, Hook::Render) {
+                    self.callback();
+                }
+                vec![Segment::plain("snapshot")]
+            }
+        }
+        impl RichMeasure for Reentrant {
+            fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+                if matches!(self.hook, Hook::Measure) {
+                    self.callback();
+                }
+                Measurement::exact(8)
+            }
+        }
+        impl Drop for Reentrant {
+            fn drop(&mut self) {
+                if matches!(self.hook, Hook::Drop | Hook::DropWithSpinner) {
+                    self.callback();
+                }
+            }
+        }
+
+        for hook in [
+            Hook::Render,
+            Hook::Measure,
+            Hook::Drop,
+            Hook::DropWithSpinner,
+        ] {
+            let console = Arc::new(
+                Console::builder()
+                    .force_terminal(false)
+                    .file(Box::new(Sink::default()))
+                    .build(),
+            );
+            let status = Arc::new(Status::with_options(&console, "initial", options(".")).unwrap());
+            let calls = Arc::new(AtomicUsize::new(0));
+            status.update(StatusContent::measurable(Reentrant {
+                status: Arc::downgrade(&status),
+                hook,
+                calls: Arc::clone(&calls),
+            }));
+            let worker_status = Arc::clone(&status);
+            let worker_console = Arc::clone(&console);
+            let (sender, receiver) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                match hook {
+                    Hook::Render => assert_eq!(
+                        plain(&snapshot(&worker_status, &worker_console)),
+                        ". snapshot\n"
+                    ),
+                    Hook::Measure => assert_eq!(
+                        worker_status.rich_measure(&worker_console, &worker_console.options()),
+                        Measurement::exact(10)
+                    ),
+                    Hook::Drop => worker_status.update("replacement"),
+                    Hook::DropWithSpinner => {
+                        worker_status.update_with_spinner("replacement", Spinner::custom(vec!["B"]))
+                    }
+                }
+                sender.send(()).unwrap();
+            });
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Status held its mutex during a content callback");
+            worker.join().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let expected = if matches!(hook, Hook::DropWithSpinner) {
+                "B reentered"
+            } else {
+                ". reentered"
+            };
+            assert_eq!(plain(&snapshot(&status, &console)), expected);
+        }
+    }
+
+    #[test]
     fn fallback_starts_once_per_cycle_and_retries_failed_output() {
         let sink = Sink::default();
         let console = Arc::new(
@@ -1933,6 +2336,48 @@ mod status_runtime {
         status.update_with_spinner("ready", Spinner::custom(vec!["✓"]));
         assert_eq!(plain(&snapshot(&status, &console)), "✓ ready");
         assert_eq!(sink.output(), "phase 0\n");
+    }
+
+    #[test]
+    fn concurrent_updates_can_switch_between_text_and_structured_phases() {
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        let status = Status::with_options(&console, "text phase", options("T")).unwrap();
+        let barrier = Barrier::new(3);
+        thread::scope(|scope| {
+            for structured in [false, true] {
+                let status = &status;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        let (content, frame) = if structured {
+                            (
+                                StatusContent::measurable(Text::new("row one\nrow two")),
+                                "R",
+                            )
+                        } else {
+                            (StatusContent::from("text phase"), "T")
+                        };
+                        status.update_with_spinner(content, Spinner::custom(vec![frame]));
+                    }
+                });
+            }
+            barrier.wait();
+            for _ in 0..500 {
+                let rendered = plain(&snapshot(&status, &console));
+                assert!(
+                    rendered == "T text phase" || rendered == "R row one\n  row two\n",
+                    "mixed status snapshot: {rendered:?}"
+                );
+            }
+        });
+        assert_eq!(sink.output(), "text phase\n");
     }
 
     #[test]
@@ -2101,6 +2546,27 @@ mod status_runtime {
         assert!(sink.output().contains("\x1b[?25h"));
         child.start().unwrap();
         assert!(child.is_started());
+        let dashboard = Layout::from_renderable(Text::new("structured live content"))
+            .name("body")
+            .size(2)
+            .shared();
+        child.update(StatusContent::measurable(dashboard.clone()));
+        sink.clear();
+        child.refresh().unwrap();
+        assert!(sink.output().contains("structured live content"));
+        dashboard
+            .update(
+                "body",
+                Text::styled("worker published", Style::new().bold()),
+            )
+            .unwrap();
+        sink.clear();
+        child.refresh().unwrap();
+        assert!(sink.output().contains("worker published"));
+        child.update_with_spinner("text again", Spinner::custom(vec!["✓"]));
+        sink.clear();
+        child.refresh().unwrap();
+        assert!(sink.output().contains("text again"));
         child.stop().unwrap();
     }
 }
