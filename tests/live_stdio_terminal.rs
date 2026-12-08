@@ -1479,6 +1479,36 @@ fn run_lock_order_child(scenario: &str) {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    if let Some(destination) = scenario.strip_prefix("lock_stopper_") {
+        let stderr = destination.starts_with("stderr");
+        let both = destination.ends_with("both");
+        let console = Console::builder().stderr(stderr).build().shared();
+        let live = Live::with_options(
+            console,
+            LiveOptions {
+                screen: false,
+                ..live_options(both || stderr, both || !stderr)
+            },
+        );
+        live.start(false).unwrap();
+        // A tail is delivered only when the reader and pump finish draining.
+        // Hold the destination lock on the very thread which joins the pump.
+        if stderr {
+            let lock = io::stderr().lock();
+            io::stdout().write_all(b"PTY_LOCK_BUFFERED_TAIL").unwrap();
+            live.stop().unwrap();
+            drop(lock);
+        } else {
+            let lock = io::stdout().lock();
+            io::stderr().write_all(b"PTY_LOCK_BUFFERED_TAIL").unwrap();
+            live.stop().unwrap();
+            drop(lock);
+        }
+        println!("PTY_LOCK_OPERATION_COMPLETE");
+        checkpoint("LOCK_ORDER_STOPPED", None);
+        return;
+    }
+
     fn exercise_locked_stream(
         mut stream: impl Write,
         console: Arc<Console>,
@@ -1572,7 +1602,7 @@ fn live_stdio_stop_does_not_invert_standard_stream_locks() {
     } else {
         run_pty_harness(
             "live_stdio_stop_does_not_invert_standard_stream_locks",
-            "lock_stdout_console lock_stdout_live lock_stderr_live",
+            "lock_stdout_console lock_stdout_live lock_stderr_live lock_stopper_stdout_both lock_stopper_stderr_both lock_stopper_stdout_other lock_stopper_stderr_other",
         );
     }
 }

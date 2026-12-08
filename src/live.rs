@@ -846,6 +846,11 @@ impl LiveInner {
             // A pump callback may start another Live session. Both the slot
             // and transition locks must be released before waiting for it.
             let joined = redirect.join_threads();
+            // Serialize restoration of the Console writer with other root
+            // initializations. A self-stopping pump holds its own lease until
+            // its remaining output reaches that writer.
+            let _transition = self.console.live_transition();
+            drop(redirect);
             restored.and(joined)
         } else {
             Ok(())
@@ -898,29 +903,20 @@ impl LiveInner {
             return Ok(());
         }
 
-        // Windows restores the process handle when its override guard drops.
-        // Give Console an independent handle to the original destination so
-        // the guard can drop before Console resumes using process stdio.
-        #[cfg(windows)]
+        // Even when only the *other* stream is captured, the output pump
+        // needs to write without acquiring Rust's standard-stream lock.
+        // Duplicate the destination before either process stream is changed.
         let bypass = if self.console.writes_to_stderr() {
-            lease.stderr.then(os_pipe::dup_stderr)
+            os_pipe::dup_stderr()?
         } else {
-            lease.stdout.then(os_pipe::dup_stdout)
-        }
-        .transpose()?
-        .map(|writer| Box::new(writer) as Box<dyn Write + Send>);
+            os_pipe::dup_stdout()?
+        };
 
-        let mut redirect = StdioRedirect::start(&self.console, lease)?;
+        let redirect = StdioRedirect::start(&self.console, Arc::clone(&lease))?;
 
         // The pump waits for this startup transition, so captured output
         // cannot be replayed until its bypass writer and Live hook are ready.
-        #[cfg(unix)]
-        let bypass = if self.console.writes_to_stderr() {
-            redirect.stderr_override.clone().map(OverrideWriter::boxed)
-        } else {
-            redirect.stdout_override.clone().map(OverrideWriter::boxed)
-        };
-        redirect.console_original_writer = bypass.map(|writer| self.console.swap_file(writer));
+        lease.install_writer(&self.console, Box::new(bypass));
 
         *lock_recover(&self.stdio_redirect) = Some(redirect);
         Ok(())
@@ -934,7 +930,6 @@ impl LiveInner {
         // Switching Console first could feed a concurrent pump write back
         // into the retiring capture pipe.
         let restored = redirect.restore_stdio();
-        redirect.restore_console_writer(&self.console);
 
         Some((redirect, restored))
     }
@@ -1153,39 +1148,37 @@ impl LiveInner {
     }
 }
 
-#[cfg(unix)]
-#[derive(Clone)]
-struct OverrideWriter<T> {
-    inner: Arc<Mutex<T>>,
-}
-
-#[cfg(unix)]
-impl<T: Write + Send + 'static> OverrideWriter<T> {
-    fn boxed(inner: Arc<Mutex<T>>) -> Box<dyn Write + Send> {
-        Box::new(Self { inner })
-    }
-}
-
-#[cfg(unix)]
-impl<T: Write> Write for OverrideWriter<T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        lock_recover(&*self.inner).write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        lock_recover(&*self.inner).flush()
-    }
-}
-
 static STDIO_REDIRECT_OWNED: Mutex<bool> = Mutex::new(false);
 
 /// A shared startup/session reservation, never a lock held across user code.
 struct StdioRedirectLease {
     stdout: bool,
     stderr: bool,
+    original_writer: Mutex<Option<SavedConsoleWriter>>,
+}
+
+struct SavedConsoleWriter {
+    console: Arc<Console>,
+    writer: Box<dyn Write + Send>,
 }
 
 impl StdioRedirectLease {
+    fn new(stdout: bool, stderr: bool) -> Self {
+        Self {
+            stdout,
+            stderr,
+            original_writer: Mutex::new(None),
+        }
+    }
+
+    fn install_writer(&self, console: &Arc<Console>, bypass: Box<dyn Write + Send>) {
+        let writer = console.swap_file(bypass);
+        *lock_recover(&self.original_writer) = Some(SavedConsoleWriter {
+            console: Arc::clone(console),
+            writer,
+        });
+    }
+
     fn reserve(console: &Console, options: &LiveOptions) -> io::Result<Option<Arc<Self>>> {
         if (!options.redirect_stdout && !options.redirect_stderr)
             || !console.is_interactive()
@@ -1221,13 +1214,21 @@ impl StdioRedirectLease {
             return Ok(None);
         }
         *owned = true;
-        Ok(Some(Arc::new(Self { stdout, stderr })))
+        Ok(Some(Arc::new(Self::new(stdout, stderr))))
     }
 }
 
 impl Drop for StdioRedirectLease {
     fn drop(&mut self) {
-        *lock_recover(&STDIO_REDIRECT_OWNED) = false;
+        // The session and its pump share this lease. Even a pump that stops
+        // itself keeps its independent destination until its tails finish.
+        // Restore the ordinary writer before admitting another capture.
+        if let Some(saved) = lock_recover(&self.original_writer).take() {
+            let _ = saved.console.swap_file(saved.writer);
+        }
+        if self.stdout || self.stderr {
+            *lock_recover(&STDIO_REDIRECT_OWNED) = false;
+        }
     }
 }
 
@@ -1293,12 +1294,11 @@ impl ReaderThread {
 
 struct StdioRedirect {
     stop: Arc<AtomicBool>,
-    stdout_override: Option<Arc<Mutex<StdoutOverride>>>,
-    stderr_override: Option<Arc<Mutex<StderrOverride>>>,
+    stdout_override: Option<StdoutOverride>,
+    stderr_override: Option<StderrOverride>,
     stdout_reader: Option<ReaderThread>,
     stderr_reader: Option<ReaderThread>,
     pump: Option<JoinHandle<io::Result<()>>>,
-    console_original_writer: Option<Box<dyn Write + Send>>,
     // Release only after overrides, writers and joined workers are finished.
     // Startup also retains a clone until terminal rollback has completed.
     _lease: Option<Arc<StdioRedirectLease>>,
@@ -1318,7 +1318,6 @@ impl StdioRedirect {
             stdout_reader: None,
             stderr_reader: None,
             pump: None,
-            console_original_writer: None,
             _lease: Some(Arc::clone(&lease)),
         };
         let (tx, rx) = std::sync::mpsc::channel::<(StdioStream, Vec<u8>)>();
@@ -1346,12 +1345,10 @@ impl StdioRedirect {
                 })
                 .transpose()?;
             if let Some(writer) = stdout_writer {
-                redirect.stdout_override =
-                    Some(Arc::new(Mutex::new(StdoutOverride::from_io(writer)?)));
+                redirect.stdout_override = Some(StdoutOverride::from_io(writer)?);
             }
             if let Some(writer) = stderr_writer {
-                redirect.stderr_override =
-                    Some(Arc::new(Mutex::new(StderrOverride::from_io(writer)?)));
+                redirect.stderr_override = Some(StderrOverride::from_io(writer)?);
             }
             let pump_console = Arc::clone(console);
             redirect.pump = Some(thread::Builder::new().spawn(move || {
@@ -1552,23 +1549,17 @@ impl StdioRedirect {
         }
     }
 
-    fn restore_console_writer(&mut self, console: &Console) {
-        if let Some(original) = self.console_original_writer.take() {
-            let _ = console.swap_file(original);
-        }
-    }
-
     fn restore_stdio(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         let restored = {
             let stderr = self
                 .stderr_override
-                .as_ref()
-                .map_or(Ok(()), |guard| lock_recover(guard).restore());
+                .as_mut()
+                .map_or(Ok(()), StderrOverride::restore);
             let stdout = self
                 .stdout_override
-                .as_ref()
-                .map_or(Ok(()), |guard| lock_recover(guard).restore());
+                .as_mut()
+                .map_or(Ok(()), StdoutOverride::restore);
             // Attempt both streams even when the first restoration fails.
             stderr.and(stdout)
         };
@@ -2914,10 +2905,7 @@ mod tests {
             {
                 let _transition = console.live_transition();
                 live.inner
-                    .maybe_start_stdio_redirect(Some(Arc::new(StdioRedirectLease {
-                        stdout: true,
-                        stderr: true,
-                    })))
+                    .maybe_start_stdio_redirect(Some(Arc::new(StdioRedirectLease::new(true, true))))
                     .unwrap();
             }
             let mut out = os_pipe::dup_stdout().unwrap();
@@ -2943,8 +2931,8 @@ mod tests {
             redirect.restore_stdio().unwrap();
             let restored = (io::stdout().as_raw_handle(), io::stderr().as_raw_handle());
             console.print_plain("windows bypass marker");
-            redirect.restore_console_writer(&console);
             redirect.join_threads().unwrap();
+            drop(redirect);
             assert_eq!(restored, (stdout, stderr));
             // Keeping duplicate writers open cannot extend shutdown.
             assert!(out.write_all(b"late").is_err());
@@ -3466,7 +3454,6 @@ mod tests {
                     cancellation: None,
                 }),
                 pump: Some(handle_rx.recv().unwrap()),
-                console_original_writer: None,
                 _lease: None,
             };
 
@@ -3503,7 +3490,8 @@ mod tests {
         );
         live.start(false).unwrap();
         original_output.clear();
-        let original_writer = console.swap_file(Box::new(retiring_output.clone()));
+        let lease = Arc::new(StdioRedirectLease::new(false, false));
+        lease.install_writer(&console, Box::new(retiring_output.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let pump_stop = Arc::clone(&stop);
         let pump_console = Arc::clone(&console);
@@ -3530,8 +3518,7 @@ mod tests {
             stdout_reader: None,
             stderr_reader: None,
             pump: Some(pump),
-            console_original_writer: Some(original_writer),
-            _lease: None,
+            _lease: Some(lease),
         });
 
         let stopping = live.clone();
@@ -3548,7 +3535,9 @@ mod tests {
         assert_eq!(error.to_string(), "captured delivery");
         assert!(retiring_output.text().contains("\x1b[?25h"));
         assert!(retiring_output.text().contains("\x1b[?1049l"));
-        assert_eq!(original_output.text(), "queued after stop\n");
+        assert!(retiring_output.text().ends_with("queued after stop\n"));
+        console.print_plain("restored after drain");
+        assert_eq!(original_output.text(), "restored after drain\n");
         assert!(console.live_driver().is_none());
         assert!(lock_recover(&live.inner.stdio_redirect).is_none());
         assert!(!live.inner.started.load(Ordering::SeqCst));
@@ -3592,7 +3581,6 @@ mod tests {
             stdout_reader: None,
             stderr_reader: None,
             pump: Some(pump),
-            console_original_writer: None,
             _lease: None,
         });
 
@@ -3651,11 +3639,15 @@ mod tests {
         root.start(false).unwrap();
         let (restoring_tx, restoring_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-        let saved_writer = console.swap_file(Box::new(RestoreBarrierWriter {
-            buffer: redirected,
-            restoring: restoring_tx,
-            resume: resume_rx,
-        }));
+        let lease = Arc::new(StdioRedirectLease::new(false, false));
+        lease.install_writer(
+            &console,
+            Box::new(RestoreBarrierWriter {
+                buffer: redirected,
+                restoring: restoring_tx,
+                resume: resume_rx,
+            }),
+        );
         *lock_recover(&root.inner.stdio_redirect) = Some(StdioRedirect {
             stop: Arc::new(AtomicBool::new(false)),
             stdout_override: None,
@@ -3663,8 +3655,7 @@ mod tests {
             stdout_reader: None,
             stderr_reader: None,
             pump: None,
-            console_original_writer: Some(saved_writer),
-            _lease: None,
+            _lease: Some(lease),
         });
 
         // Pause cleanup while it drops the replaced writer, after retiring
@@ -3688,7 +3679,8 @@ mod tests {
         let starter = thread::spawn(move || {
             attempt_tx.send(()).unwrap();
             starting.start(false).unwrap();
-            let saved_writer = starting.inner.console.swap_file(Box::new(new_writer));
+            let lease = Arc::new(StdioRedirectLease::new(false, false));
+            lease.install_writer(&starting.inner.console, Box::new(new_writer));
             *lock_recover(&starting.inner.stdio_redirect) = Some(StdioRedirect {
                 stop: Arc::new(AtomicBool::new(false)),
                 stdout_override: None,
@@ -3696,8 +3688,7 @@ mod tests {
                 stdout_reader: None,
                 stderr_reader: None,
                 pump: None,
-                console_original_writer: Some(saved_writer),
-                _lease: None,
+                _lease: Some(lease),
             });
             start_tx.send(()).unwrap();
         });

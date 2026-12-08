@@ -12,7 +12,7 @@ pub(super) use unix::{StderrOverride, StdoutOverride};
 #[cfg(unix)]
 mod unix {
     use std::fs::File;
-    use std::io::{self, IoSlice, Write};
+    use std::io::{self, Write};
     use std::os::fd::{AsFd, BorrowedFd};
 
     use os_pipe::PipeWriter;
@@ -21,7 +21,6 @@ mod unix {
     pub(crate) type StdoutOverride = OutputOverride<true>;
     pub(crate) type StderrOverride = OutputOverride<false>;
 
-    /// Writes bypass the capture pipe and reach the saved original stream.
     /// Live's process-wide lease prevents overlapping installations.
     pub(crate) struct OutputOverride<const STDOUT: bool> {
         original: File,
@@ -99,20 +98,6 @@ mod unix {
             fcntl_setfd(stream, self.original_flags)?;
             self.restored = true;
             Ok(())
-        }
-    }
-
-    impl<const STDOUT: bool> Write for OutputOverride<STDOUT> {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.original.write(buf)
-        }
-
-        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-            self.original.write_vectored(bufs)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.original.flush()
         }
     }
 
