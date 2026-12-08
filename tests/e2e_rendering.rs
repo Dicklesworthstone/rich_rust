@@ -66,6 +66,255 @@ fn has_bold_ansi(output: &str) -> bool {
     })
 }
 
+mod owned_debug_values {
+    use super::*;
+    use rich_rust::measure::RichMeasure;
+    use std::fmt::{self, Debug};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Report {
+        label: String,
+        values: Vec<usize>,
+    }
+
+    fn report() -> Report {
+        Report {
+            label: "界abcdef".into(),
+            values: vec![10, 20, 30, 40],
+        }
+    }
+
+    fn console() -> Console {
+        Console::builder()
+            .width(100)
+            .force_terminal(false)
+            .highlight(false)
+            .record(true)
+            .file(Box::new(std::io::sink()))
+            .build()
+    }
+
+    fn configured<'a, T: Debug + ?Sized, S: std::borrow::Borrow<T>>(
+        pretty: Pretty<'a, T, S>,
+    ) -> Pretty<'a, T, S> {
+        pretty
+            .max_depth(2)
+            .max_length(2)
+            .max_string(3)
+            .style(Style::new().bold().link("https://example.test/report"))
+    }
+
+    #[test]
+    fn owned_and_shared_pretty_keep_borrowed_layout_measurement_and_styles() {
+        let console = console();
+        let value = report();
+        // Report deliberately has no Clone implementation. Ownership does not
+        // require a cloned value or a preformatted String.
+        for compact in [None, Some(false), Some(true)] {
+            let mut borrowed = configured(Pretty::new(&value));
+            let mut owned = configured(Pretty::owned(report()));
+            let mut shared = configured(Pretty::shared(Arc::new(report())));
+            if let Some(compact) = compact {
+                borrowed = borrowed.compact(compact);
+                owned = owned.compact(compact);
+                shared = shared.compact(compact);
+            }
+            for width in [0, 1, 9, 24, 100] {
+                for height in [None, Some(0), Some(1), Some(4)] {
+                    let mut options = console.options().update_width(width);
+                    options.height = height;
+                    let expected = borrowed.render(&console, &options);
+                    assert_eq!(owned.render(&console, &options), expected);
+                    assert_eq!(shared.render(&console, &options), expected);
+                    let measured = borrowed.rich_measure(&console, &options);
+                    assert_eq!(owned.rich_measure(&console, &options), measured);
+                    assert_eq!(shared.rich_measure(&console, &options), measured);
+                }
+            }
+        }
+        let text = console.export_renderable_text(&Pretty::owned(vec![1, 2, 3]).max_length(2));
+        assert_eq!(text, "[1, 2, ... +1]");
+    }
+
+    #[test]
+    fn owned_and_shared_inspect_keep_the_original_type_and_field_options() {
+        let console = console();
+        let value = report();
+        for show_fields in [false, true] {
+            let borrowed = Inspect::new(&value)
+                .show_fields(show_fields)
+                .expand_fields(true)
+                .max_length(2)
+                .max_string(3);
+            let owned = Inspect::owned(report())
+                .show_fields(show_fields)
+                .expand_fields(true)
+                .max_length(2)
+                .max_string(3);
+            let shared = Inspect::shared(Arc::new(report()))
+                .show_fields(show_fields)
+                .expand_fields(true)
+                .max_length(2)
+                .max_string(3);
+            for width in [0, 1, 16, 100] {
+                for height in [None, Some(0), Some(1), Some(5)] {
+                    let mut options = console.options().update_width(width);
+                    options.height = height;
+                    let expected = borrowed.render(&console, &options);
+                    assert_eq!(owned.render(&console, &options), expected);
+                    assert_eq!(shared.render(&console, &options), expected);
+                }
+            }
+            let text = console.export_renderable_text(&owned);
+            assert!(text.contains(std::any::type_name::<Report>()));
+            assert!(!text.contains("DebugValue"));
+            assert!(!text.contains("alloc::sync::Arc"));
+        }
+        // The fixture's fields are real runtime data, not static leaked values.
+        assert_eq!(value.label, "界abcdef");
+        assert_eq!(value.values.len(), 4);
+    }
+
+    struct Gauge {
+        value: AtomicUsize,
+        formats: AtomicUsize,
+    }
+
+    #[test]
+    fn borrowed_values_keep_thread_safety_without_requiring_owned_send() {
+        // MutexGuard is Sync but deliberately not Send. A borrowed display can
+        // still cross a scoped thread without transferring ownership of it.
+        let value = std::sync::Mutex::new(vec![1, 2, 3]);
+        let guard = value.lock().unwrap();
+        let pretty = Pretty::new(&guard).compact(true);
+        let inspector = Inspect::new(&guard).show_type(false).show_fields(false);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let console = console();
+                    assert_eq!(console.export_renderable_text(&pretty), "[1, 2, 3]");
+                    assert_eq!(console.export_renderable_text(&inspector), "[1, 2, 3]");
+                })
+                .join()
+                .unwrap();
+        });
+
+        // Owned data needs Send, not Sync, to move to a different renderer.
+        let pretty = Pretty::owned(std::cell::Cell::new(7));
+        let inspector = Inspect::owned(std::cell::Cell::new(8)).show_type(false);
+        std::thread::spawn(move || {
+            let console = console();
+            assert_eq!(console.export_renderable_text(&pretty), "Cell { value: 7 }");
+            assert!(console.export_renderable_text(&inspector).contains('8'));
+        })
+        .join()
+        .unwrap();
+    }
+
+    impl Debug for Gauge {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.formats.fetch_add(1, Ordering::SeqCst);
+            formatter
+                .debug_struct("Gauge")
+                .field("value", &self.value.load(Ordering::SeqCst))
+                .finish()
+        }
+    }
+
+    #[test]
+    fn shared_pretty_and_inspect_read_current_data_and_support_unsized_values() {
+        let console = console();
+        let value = Arc::new(Gauge {
+            value: AtomicUsize::new(7),
+            formats: AtomicUsize::new(0),
+        });
+        let pretty = Pretty::shared(value.clone());
+        let inspector = Inspect::shared(value.clone()).show_type(false);
+        assert_eq!(value.formats.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            console.export_renderable_text(&pretty),
+            "Gauge { value: 7 }"
+        );
+        assert_eq!(value.formats.load(Ordering::SeqCst), 1);
+        value.value.store(1234, Ordering::SeqCst);
+        assert_eq!(
+            console.export_renderable_text(&pretty),
+            "Gauge { value: 1234 }"
+        );
+        let inspection = console.export_renderable_text(&inspector);
+        assert!(inspection.contains("value"));
+        assert!(inspection.contains("1234"));
+        assert_eq!(value.formats.load(Ordering::SeqCst), 3);
+
+        let slice: Arc<[u8]> = Arc::from([1_u8, 2, 3]);
+        assert_eq!(
+            console.export_renderable_text(&Pretty::shared(slice.clone())),
+            "[1, 2, 3]"
+        );
+        let inspection = console.export_renderable_text(&Inspect::shared(slice).show_fields(false));
+        assert!(inspection.starts_with("Type: [u8]\n"));
+        let erased: Arc<dyn Debug + Send + Sync> = value;
+        assert_eq!(
+            console.export_renderable_text(&Pretty::shared(erased)),
+            "Gauge { value: 1234 }"
+        );
+    }
+
+    #[test]
+    fn owned_debug_values_survive_in_tables_shared_layouts_and_live() {
+        let console = console().shared();
+        let mut table = Table::grid();
+        table.add_row_cells([TableEntry::measurable(Pretty::owned(vec![1, 2, 3]))]);
+        let measured = Panel::default().expand(false).with_measurable(table);
+        assert!(
+            console
+                .export_renderable_text(&measured)
+                .contains("[1, 2, 3]")
+        );
+
+        let layout = Layout::new().name("report").shared();
+        layout
+            .update("report", Inspect::owned(report()).show_type(false))
+            .unwrap();
+        let shown = console.export_renderable_text(&layout);
+        assert!(shown.contains("label"));
+        assert!(shown.contains("界abcdef"));
+
+        struct LifetimeProbe(Arc<AtomicUsize>);
+        impl Debug for LifetimeProbe {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("owned report")
+            }
+        }
+        impl Drop for LifetimeProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .renderable(Pretty::owned(LifetimeProbe(drops.clone())));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        live.start(true).unwrap();
+        assert_eq!(console.export_recorded_text(false, false), "");
+        live.stop().unwrap();
+        assert_eq!(console.export_recorded_text(false, false), "owned report");
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(live);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+}
+
 // =============================================================================
 // Scenario 1: Basic Markup Rendering
 // =============================================================================

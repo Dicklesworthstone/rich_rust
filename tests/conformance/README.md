@@ -201,6 +201,14 @@ Debug presentation API: depth and entry elision, decoded string scalar counts,
 escape preservation, unchanged custom output, measurement, and per-field Inspect
 behavior. They are separate from Python output conformance.
 
+The `owned_debug_values` public regressions in `tests/e2e_rendering.rs` compare
+borrowed, owned and Arc-backed Pretty/Inspect values across compact/expanded
+layouts, viewport limits, styles, links and presentation limits. They check
+Pretty measurement, unchanged Inspect type names, lazy reads of mutable shared
+data, unsized slices/trait objects, and non-Clone values retained by tables,
+SharedLayout and Live. These specify Rust ownership and composition behavior;
+the Python fixtures remain unchanged.
+
 JSON measurement regressions in `tests/e2e_json_formatting.rs` cover exact
 formatted-word and natural-line widths, Unicode and ASCII escaping, sorted key
 punctuation, custom indentation, extreme tab stops, explicit-height independence,

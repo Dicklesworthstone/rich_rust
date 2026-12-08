@@ -391,6 +391,14 @@ each value independently. Inline regressions cover nesting, maps, tuple commas,
 expanded layout, styles/links, malformed values, and a small-stack deep input.
 These limits do not bound execution or allocation inside a user's Debug formatter.
 
+Pretty and Inspect can borrow a value with `new`, retain it with `owned`, or
+share it with `shared(Arc<T>)`. Owned values require no Clone implementation;
+shared values support unsized slices and Debug trait objects. Formatting stays
+lazy, so shared interior-mutable values reflect their current data. Inspect
+retains the underlying type name. Public regressions compare all ownership forms
+across widths, heights, styles and limits, check Pretty measurement, and retain
+non-Clone values inside measured tables, SharedLayout and Live displays.
+
 The pager waits for the child to exit, accepts a successful early quit, and
 replays the original text through the console after a failed exit. Its fallback
 preserves line endings and reports writer errors. Both raw and captured-document

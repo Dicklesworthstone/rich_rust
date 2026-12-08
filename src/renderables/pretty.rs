@@ -13,9 +13,11 @@
 //!   this depends on the `Debug` implementation.
 
 use std::any;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::cells::{cell_len, cell_len_uncached, chop_cells, get_character_cell_size};
 use crate::console::{Console, ConsoleOptions};
@@ -52,20 +54,49 @@ impl Default for PrettyOptions {
 ///
 /// This "pretty printer" is intended for terminal UIs and is based on `Debug`
 /// output (no general-purpose runtime reflection).
-#[derive(Debug)]
-pub struct Pretty<'a, T: Debug + ?Sized> {
-    value: &'a T,
+pub struct Pretty<'a, T: Debug + ?Sized, Storage: Borrow<T> = &'a T> {
+    value: Storage,
     options: PrettyOptions,
     adaptive: bool,
     style: Option<Style>,
     highlight: Option<bool>,
     limits: DebugLimits,
+    value_type: PhantomData<fn() -> &'a T>,
+}
+
+impl<T: Debug + ?Sized, Storage: Borrow<T>> Debug for Pretty<'_, T, Storage> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Pretty")
+            .field("value", &self.value())
+            .field("options", &self.options)
+            .field("adaptive", &self.adaptive)
+            .field("style", &self.style)
+            .field("highlight", &self.highlight)
+            .field("limits", &self.limits)
+            .finish()
+    }
 }
 
 impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
     /// Create a new [`Pretty`] wrapper.
     #[must_use]
     pub fn new(value: &'a T) -> Self {
+        Self::with_value(value)
+    }
+
+    /// Keep shared data alive while formatting its current Debug representation.
+    ///
+    /// This also accepts unsized data such as `Arc<[T]>` or an erased Debug
+    /// value. The underlying value's type name and formatting remain unchanged.
+    #[must_use]
+    pub fn shared(value: Arc<T>) -> Pretty<'a, T, Arc<T>> {
+        Pretty::with_value(value)
+    }
+}
+
+impl<T: Debug + ?Sized, Storage: Borrow<T>> Pretty<'_, T, Storage> {
+    fn with_value(value: Storage) -> Self {
         Self {
             value,
             options: PrettyOptions::default(),
@@ -73,7 +104,12 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
             style: None,
             highlight: None,
             limits: DebugLimits::default(),
+            value_type: PhantomData,
         }
+    }
+
+    fn value(&self) -> &T {
+        self.value.borrow()
     }
 
     /// Override the wrapping width.
@@ -159,9 +195,9 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
 
     fn format_value(&self) -> String {
         if self.options.compact || self.adaptive {
-            format!("{:?}", self.value)
+            format!("{:?}", self.value())
         } else {
-            format!("{:#?}", self.value)
+            format!("{:#?}", self.value())
         }
     }
 
@@ -175,7 +211,18 @@ impl<'a, T: Debug + ?Sized> Pretty<'a, T> {
     }
 }
 
-impl<T: Debug + ?Sized> Renderable for Pretty<'_, T> {
+impl<'a, T: Debug + 'a> Pretty<'a, T> {
+    /// Own a value for use in Live, table cells, layouts, and other containers.
+    ///
+    /// No Clone implementation is required. Debug is evaluated at measurement
+    /// and rendering time rather than eagerly converted to a String.
+    #[must_use]
+    pub fn owned(value: T) -> Pretty<'a, T, Box<T>> {
+        Pretty::with_value(Box::new(value))
+    }
+}
+
+impl<T: Debug + ?Sized, Storage: Borrow<T>> Renderable for Pretty<'_, T, Storage> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = self.width(options);
         let height = options
@@ -189,7 +236,7 @@ impl<T: Debug + ?Sized> Renderable for Pretty<'_, T> {
     }
 }
 
-impl<T: Debug + ?Sized> Pretty<'_, T> {
+impl<T: Debug + ?Sized, Storage: Borrow<T>> Pretty<'_, T, Storage> {
     fn render_repr(
         &self,
         repr: &str,
@@ -232,7 +279,7 @@ impl<T: Debug + ?Sized> Pretty<'_, T> {
     }
 }
 
-impl<T: Debug + ?Sized> RichMeasure for Pretty<'_, T> {
+impl<T: Debug + ?Sized, Storage: Borrow<T>> RichMeasure for Pretty<'_, T, Storage> {
     fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
         let width = self.width(options);
         if width == 0 {
@@ -285,24 +332,54 @@ impl Default for InspectOptions {
 /// of runtime reflection. Field extraction follows a documented heuristic over
 /// the value's `Debug` output; types with custom `Debug` impls may not expose
 /// field structure.
-#[derive(Debug)]
-pub struct Inspect<'a, T: Debug + ?Sized> {
-    value: &'a T,
+pub struct Inspect<'a, T: Debug + ?Sized, Storage: Borrow<T> = &'a T> {
+    value: Storage,
     options: InspectOptions,
     expand_fields: bool,
     limits: DebugLimits,
+    value_type: PhantomData<fn() -> &'a T>,
+}
+
+impl<T: Debug + ?Sized, Storage: Borrow<T>> Debug for Inspect<'_, T, Storage> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Inspect")
+            .field("value", &self.value())
+            .field("options", &self.options)
+            .field("expand_fields", &self.expand_fields)
+            .field("limits", &self.limits)
+            .finish()
+    }
 }
 
 impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
     /// Create a new inspector.
     #[must_use]
     pub fn new(value: &'a T) -> Self {
+        Self::with_value(value)
+    }
+
+    /// Inspect shared data without adding `Arc` to the displayed type name.
+    /// Field extraction and formatting use the current underlying value.
+    #[must_use]
+    pub fn shared(value: Arc<T>) -> Inspect<'a, T, Arc<T>> {
+        Inspect::with_value(value)
+    }
+}
+
+impl<T: Debug + ?Sized, Storage: Borrow<T>> Inspect<'_, T, Storage> {
+    fn with_value(value: Storage) -> Self {
         Self {
             value,
             options: InspectOptions::default(),
             expand_fields: false,
             limits: DebugLimits::default(),
+            value_type: PhantomData,
         }
+    }
+
+    fn value(&self) -> &T {
+        self.value.borrow()
     }
 
     /// Override the rendering width.
@@ -362,7 +439,16 @@ impl<'a, T: Debug + ?Sized> Inspect<'a, T> {
     }
 }
 
-impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
+impl<'a, T: Debug + 'a> Inspect<'a, T> {
+    /// Own a value so its inspection can be stored in a Live display or layout.
+    /// The value is formatted lazily and does not need to implement Clone.
+    #[must_use]
+    pub fn owned(value: T) -> Inspect<'a, T, Box<T>> {
+        Inspect::with_value(Box::new(value))
+    }
+}
+
+impl<T: Debug + ?Sized, Storage: Borrow<T>> Renderable for Inspect<'_, T, Storage> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = self
             .options
@@ -380,7 +466,7 @@ impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
         let mut remaining = height;
 
         if self.options.show_type {
-            let type_name = any::type_name_of_val(self.value);
+            let type_name = any::type_name_of_val(self.value());
             let header = Text::assemble(&[
                 ("Type: ", Some(Style::new().bold())),
                 (type_name, Some(console.get_style("inspect.class"))),
@@ -406,7 +492,7 @@ impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
             child_options.max_height = remaining;
         }
 
-        let repr = format!("{:?}", self.value);
+        let repr = format!("{:?}", self.value());
         if self.options.show_fields
             && let Some(fields) = struct_fields(&repr, self.expand_fields)
         {
@@ -433,7 +519,7 @@ impl<T: Debug + ?Sized> Renderable for Inspect<'_, T> {
             return truncate_inspect_height(output, height);
         }
 
-        let mut pretty = Pretty::new(self.value);
+        let mut pretty = Pretty::new(self.value());
         pretty.limits = self.limits;
         output.extend(pretty.render_repr(&repr, console, &child_options));
         truncate_inspect_height(output, height)

@@ -1623,6 +1623,15 @@ Debug once and does not invoke the highlighter. `Inspect` wraps its literal type
 name, uses the active console for field tables, and shares any explicit height
 limit between the header and body. Empty allocations do not format the value.
 
+Use `Pretty::owned(value)` or `Inspect::owned(value)` when the display must keep
+its data, such as a table cell, `SharedLayout`, or `Live` renderable. Values do
+not need `Clone`, and formatting remains lazy. `Pretty::shared(arc)` and
+`Inspect::shared(arc)` retain an `Arc<T>` and read its current Debug output on
+each render; shared slices and `dyn Debug` values are supported too. Inspection
+shows the underlying value's type, without adding an `Arc` or storage wrapper
+to the type name. All three ownership forms use the same layout, styles, limits,
+and Pretty measurement behavior.
+
 For large diagnostics, opt into presentation limits:
 
 ```rust

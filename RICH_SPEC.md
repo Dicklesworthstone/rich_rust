@@ -3069,6 +3069,15 @@ Inspect applies limits independently to extracted field values, retaining all
 rows; its fallback applies them to the whole value. These options do not limit
 the execution or memory usage of the user's Debug implementation.
 
+`Pretty::new` and `Inspect::new` borrow their input. Their `owned` constructors
+retain a value without requiring Clone; `shared` retains an `Arc<T>`, including
+unsized slices and Debug trait objects. All forms delegate Debug formatting to
+the underlying value at measurement/render time, preserving alternate Debug
+formatting, presentation options and Inspect's original type name. Ownership
+enables stored compositions such as table entries, SharedLayout and Live without
+leaking values or eagerly reducing them to strings. Shared values may use their
+own interior mutability to publish new data between renders.
+
 Syntax source-range styles use one-based physical line numbers and zero-based
 Unicode character columns after dedenting and expanding tabs, before wrapping
 or cropping. `stylize_range` overlays existing styles; `stylize_range_before`
