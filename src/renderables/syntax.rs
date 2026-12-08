@@ -63,6 +63,8 @@
 //!
 //! Call [`Syntax::available_themes()`] to list all built-in themes. Common themes include:
 //! - `python-rich-default` (default compatibility mode)
+//! - `monokai` (alias for the default compatibility palette)
+//! - `Dracula`, `Nord`, and `Catppuccin Mocha` from the supplementary pack
 //! - `base16-ocean.light`
 //! - `InspiredGitHub`
 //! - `Solarized (dark)`
@@ -106,10 +108,12 @@ use syntect::highlighting::{
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet, SyntaxSetBuilder};
 use syntect::util::LinesWithEndings;
+use two_face::theme::EmbeddedLazyThemeSet;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 static EXTRA_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+static EXTRA_THEME_SET: LazyLock<EmbeddedLazyThemeSet> = LazyLock::new(two_face::theme::extra);
 
 const PYTHON_RICH_THEME: &str = "python-rich-default";
 const PYTHON_RICH_FALLBACK_THEME: &str = "base16-ocean.dark";
@@ -803,11 +807,16 @@ impl Syntax {
         self
     }
 
-    /// Get the list of available themes.
+    /// List the bundled theme names, including the lazily loaded supplementary themes.
     #[must_use]
     pub fn available_themes() -> Vec<String> {
         let mut themes: Vec<String> = THEME_SET.themes.keys().cloned().collect();
-        themes.extend([PYTHON_RICH_THEME, "ansi_dark", "ansi_light"].map(str::to_string));
+        themes.extend(
+            EmbeddedLazyThemeSet::theme_names()
+                .iter()
+                .map(|name| name.as_name().to_owned()),
+        );
+        themes.extend([PYTHON_RICH_THEME, "monokai", "ansi_dark", "ansi_light"].map(str::to_string));
         themes.sort();
         themes.dedup();
         themes
@@ -866,10 +875,15 @@ impl Syntax {
         // The compatibility palettes read lexical scopes directly. A backing
         // Syntect theme keeps their lexer initialization shared.
         let name = match self.theme_name.as_str() {
-            PYTHON_RICH_THEME | "ansi_dark" | "ansi_light" => PYTHON_RICH_FALLBACK_THEME,
+            PYTHON_RICH_THEME | "monokai" | "ansi_dark" | "ansi_light" => PYTHON_RICH_FALLBACK_THEME,
             name => name,
         };
-        THEME_SET.themes.get(name)
+        THEME_SET.themes.get(name).or_else(|| {
+            EmbeddedLazyThemeSet::theme_names()
+                .iter()
+                .find(|theme| theme.as_name() == name)
+                .map(|&theme| EXTRA_THEME_SET.get(theme))
+        })
     }
 
     /// Render the syntax-highlighted code to segments.
@@ -1359,13 +1373,16 @@ impl Syntax {
     }
 
     fn base_style(&self, theme: &Theme, use_python_rich_theme: bool) -> Style {
-        if self.ansi_theme().is_some() {
-            self.background_color
-                .as_ref()
-                .map_or_else(Style::new, |color| Style::new().bgcolor(color.clone()))
+        let background = if self.ansi_theme().is_some() {
+            self.background_color.clone()
+        } else if self.uses_indexed_theme() {
+            self.background_color.clone().or_else(|| {
+                theme.settings.background.and_then(embedded_terminal_color)
+            })
         } else {
-            Style::new().bgcolor(self.theme_background(theme, use_python_rich_theme))
-        }
+            Some(self.theme_background(theme, use_python_rich_theme))
+        };
+        background.map_or_else(Style::new, |color| Style::new().bgcolor(color))
     }
 
     fn theme_background(&self, theme: &Theme, use_python_rich_theme: bool) -> Color {
@@ -1414,6 +1431,7 @@ impl Syntax {
             ScopeSyntaxHighlighter::new(syntax, theme, scope_background, keep_newlines)
         });
         let mut rust_state = RustLexState::Normal;
+        let indexed_colors = self.uses_indexed_theme();
         move |line, mut output| {
             if let Some(highlighter) = &mut scope_highlighter {
                 highlighter.highlight_line(line, ps, output);
@@ -1436,7 +1454,7 @@ impl Syntax {
                         } else {
                             token.strip_suffix('\n').unwrap_or(token)
                         };
-                        output.append(text, || self.syntect_style_to_rich(style, theme));
+                        output.append(text, || self.syntect_style_to_rich(style, theme, indexed_colors));
                     }
                 };
                 // Consume all scope changes, including ones after the crop.
@@ -1456,15 +1474,28 @@ impl Syntax {
     }
 
     /// Convert syntect style to rich Style.
-    fn syntect_style_to_rich(&self, style: syntect::highlighting::Style, theme: &Theme) -> Style {
-        let fg = Color::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-
-        let bg = if let Some(ref override_bg) = self.background_color {
-            override_bg.clone()
+    fn syntect_style_to_rich(
+        &self,
+        style: syntect::highlighting::Style,
+        theme: &Theme,
+        indexed_colors: bool,
+    ) -> Style {
+        let foreground = if indexed_colors {
+            embedded_terminal_color(style.foreground)
         } else {
+            Some(Color::from_rgb(
+                style.foreground.r,
+                style.foreground.g,
+                style.foreground.b,
+            ))
+        };
+        let background = self.background_color.clone().or_else(|| {
             let token = style.background;
+            if indexed_colors {
+                return embedded_terminal_color(token);
+            }
             let rgb = ColorTriplet::new(token.r, token.g, token.b);
-            if token.a == 255 {
+            Some(if token.a == 255 {
                 Color::from_triplet(rgb)
             } else {
                 // TextMate scopes can use translucent fills for diagnostics
@@ -1478,10 +1509,12 @@ impl Syntax {
                     rgb,
                     f64::from(token.a) / 255.0,
                 ))
-            }
-        };
-
-        let mut rich_style = Style::new().color(fg).bgcolor(bg);
+            })
+        });
+        let mut rich_style = foreground.map_or_else(Style::new, |color| Style::new().color(color));
+        if let Some(color) = background {
+            rich_style = rich_style.bgcolor(color);
+        }
 
         // Apply font style modifiers
         if style
@@ -1507,7 +1540,11 @@ impl Syntax {
     }
 
     fn uses_python_rich_theme(&self) -> bool {
-        self.theme_name == PYTHON_RICH_THEME && self.custom_theme().is_none()
+        matches!(self.theme_name.as_str(), PYTHON_RICH_THEME | "monokai") && self.custom_theme().is_none()
+    }
+
+    fn uses_indexed_theme(&self) -> bool {
+        matches!(self.theme_name.as_str(), "ansi" | "base16" | "base16-256") && self.custom_theme().is_none()
     }
 
     fn custom_theme(&self) -> Option<&Theme> {
@@ -1872,6 +1909,16 @@ enum RustTokenKind {
     String,
     Comment,
     Plain,
+}
+
+/// Three embedded bat themes encode terminal palette entries in the red
+/// channel at alpha 0 and terminal defaults at alpha 1.
+fn embedded_terminal_color(color: syntect::highlighting::Color) -> Option<Color> {
+    match color.a {
+        0 => Some(Color::from_ansi(color.r)),
+        1 => None,
+        _ => Some(Color::from_rgb(color.r, color.g, color.b)),
+    }
 }
 
 fn is_identifier_start(byte: u8) -> bool {

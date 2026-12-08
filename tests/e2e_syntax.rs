@@ -682,13 +682,14 @@ fn custom_themes_preserve_token_backgrounds_and_resolve_builtin_names() {
         },
     });
     let mut themes = ThemeSet::new();
-    for name in ["diagnostics", "python-rich-default", "ansi_dark"] {
+    let names = ["diagnostics", "python-rich-default", "monokai", "ansi_dark", "ansi", "Dracula"];
+    for name in names {
         themes.themes.insert(name.to_owned(), theme.clone());
     }
     let code = "name = \"alert\"";
     let base = Syntax::new(code, "python").theme_set(Arc::new(themes));
     let warning = Color::from_rgb(128, 0, 0);
-    for name in ["diagnostics", "python-rich-default", "ansi_dark"] {
+    for name in names {
         let snippet = base.clone().theme(name);
         let highlighted = snippet.highlight(code);
         assert_eq!(
@@ -793,6 +794,72 @@ fn default_syntax_theme_preserves_string_classification_in_markdown() {
             syntax_style_at(&code, "== !=").color,
             Some(Color::from_rgb(230, 219, 116))
         );
+    }
+}
+
+#[test]
+fn bundled_themes_are_discoverable_and_monokai_uses_the_rich_palette() {
+    let names = Syntax::available_themes();
+    assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+    for name in ["monokai", "Nord", "Dracula", "Catppuccin Mocha"] {
+        assert!(names.iter().any(|listed| listed == name));
+    }
+
+    for (code, lexer) in [("name = 42", "python"), ("let n = 42;", "rust")] {
+        let syntax = Syntax::new(code, lexer);
+        assert_eq!(
+            syntax.clone().theme("monokai").render(None).unwrap(),
+            syntax.render(None).unwrap()
+        );
+    }
+    let syntax = Syntax::new("name = 42", "python").theme("Nord");
+    let background = Some(Color::from_rgb(46, 52, 64));
+    let text = syntax.highlight("name = 42");
+    assert_eq!(syntax_style_at(&text, "42").bgcolor, background);
+    let console = Console::builder().width(16).build();
+    let segments = rich_rust::renderables::Renderable::render(&syntax, &console, &console.options());
+    assert!(segments.iter().any(|segment| segment.text.contains("42")
+        && segment.style.as_ref().is_some_and(|style| style.bgcolor == background)));
+}
+
+#[test]
+fn embedded_terminal_themes_preserve_indices_and_default_colors() {
+    let code = "x = 42 # note";
+    let syntax = Syntax::new(code, "python").theme("ansi");
+    let text = syntax.highlight(code);
+    let plain = syntax_style_at(&text, "x");
+    assert!(plain.color.is_none() && plain.bgcolor.is_none());
+    assert_eq!(syntax_style_at(&text, "note").color, Some(Color::from_ansi(2)));
+    let direct = syntax.render(Some(40)).unwrap();
+    let output: String = direct.iter().map(|segment| segment.text.as_ref()).collect();
+    assert_eq!(output, "x = 42 # note\n");
+
+    let syntax = syntax.theme("base16-256");
+    let text = syntax.highlight(code);
+    let number = syntax_style_at(&text, "42");
+    assert_eq!(number.color, Some(Color::from_ansi(16)));
+    assert_eq!(number.bgcolor, Some(Color::from_ansi(0)));
+    let text = syntax.background_color(Color::from_ansi(4)).highlight(code);
+    let overridden = syntax_style_at(&text, "42");
+    assert_eq!(overridden.color, number.color);
+    assert_eq!(overridden.bgcolor, Some(Color::from_ansi(4)));
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn supplementary_theme_is_used_by_fenced_and_inline_markdown() {
+    use rich_rust::renderables::{Markdown, Renderable};
+
+    let console = Console::builder().width(30).build();
+    let markdown = Markdown::new("Use `n = 42`.\n\n```python\nn = 43\n```")
+        .inline_code_lexer("python")
+        .inline_code_theme("base16-256")
+        .code_theme("base16-256");
+    let segments = Renderable::render(&markdown, &console, &console.options());
+    for number in ["42", "43"] {
+        assert!(segments.iter().any(|segment| segment.text.contains(number)
+            && segment.style.as_ref().is_some_and(|style|
+                style.color == Some(Color::from_ansi(16)))));
     }
 }
 
