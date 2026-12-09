@@ -10,6 +10,38 @@ use common::init_test_logging;
 use rich_rust::prelude::*;
 
 #[test]
+fn html_segment_merging_reuses_owned_text_and_preserves_controls() {
+    use rich_rust::segment::{ControlCode, ControlType, simplify};
+    use std::borrow::Cow;
+
+    let mut prefix = String::with_capacity(256);
+    prefix.push_str("start ");
+    let original_allocation = prefix.as_ptr();
+    let bell = Segment::control(vec![ControlCode::new(ControlType::Bell)]);
+    let input = vec![
+        Segment::plain(prefix),
+        Segment::plain("界"),
+        Segment::plain(""),
+        Segment::plain(" done"),
+        bell.clone(),
+        Segment::plain("untouched"),
+        Segment::styled("split ", Style::new().bold()),
+        Segment::styled("style", Style::new().bold()),
+    ];
+    let result = simplify(input.into_iter());
+    assert_eq!(result.len(), 4);
+    assert_eq!(result[0].text, "start 界 done");
+    assert_eq!(result[0].text.as_ptr(), original_allocation);
+    assert_eq!(result[1], bell);
+    assert!(matches!(result[2].text, Cow::Borrowed("untouched")));
+    assert_eq!(
+        result[3],
+        Segment::styled("split style", Style::new().bold())
+    );
+    assert!(matches!(result[3].text, Cow::Owned(_)));
+}
+
+#[test]
 fn recorded_writers_match_exports_and_only_clear_flushed_output() {
     use std::io::{self, Write};
     struct Sink<F>(Vec<u8>, F);
