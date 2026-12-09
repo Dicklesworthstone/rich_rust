@@ -3,6 +3,8 @@
 //! This module provides a JSON renderable for rendering JSON data
 //! with syntax highlighting and configurable formatting. It uses semantic
 //! coloring to distinguish keys, strings, numbers, booleans, and null values.
+//! Parsing preserves the precision of JSON integers and decimals, including
+//! numbers beyond the range of Rust's fixed-width integer types.
 //!
 //! # Feature Flag
 //!
@@ -123,8 +125,10 @@
 
 use std::fmt::Write as _;
 
-use serde::Serialize;
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer as _, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
@@ -410,8 +414,7 @@ impl Json {
         reason = "returns Result with custom error, not FromStr pattern"
     )]
     pub fn from_str(s: &str) -> Result<Self, JsonError> {
-        let value: Value = serde_json::from_str(s).map_err(JsonError::Parse)?;
-        Ok(Self::new(value))
+        Self::from_str_with_options(s, JsonOptions::default())
     }
 
     /// Create a Json renderable from a JSON string with explicit options.
@@ -420,7 +423,7 @@ impl Json {
     ///
     /// Returns an error if the string is not valid JSON.
     pub fn from_str_with_options(s: &str, options: JsonOptions) -> Result<Self, JsonError> {
-        let value: Value = serde_json::from_str(s).map_err(JsonError::Parse)?;
+        let value = parse_json_source(s).map_err(JsonError::Parse)?;
         Ok(Self::with_options(value, options))
     }
 
@@ -442,8 +445,8 @@ impl Json {
         reader: impl std::io::Read,
         options: JsonOptions,
     ) -> Result<Self, JsonError> {
-        let value = serde_json::from_reader(reader).map_err(JsonError::Parse)?;
-        Ok(Self::with_options(value, options))
+        let raw: Box<RawValue> = serde_json::from_reader(reader).map_err(JsonError::Parse)?;
+        Self::from_str_with_options(raw.get(), options)
     }
 
     /// Read successive JSON values from a buffered input, including JSON Lines.
@@ -465,10 +468,10 @@ impl Json {
         options: JsonOptions,
     ) -> impl Iterator<Item = Result<Self, JsonError>> {
         serde_json::Deserializer::from_reader(reader)
-            .into_iter::<Value>()
+            .into_iter::<SourceValue>()
             .map(move |value| {
                 value
-                    .map(|value| Self::with_options(value, options.clone()))
+                    .map(|value| Self::with_options(value.0, options.clone()))
                     .map_err(JsonError::Parse)
             })
     }
@@ -666,7 +669,13 @@ impl Json {
                 JsonToken::Bool(true) => Segment::new("true", self.style(&theme.bool_true)),
                 JsonToken::Bool(false) => Segment::new("false", self.style(&theme.bool_false)),
                 JsonToken::Number(value) => {
-                    Segment::new(value.to_string(), self.style(&theme.number))
+                    // JSON number tokens are ASCII. Bound the borrowed slice before
+                    // the viewport's final lookahead is converted to an owned segment.
+                    let digits = value.as_str();
+                    let end = budget.as_ref().map_or(digits.len(), |budget| {
+                        digits.len().min(budget.cells.saturating_add(1))
+                    });
+                    Segment::new(&digits[..end], self.style(&theme.number))
                 }
                 JsonToken::String(value) | JsonToken::Key(value) => {
                     let style = if matches!(token, JsonToken::Key(_)) {
@@ -772,7 +781,7 @@ impl RichMeasure for Json {
                 JsonToken::Null => measured.write_str("null"),
                 JsonToken::Bool(true) => measured.write_str("true"),
                 JsonToken::Bool(false) => measured.write_str("false"),
-                JsonToken::Number(value) => write!(measured, "{value}"),
+                JsonToken::Number(value) => measured.write_str(value.as_str()),
                 JsonToken::String(value) | JsonToken::Key(value) => measured
                     .write_char('"')
                     .and_then(|()| {
@@ -907,6 +916,85 @@ fn expand_indent(unit: &str, depth: usize, layout: JsonLayout) -> String {
         }
     }
     out
+}
+
+// Framing each stream item as raw JSON lets us inspect its source shape. Feeding
+// parse errors back to StreamDeserializer also stops it at the first bad record.
+struct SourceValue(Value);
+
+impl<'de> Deserialize<'de> for SourceValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        parse_json_source(raw.get())
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_json_source(source: &str) -> serde_json::Result<Value> {
+    // With arbitrary_precision and raw_value, Value::deserialize interprets
+    // certain first object keys as internal tokens. A JSON Unicode escape can
+    // spell any character of such a key. Other documents use the normal parser.
+    let possible_marker = source.contains(r#""\u0024"#)
+        || (source.contains("\"$")
+            && (source.contains("$serde_json::private::") || source.contains("\\u")));
+    if !possible_marker {
+        return serde_json::from_str(source);
+    }
+    parse_literal_node(source, 127)
+}
+
+fn parse_literal_node(source: &str, remaining_depth: usize) -> serde_json::Result<Value> {
+    let first = source
+        .trim_start_matches([' ', '\t', '\n', '\r'])
+        .as_bytes()
+        .first();
+    if !matches!(first, Some(b'[' | b'{')) {
+        return serde_json::from_str(source);
+    }
+    // serde_json's default parser accepts 127 nested containers. RawValue can
+    // frame deeper input, so carry a single depth budget through every child.
+    let next = remaining_depth
+        .checked_sub(1)
+        .ok_or_else(|| serde::de::Error::custom("recursion limit exceeded"))?;
+    let mut parser = serde_json::Deserializer::from_str(source);
+    let container = parser.deserialize_any(LiteralChildren {
+        remaining_depth: next,
+    })?;
+    parser.end()?;
+    Ok(container)
+}
+
+struct LiteralChildren {
+    remaining_depth: usize,
+}
+
+impl<'de> Visitor<'de> for LiteralChildren {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array or object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some((key, raw)) = entries.next_entry::<String, &'de RawValue>()? {
+            let value = parse_literal_node(raw.get(), self.remaining_depth)
+                .map_err(serde::de::Error::custom)?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
+        let mut array = Vec::new();
+        while let Some(raw) = entries.next_element::<&'de RawValue>()? {
+            let value = parse_literal_node(raw.get(), self.remaining_depth)
+                .map_err(serde::de::Error::custom)?;
+            array.push(value);
+        }
+        Ok(Value::Array(array))
+    }
 }
 
 /// Error type for JSON parsing.

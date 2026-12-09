@@ -1665,6 +1665,11 @@ cargo run --features json --bin rich-json -- --indent 4 data.json
 printf '%s\n' '{"stage":"build"}' '{"stage":"test"}' | cargo run --features json --bin rich-json -- --stream --compact -
 ```
 
+Rust callers can read one document with `Json::from_reader` or iterate over
+records with `Json::stream`. Pass each value to `console.try_print_json(&value)`
+to keep long strings intact at any terminal width. Parsed integers can exceed
+64 bits, and decimal values retain their precision.
+
 With the `json` feature, `Json` formats parsed or serialized values with the
 active Console's token styles. It also implements `RichMeasure`, so JSON can
 keep its natural width inside fitting panels, Groups, Columns, and table cells:

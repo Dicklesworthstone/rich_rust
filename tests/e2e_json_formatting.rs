@@ -17,6 +17,98 @@ use rich_rust::renderables::{Group, Renderable};
 use rich_rust::sync::lock_recover;
 
 #[test]
+fn exact_numbers_and_literal_reserved_keys_survive_all_source_inputs() {
+    use rich_rust::renderables::json::{JsonIndent, JsonOptions};
+    use std::io::BufReader;
+
+    let options = JsonOptions {
+        indent: JsonIndent::None,
+        ..JsonOptions::default()
+    };
+    let source = r#"{"\u0024serde_json::private::Number":"123","z":[18446744073709551617,-9223372036854775809,0.12345678901234567890123456789,1e999],"nested":{"$serde_json::private::RawValue":"not JSON"},"a":0}"#;
+    let expected = r#"{"$serde_json::private::Number": "123", "z": [18446744073709551617, -9223372036854775809, 0.12345678901234567890123456789, 1e+999], "nested": {"$serde_json::private::RawValue": "not JSON"}, "a": 0}"#;
+
+    for json in [
+        Json::from_str(source).unwrap().compact(),
+        Json::from_str_with_options(source, options.clone()).unwrap(),
+        Json::from_reader(BufReader::with_capacity(3, source.as_bytes()))
+            .unwrap()
+            .compact(),
+    ] {
+        assert_eq!(json.to_plain_string(), expected);
+    }
+    let stream = format!("18446744073709551617\n{source}\n-9223372036854775809");
+    let records = Json::stream(BufReader::with_capacity(2, stream.as_bytes()), options)
+        .map(|doc| doc.unwrap().to_plain_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        records,
+        ["18446744073709551617", expected, "-9223372036854775809"]
+    );
+
+    // A literal marker with one field must remain an object, including when its
+    // string payload happens to be a perfectly valid number.
+    for (src, output) in [
+        (
+            r#"{"$serde_json::private::Number":"42"}"#,
+            r#"{"$serde_json::private::Number": "42"}"#,
+        ),
+        (
+            r#"{"$serde_json::pr\u0069vate::Number":"123"}"#,
+            r#"{"$serde_json::private::Number": "123"}"#,
+        ),
+        (
+            r#"{"$serde_json::private::RawValue":"true"}"#,
+            r#"{"$serde_json::private::RawValue": "true"}"#,
+        ),
+        (r#"{"z":"\u1234","a":1,"z":2}"#, r#"{"z": 2, "a": 1}"#),
+    ] {
+        assert_eq!(
+            Json::from_str(src).unwrap().compact().to_plain_string(),
+            output
+        );
+    }
+    assert_eq!(
+        Json::from_data(&u128::MAX).unwrap().to_plain_string(),
+        u128::MAX.to_string()
+    );
+    assert_eq!(
+        Json::from_data(&i128::MIN).unwrap().to_plain_string(),
+        i128::MIN.to_string()
+    );
+}
+
+#[test]
+fn exact_json_readers_keep_the_document_depth_limit_and_stop_on_bad_records() {
+    use rich_rust::renderables::json::JsonOptions;
+    for (open, close, leaf) in [
+        ("[", "]", "18446744073709551617"),
+        ("[", "]", r#""\u0024example""#),
+        (r#"{"$serde_json::private::Number":"#, "}", "true"),
+    ] {
+        let nest = |count| format!("{}{leaf}{}", open.repeat(count), close.repeat(count));
+        let accepted = nest(127);
+        assert!(Json::from_reader(accepted.as_bytes()).is_ok());
+        let rejected = nest(128);
+        assert!(Json::from_str(&rejected).is_err());
+        assert!(Json::from_reader(rejected.as_bytes()).is_err());
+        let stream = format!("1\n{rejected}\n2");
+        let mut records = Json::stream(stream.as_bytes(), JsonOptions::default());
+        assert!(records.next().unwrap().is_ok());
+        assert!(records.next().unwrap().is_err());
+        assert!(records.next().is_none());
+    }
+    for invalid in [
+        r#"{"$serde_json::private::Number":}"#,
+        r#"{"a":"\uD800"}"#,
+        r#"{"a":"\u0041"} []"#,
+    ] {
+        assert!(Json::from_str(invalid).is_err());
+        assert!(Json::from_reader(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn buffered_json_streams_emit_complete_documents_and_stop_at_bad_input() {
     use rich_rust::renderables::json::{JsonIndent, JsonOptions};
     use std::io::BufReader;

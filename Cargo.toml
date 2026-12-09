@@ -71,7 +71,7 @@ pulldown-cmark = { version = "0.13.6", optional = true }
 unicase = { version = "2.10.0", optional = true }
 
 # JSON rendering (Phase 4)
-serde_json = { version = "1.0", optional = true, features = ["preserve_order"] }
+serde_json = { version = "1.0", optional = true, features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 serde = { version = "1.0", features = ["derive"], optional = true }
 
 # Backtrace capture for automatic traceback rendering
