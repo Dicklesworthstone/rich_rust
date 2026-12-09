@@ -1,6 +1,7 @@
 //! Layout - split the terminal into rows/columns with nested regions.
 
 use std::{
+    collections::HashMap,
     io,
     ops::{Index, IndexMut},
     sync::{Arc, Mutex},
@@ -389,9 +390,74 @@ impl Layout {
                 format!("no visible layout named {name:?}"),
             )
         })?;
-        console.paint_screen_region(session, options.size, region, || {
-            target.render_region(console, &options, region)
-        })
+        console.paint_screen_regions(
+            session,
+            options.size,
+            [(region, target)],
+            |region, target| target.render_region(console, &options, region),
+        )?;
+        Ok(region)
+    }
+
+    /// Repaint related panes in one terminal write sequence and flush.
+    ///
+    /// Returns the rectangles in the caller's order, including duplicates.
+    /// A selected subtree renders once even if its descendants are also requested.
+    /// Names use the first visible match in tree order. A missing or hidden name
+    /// fails before any child renders. A resize or screen switch during rendering
+    /// discards the entire prepared update. An I/O error during delivery may
+    /// leave partial output on the terminal.
+    pub fn refresh_screen_many(
+        &self,
+        console: &Console,
+        names: &[&str],
+    ) -> io::Result<Vec<Region>> {
+        let session = console.screen_session()?;
+        let options = console.options();
+        let bounds = Region::new(0, 0, options.size.width, options.size.height);
+        let mut pending = HashMap::<&str, Vec<usize>>::new();
+        for (index, &name) in names.iter().enumerate() {
+            pending.entry(name).or_default().push(index);
+        }
+        let mut result = vec![Region::new(0, 0, 0, 0); names.len()];
+        let mut paint = Vec::new();
+        let mut stack = vec![(bounds, self, false)];
+        while let Some((region, pane, covered)) = stack.pop() {
+            if pending.is_empty() {
+                break;
+            }
+            if !pane.visible {
+                continue;
+            }
+            let selected = pane.name.as_deref().and_then(|name| pending.remove(name));
+            let cover_children = covered || selected.is_some();
+            if let Some(indices) = selected {
+                for index in indices {
+                    result[index] = region;
+                }
+                if !covered {
+                    paint.push((region, pane));
+                }
+            }
+            if !pending.is_empty() {
+                stack.extend(
+                    pane.child_regions(region)
+                        .into_iter()
+                        .rev()
+                        .map(|(area, child)| (area, child, cover_children)),
+                );
+            }
+        }
+        if let Some(missing) = names.iter().find(|name| pending.contains_key(**name)) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no visible layout named {missing:?}"),
+            ));
+        }
+        console.paint_screen_regions(session, options.size, paint, |region, pane| {
+            pane.render_region(console, &options, region)
+        })?;
+        Ok(result)
     }
 
     fn render_region(
@@ -677,6 +743,17 @@ impl SharedLayout {
     /// subsequent rendering observes that newer state.
     pub fn refresh_screen(&self, console: &Console, name: &str) -> io::Result<Region> {
         self.snapshot().refresh_screen(console, name)
+    }
+
+    /// Repaint multiple named panes from one snapshot, including edits made
+    /// together by [`Self::try_edit`]. Child renderers run without the layout
+    /// lock. See [`Layout::refresh_screen_many`] for lookup and delivery rules.
+    pub fn refresh_screen_many(
+        &self,
+        console: &Console,
+        names: &[&str],
+    ) -> io::Result<Vec<Region>> {
+        self.snapshot().refresh_screen_many(console, names)
     }
 }
 

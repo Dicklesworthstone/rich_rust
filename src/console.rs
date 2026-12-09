@@ -1225,33 +1225,38 @@ impl Console {
             requested.width.min(size.width - x),
             requested.height.min(size.height - y),
         );
-        self.paint_screen_region(session, size, visible, || {
+        self.paint_screen_regions(session, size, [(visible, renderable)], |visible, child| {
             let options = options.update_dimensions(visible.width, visible.height);
-            self.render_lines(renderable, &options, None, true, false)
-        })
+            self.render_lines(child, &options, None, true, false)
+        })?;
+        Ok(visible)
     }
 
-    pub(crate) fn paint_screen_region(
+    pub(crate) fn paint_screen_regions<T>(
         &self,
         session: ScreenSession,
         size: ConsoleDimensions,
-        region: Region,
-        render: impl FnOnce() -> Vec<Vec<Segment<'static>>>,
-    ) -> io::Result<Region> {
-        if region.width == 0 || region.height == 0 {
-            return Ok(region);
-        }
+        regions: impl IntoIterator<Item = (Region, T)>,
+        mut render: impl FnMut(Region, T) -> Vec<Vec<Segment<'static>>>,
+    ) -> io::Result<()> {
         let coordinate = |position| i32::try_from(position).map_err(io::Error::other);
-        let x = coordinate(region.x)?;
-        coordinate(region.y + (region.height - 1))?;
-
         let mut frame = Vec::new();
-        for (row, line) in render().into_iter().enumerate() {
-            frame.push(Segment::control(vec![ControlCode::with_params(
-                ControlType::CursorMoveTo,
-                smallvec::smallvec![x, coordinate(region.y + row)?],
-            )]));
-            frame.extend(line.into_iter().filter(|segment| !segment.is_control()));
+        for (region, target) in regions {
+            if region.width == 0 || region.height == 0 {
+                continue;
+            }
+            let x = coordinate(region.x)?;
+            coordinate(region.y + (region.height - 1))?;
+            for (row, line) in render(region, target).into_iter().enumerate() {
+                frame.push(Segment::control(vec![ControlCode::with_params(
+                    ControlType::CursorMoveTo,
+                    smallvec::smallvec![x, coordinate(region.y + row)?],
+                )]));
+                frame.extend(line.into_iter().filter(|segment| !segment.is_control()));
+            }
+        }
+        if frame.is_empty() {
+            return Ok(());
         }
         let mut file = lock_recover(&self.file);
         if self.size() != size || self.screen_session().ok() != Some(session) {
@@ -1260,8 +1265,7 @@ impl Console {
                 "screen changed while rendering the region",
             ));
         }
-        self.write_segments_raw(&mut *file, &frame, true)?;
-        Ok(region)
+        self.write_segments_raw(&mut *file, &frame, true)
     }
 
     pub(crate) fn swap_file(&self, writer: Box<dyn Write + Send>) -> Box<dyn Write + Send> {

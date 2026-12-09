@@ -14,7 +14,7 @@ use rich_rust::prelude::*;
 use rich_rust::renderables::Renderable;
 
 #[derive(Clone, Default)]
-struct Buffer(Arc<Mutex<Vec<u8>>>);
+struct Buffer(Arc<Mutex<Vec<u8>>>, Arc<AtomicUsize>);
 
 impl Buffer {
     fn take(&self) -> String {
@@ -29,6 +29,7 @@ impl Write for Buffer {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -319,6 +320,101 @@ fn reentrant_renderers_update_the_next_snapshot_without_holding_the_layout_lock(
         assert_eq!(plain(&shared, &console, 12, 1), "run old     ");
         assert_eq!(plain(&shared, &console, 12, 1), "done  fresh ");
     });
+}
+
+#[test]
+fn related_panes_refresh_from_one_snapshot_and_flush_once() {
+    completes(|| {
+        struct UpdatePeer(SharedLayout, Arc<AtomicUsize>);
+        impl Renderable for UpdatePeer {
+            fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.update("right", Text::new("new")).unwrap();
+                vec![Segment::plain("L")]
+            }
+        }
+        let buffer = Buffer::default();
+        let console = Console::builder()
+            .width(9)
+            .height(1)
+            .force_terminal(true)
+            .no_color()
+            .file(Box::new(buffer.clone()))
+            .build();
+        let mut left = Layout::new().name("left").size(3);
+        left.split_row(vec![Layout::new().name("inner")]);
+        let mut root = Layout::new();
+        root.split_row(vec![
+            left,
+            Layout::from_renderable("old").name("right").size(3),
+            Layout::from_renderable("xxx").name("untouched"),
+            Layout::new().name("hidden").visible(false),
+        ]);
+        let dashboard = root.shared();
+        let calls = Arc::new(AtomicUsize::new(0));
+        dashboard
+            .update("inner", UpdatePeer(dashboard.clone(), calls.clone()))
+            .unwrap();
+        console.set_alt_screen(true).unwrap();
+        buffer.take();
+        let flushes = buffer.1.load(Ordering::SeqCst);
+        for missing in ["hidden", "missing"] {
+            let error = dashboard
+                .refresh_screen_many(&console, &["left", missing])
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            dashboard
+                .refresh_screen_many(&console, &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(buffer.1.load(Ordering::SeqCst), flushes);
+
+        let regions = dashboard
+            .refresh_screen_many(&console, &["right", "inner", "left", "right"])
+            .unwrap();
+        let left = Region::new(0, 0, 3, 1);
+        let right = Region::new(3, 0, 3, 1);
+        assert_eq!(regions, [right, left, left, right]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(buffer.take(), "\x1b[1;1HL  \x1b[1;4Hold");
+        assert_eq!(buffer.1.load(Ordering::SeqCst), flushes + 1);
+        dashboard.refresh_screen(&console, "right").unwrap();
+        assert_eq!(buffer.take(), "\x1b[1;4Hnew");
+    });
+}
+
+#[test]
+fn resize_while_rendering_last_pane_discards_every_prepared_pane() {
+    struct Resize;
+    impl Renderable for Resize {
+        fn render(&self, console: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+            console.set_width(Some(12));
+            vec![Segment::plain("new")]
+        }
+    }
+    let buffer = Buffer::default();
+    let console = Console::builder()
+        .width(8)
+        .height(1)
+        .force_terminal(true)
+        .file(Box::new(buffer.clone()))
+        .build();
+    let mut root = Layout::new();
+    root.split_row(vec![
+        Layout::from_renderable("old").name("first"),
+        Layout::from_renderable(Resize).name("last"),
+    ]);
+    console.set_alt_screen(true).unwrap();
+    buffer.take();
+    let error = root
+        .refresh_screen_many(&console, &["first", "last"])
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(buffer.take().is_empty());
 }
 
 #[test]
