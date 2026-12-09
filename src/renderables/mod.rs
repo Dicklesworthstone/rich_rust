@@ -128,7 +128,7 @@ pub use constrain::Constrain;
 pub use control::Control;
 pub use emoji::{Emoji, NoEmoji};
 pub use group::{Group, group};
-pub use layout::{Layout, LayoutSplitter, Region, SharedLayout};
+pub use layout::{Layout, LayoutMap, LayoutRegion, LayoutSplitter, Region, SharedLayout};
 pub use padding::{Padding, PaddingDimensions, RenderablePadding};
 pub use panel::Panel;
 pub use pretty::{Inspect, InspectOptions, Pretty, PrettyOptions, inspect};

@@ -54,6 +54,86 @@ fn completes(work: impl FnOnce() + Send + 'static) {
 }
 
 #[test]
+fn region_map_tracks_rendered_cells_after_resize_and_visibility_edits() {
+    let console = Console::new();
+    let mut right = Layout::from_renderable("R").name("right");
+    right.split_column(vec![
+        Layout::from_renderable("T").name("top").size(1),
+        Layout::from_renderable("B").name("bottom"),
+    ]);
+    let mut root = Layout::new();
+    root.split_row(vec![
+        Layout::from_renderable("L").name("left").size(3),
+        right,
+    ]);
+    let dashboard = root.shared();
+    let original = dashboard.region_map(10, 4);
+    assert_eq!(original.get("bottom"), Some(Region::new(3, 1, 7, 3)));
+    assert_eq!(original.get("right"), Some(Region::new(3, 0, 7, 4)));
+
+    for (width, height) in [(10, 4), (5, 2), (2, 1)] {
+        let map = dashboard.region_map(width, height);
+        let output = plain(&dashboard, &console, width, height);
+        let lines: Vec<_> = output.lines().collect();
+        for pane in map.regions().iter().filter(|pane| pane.is_leaf) {
+            let r = pane.region;
+            if r.width == 0 || r.height == 0 {
+                continue;
+            }
+            let expected = match pane.name.as_deref().unwrap() {
+                "left" => b'L',
+                "top" => b'T',
+                "bottom" => b'B',
+                name => panic!("unexpected pane {name}"),
+            };
+            assert_eq!(lines[r.y].as_bytes()[r.x], expected);
+            for x in r.x..r.x + r.width {
+                for y in r.y..r.y + r.height {
+                    assert_eq!(map.leaf_at(x, y), Some(pane));
+                }
+            }
+        }
+        assert!(map.leaf_at(width, 0).is_none());
+        assert!(map.leaf_at(0, height).is_none());
+    }
+
+    dashboard.set_visible("top", false).unwrap();
+    dashboard.set_visible("bottom", false).unwrap();
+    let hidden = dashboard.region_map(10, 4);
+    assert!(hidden.get("top").is_none());
+    assert_eq!(hidden.leaf_at(3, 0).unwrap().name.as_deref(), Some("right"));
+    assert_eq!(
+        plain(&dashboard, &console, 10, 4).lines().next(),
+        Some("L  R      ")
+    );
+    assert_eq!(original.leaf_at(3, 0).unwrap().name.as_deref(), Some("top"));
+}
+
+#[test]
+fn region_map_never_renders_and_distinguishes_unnamed_and_unallocated_cells() {
+    struct NoRender;
+    impl Renderable for NoRender {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            panic!("geometry must not render a child");
+        }
+    }
+    let mut root = Layout::new().name("root");
+    root.split_row(vec![
+        Layout::from_renderable(NoRender).name("same").size(1),
+        Layout::from_renderable(NoRender).name("same").size(2),
+        Layout::from_renderable(NoRender).size(1),
+    ]);
+    let map = root.region_map(8, 2);
+    assert_eq!(map.get("same"), Some(Region::new(0, 0, 1, 2)));
+    assert_eq!(map.leaf_at(2, 1).unwrap().region, Region::new(1, 0, 2, 2));
+    assert_eq!(map.leaf_at(3, 1).unwrap().name, None);
+    assert!(map.leaf_at(4, 1).is_none());
+    assert!(root.region_map(0, 2).leaf_at(0, 0).is_none());
+    assert!(root.region_map(8, 0).leaf_at(0, 0).is_none());
+    assert!(root.visible(false).region_map(8, 2).regions().is_empty());
+}
+
+#[test]
 fn shared_dashboard_updates_live_content_geometry_and_individual_panes() {
     let buffer = Buffer::default();
     let console = Console::builder()

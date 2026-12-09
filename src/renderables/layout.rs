@@ -32,6 +32,55 @@ impl Region {
             height,
         }
     }
+
+    /// Whether this rectangle contains the given zero-based terminal cell.
+    #[must_use]
+    pub const fn contains(self, x: usize, y: usize) -> bool {
+        x >= self.x && y >= self.y && x - self.x < self.width && y - self.y < self.height
+    }
+}
+
+/// A visible layout node's allocation in a particular viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutRegion {
+    /// Optional name supplied to [`Layout::name`]. Names need not be unique.
+    pub name: Option<String>,
+    /// Absolute terminal cells relative to the top left of the viewport.
+    pub region: Region,
+    /// True if this node displays its content or placeholder in this allocation.
+    pub is_leaf: bool,
+}
+
+/// Geometry of one layout tree at one viewport size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutMap {
+    regions: Vec<LayoutRegion>,
+}
+
+impl LayoutMap {
+    /// All visible nodes, including unnamed panes, in depth-first tree order.
+    #[must_use]
+    pub fn regions(&self) -> &[LayoutRegion] {
+        &self.regions
+    }
+
+    /// Find the first visible node with this name, as in [`Layout::refresh_screen`].
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Region> {
+        self.regions
+            .iter()
+            .find(|pane| pane.name.as_deref() == Some(name))
+            .map(|pane| pane.region)
+    }
+
+    /// Find the leaf occupying a cell. Space left over after fixed-size panes
+    /// and coordinates outside the viewport have no leaf.
+    #[must_use]
+    pub fn leaf_at(&self, x: usize, y: usize) -> Option<&LayoutRegion> {
+        self.regions
+            .iter()
+            .find(|pane| pane.is_leaf && pane.region.contains(x, y))
+    }
 }
 
 /// Layout splitter direction.
@@ -262,6 +311,52 @@ impl Layout {
         self.children.iter().filter(|c| c.visible).collect()
     }
 
+    fn child_regions(&self, region: Region) -> Vec<(Region, &Layout)> {
+        let children = self.visible_children();
+        if children.is_empty() {
+            return Vec::new();
+        }
+        self.splitter.divide(&children, region)
+    }
+
+    /// Compute pane locations for a viewport without rendering any content.
+    /// Map a mouse position to a named pane or inspect split allocations after
+    /// a resize. The returned map owns its names and remains valid after edits.
+    ///
+    /// Hidden subtrees are excluded. Visible nodes squeezed to a zero width
+    /// or height retain their allocation but cannot be hit. When all children
+    /// are hidden, the parent displays its own content and becomes a leaf.
+    ///
+    /// ```
+    /// use rich_rust::renderables::{Layout, Region};
+    ///
+    /// let mut layout = Layout::new();
+    /// layout.split_row(vec![Layout::new().name("menu").size(12), Layout::new().name("body")]);
+    /// let map = layout.region_map(80, 24);
+    /// assert_eq!(map.get("menu"), Some(Region::new(0, 0, 12, 24)));
+    /// assert_eq!(map.leaf_at(12, 0).unwrap().name.as_deref(), Some("body"));
+    /// ```
+    #[must_use]
+    pub fn region_map(&self, width: usize, height: usize) -> LayoutMap {
+        let mut regions = Vec::new();
+        self.collect_regions(Region::new(0, 0, width, height), &mut regions);
+        LayoutMap { regions }
+    }
+
+    fn collect_regions(&self, region: Region, regions: &mut Vec<LayoutRegion>) {
+        if self.visible {
+            let children = self.child_regions(region);
+            regions.push(LayoutRegion {
+                name: self.name.clone(),
+                region,
+                is_leaf: children.is_empty(),
+            });
+            for (area, child) in children {
+                child.collect_regions(area, regions);
+            }
+        }
+    }
+
     fn find_region(&self, name: &str, region: Region) -> Option<(&Self, Region)> {
         if !self.visible {
             return None;
@@ -269,8 +364,7 @@ impl Layout {
         if self.name.as_deref() == Some(name) {
             return Some((self, region));
         }
-        self.splitter
-            .divide(&self.visible_children(), region)
+        self.child_regions(region)
             .into_iter()
             .find_map(|(area, child)| child.find_region(name, area))
     }
@@ -314,13 +408,13 @@ impl Layout {
             return blank_lines(region.width, visible_height);
         }
 
-        let child_layouts = self.visible_children();
-        if child_layouts.is_empty() {
+        let child_regions = self.child_regions(region);
+        if child_regions.is_empty() {
             return self.render_leaf(console, options, region);
         }
 
         let mut rendered_children = Vec::new();
-        for (child_region, child) in self.splitter.divide(&child_layouts, region) {
+        for (child_region, child) in child_regions {
             // Divide the complete allocation so clipping cannot move split
             // boundaries. Only children intersecting the prefix need render.
             let remaining = visible_height.saturating_sub(child_region.y - region.y);
@@ -419,6 +513,12 @@ impl SharedLayout {
     #[must_use]
     pub fn snapshot(&self) -> Layout {
         lock_recover(&self.state).layout.clone()
+    }
+
+    /// Compute [`Layout::region_map`] from one coherent dashboard state.
+    #[must_use]
+    pub fn region_map(&self, width: usize, height: usize) -> LayoutMap {
+        lock_recover(&self.state).layout.region_map(width, height)
     }
 
     /// Publish related changes to pane contents, geometry, or the split tree together.
