@@ -152,8 +152,16 @@ fn lists_the_bundled_catalog_without_input() {
         );
         assert!(listing.lines().any(|name| name == "Catppuccin Mocha"));
         let accepted = pipe(
-            &["--code-theme", "Catppuccin Mocha", "--inline-code-theme", "Dracula", "-"],
-            b"a document",
+            &[
+                "--code-theme",
+                "Catppuccin Mocha",
+                "--inline-code-theme",
+                "Dracula",
+                "--inline-code-lexer",
+                "rs",
+                "-",
+            ],
+            b"Use `let n = 7;`.",
         );
         assert!(accepted.status.success() && accepted.stderr.is_empty());
     }
@@ -161,20 +169,28 @@ fn lists_the_bundled_catalog_without_input() {
     {
         assert_eq!(result.status.code(), Some(2));
         assert!(result.stdout.is_empty());
-        assert!(String::from_utf8(result.stderr).unwrap().contains("syntax feature"));
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("syntax feature")
+        );
     }
 }
 
 #[test]
 #[cfg(feature = "syntax")]
-fn unknown_explicit_themes_are_usage_errors_before_reading_input() {
-    for flag in ["--code-theme", "--inline-code-theme"] {
+fn unknown_highlighting_options_are_usage_errors_before_reading_input() {
+    for (flag, bad_name, hint) in [
+        ("--code-theme", "Draculla", "--list-themes"),
+        ("--inline-code-theme", "Draculla", "--list-themes"),
+        ("--inline-code-lexer", "not-a-lexer", "language"),
+    ] {
         for input in ["-", "missing-rich-markdown-file/not-here.md"] {
-            let result = viewer().args([flag, "Draculla", input]).output().unwrap();
+            let result = viewer().args([flag, bad_name, input]).output().unwrap();
             assert_eq!(result.status.code(), Some(2));
             assert!(result.stdout.is_empty());
             let diagnostic = String::from_utf8(result.stderr).unwrap();
-            for expected in [flag, "Draculla", "--list-themes"] {
+            for expected in [flag, bad_name, hint] {
                 assert!(diagnostic.contains(expected), "{diagnostic}");
             }
         }

@@ -1506,7 +1506,10 @@ impl Table {
         let mut segments = TableRenderBuffer::new(height);
         // Middle and bottom offsets require every cell's natural height,
         // even when only the first physical row can reach the screen.
-        let top_aligned = self.columns.iter().all(|c| c.vertical == VerticalAlign::Top);
+        let top_aligned = self
+            .columns
+            .iter()
+            .all(|c| c.vertical == VerticalAlign::Top);
         let has_body_rows = !self.rows.is_empty();
         let has_footer = self.show_footer && !self.columns.is_empty();
 
@@ -1893,7 +1896,10 @@ impl Table {
         let mut row_cells_styles = Vec::with_capacity(widths.len());
         let mut max_height = 0;
         let wrap_visible = height != usize::MAX
-            && self.columns.iter().all(|c| c.vertical == VerticalAlign::Top);
+            && self
+                .columns
+                .iter()
+                .all(|c| c.vertical == VerticalAlign::Top);
 
         for (i, (&width, cell)) in widths.iter().zip(cells.iter()).enumerate() {
             let cell = cell.borrow();
@@ -2622,7 +2628,10 @@ mod tests {
                         let visible = Renderable::render(
                             &table,
                             &console,
-                            &console.options().update_width(width).update_height_limit(height),
+                            &console
+                                .options()
+                                .update_width(width)
+                                .update_height_limit(height),
                         );
                         let visible_lines = crate::segment::split_lines(visible.into_iter());
                         assert_eq!(

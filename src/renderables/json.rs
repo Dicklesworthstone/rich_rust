@@ -938,7 +938,7 @@ impl<'de> Deserialize<'de> for SourceValue {
 // Match serde_json's default maximum of 127 open containers.
 const MAX_JSON_DEPTH: usize = 127;
 
-/// RawValue frames a document before deserializing it and skips serde_json's
+/// `RawValue` frames a document before deserializing it and skips `serde_json`'s
 /// normal depth checks. Reject an over-deep stream as soon as the offending
 /// opening delimiter arrives, even when a pipe stays open without sending EOF.
 struct JsonDepthReader<R> {

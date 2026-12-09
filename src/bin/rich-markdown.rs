@@ -112,14 +112,20 @@ impl Options {
             return Err("code highlighting options require a build with the syntax feature".into());
         }
         #[cfg(feature = "syntax")]
-        if options.code_theme.is_some() || options.inline_theme.is_some() {
-            let themes = Syntax::available_themes();
+        {
+            if let Some(lexer) = &options.inline_lexer
+                && !Syntax::supports_language(lexer)
+            {
+                return Err(format!(
+                    "unknown language {lexer:?} for --inline-code-lexer. Use a bundled language name or file extension."
+                ));
+            }
             for (flag, theme) in [
                 ("--code-theme", options.code_theme.as_ref()),
                 ("--inline-code-theme", options.inline_theme.as_ref()),
             ] {
                 if let Some(theme) = theme
-                    && !themes.contains(theme)
+                    && !Syntax::supports_theme(theme)
                 {
                     return Err(format!(
                         "unknown theme {theme:?} for {flag}. Run rich-markdown --list-themes to see available names."

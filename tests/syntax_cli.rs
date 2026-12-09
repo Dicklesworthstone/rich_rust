@@ -50,7 +50,7 @@ fn detects_file_lexer_and_matches_explicit_stdin_with_real_terminal_styles() {
     ];
     let file = stdout(viewer().args(common).arg(path).output().unwrap());
     let mut args = common.to_vec();
-    args.extend(["--lexer", "rust", "-"]);
+    args.extend(["--lexer", "rs", "-"]);
     let stdin = stdout(pipe(&args, &source));
     assert!(file.contains("\x1b["));
     assert_eq!(stdin, file);
@@ -81,7 +81,7 @@ fn excerpt_marks_original_line_numbers_and_wraps_without_dropping_source() {
 
 #[test]
 fn soft_wrap_preserves_long_lines_and_word_wrap_reports_each_row() {
-    let common = ["--lexer", "text", "--theme", "ansi_dark", "-w", "5"];
+    let common = ["--lexer", "plain", "--theme", "ansi_dark", "-w", "5"];
     let source = b"123456789";
     let output = |extra: &[&str]| {
         let mut args = common.to_vec();
@@ -95,6 +95,44 @@ fn soft_wrap_preserves_long_lines_and_word_wrap_reports_each_row() {
 }
 
 #[test]
+fn viewers_reject_unknown_highlighting_options_while_stdin_stays_open() {
+    use std::time::{Duration, Instant};
+    const SYNTAX: &str = env!("CARGO_BIN_EXE_rich-syntax");
+    for (binary, option) in [
+        (SYNTAX, "--lexer"),
+        (SYNTAX, "--theme"),
+        #[cfg(feature = "markdown")]
+        (env!("CARGO_BIN_EXE_rich-markdown"), "--inline-code-lexer"),
+    ] {
+        let mut child = Command::new(binary)
+            .args([option, "no-such-choice", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _writer = child.stdin.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{binary} waited on stdin despite invalid {option}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            diagnostic.contains(option) && diagnostic.contains("no-such-choice"),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn catalogs_and_errors_use_the_correct_output_stream() {
     for (arg, expected) in [("--list-languages", "Rust"), ("--list-themes", "Nord")] {
         let listing = stdout(viewer().arg(arg).output().unwrap());
@@ -103,11 +141,11 @@ fn catalogs_and_errors_use_the_correct_output_stream() {
     for (args, message) in [
         (&["--line-range", "3:1", "-"][..], "line range"),
         (
-            &["--lexer", "no-such-rich-lexer", "-"],
+            &["--lexer", "no-such-rich-lexer", "missing-input/file.rs"],
             "no-such-rich-lexer",
         ),
         (
-            &["--theme", "no-such-rich-theme", "-"],
+            &["--theme", "no-such-rich-theme", "missing-input/file.rs"],
             "no-such-rich-theme",
         ),
     ] {

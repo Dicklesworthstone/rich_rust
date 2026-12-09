@@ -834,6 +834,19 @@ impl Syntax {
             .collect()
     }
 
+    /// Check whether a name, extension, or plain-text alias resolves in the
+    /// bundled language registries, without rendering any source.
+    #[must_use]
+    pub fn supports_language(language: &str) -> bool {
+        Self::new("", language).resolve_syntax().is_some()
+    }
+
+    /// Check whether a bundled theme or compatibility alias resolves.
+    #[must_use]
+    pub fn supports_theme(name: &str) -> bool {
+        Self::default().theme(name).resolve_theme().is_some()
+    }
+
     fn plain_text_syntax(&self) -> (&SyntaxSet, &SyntaxReference) {
         if let Some(set) = self.custom_syntax_set.as_deref()
             && let Some(plain) = set.find_syntax_by_name("Plain Text")

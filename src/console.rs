@@ -805,12 +805,13 @@ impl Console {
             // Even an unsized output is authoritative. The controlling
             // terminal (or the other process stream) may be a different PTY.
             return terminal::reported_size(size.ws_col, size.ws_row)
-                .map(|(width, height)| ConsoleDimensions { width, height })
-                .unwrap_or_default();
+                .map_or_else(ConsoleDimensions::default, |(width, height)| {
+                    ConsoleDimensions { width, height }
+                });
         }
-        terminal::get_terminal_size()
-            .map(|(width, height)| ConsoleDimensions { width, height })
-            .unwrap_or_default()
+        terminal::get_terminal_size().map_or_else(ConsoleDimensions::default, |(width, height)| {
+            ConsoleDimensions { width, height }
+        })
     }
 
     /// Check if this console outputs to a terminal.

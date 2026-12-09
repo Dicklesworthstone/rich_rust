@@ -146,9 +146,10 @@ fn detect_color_system_with(
     // Check TERM for color support
     let term = env
         .term
-        .as_ref()
-        .map(|value| value.trim().to_lowercase())
-        .unwrap_or_default();
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
     if term == "dumb" || term == "unknown" {
         return None;
     }

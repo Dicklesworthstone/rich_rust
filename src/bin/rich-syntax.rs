@@ -159,6 +159,20 @@ impl Options {
         }
         options.path =
             path.ok_or_else(|| "expected a file path or - for standard input".to_owned())?;
+        if let Some(lexer) = &options.lexer
+            && !Syntax::supports_language(lexer)
+        {
+            return Err(format!(
+                "unknown language {lexer:?} for --lexer. Run rich-syntax --list-languages to see available names."
+            ));
+        }
+        if let Some(theme) = &options.theme
+            && !Syntax::supports_theme(theme)
+        {
+            return Err(format!(
+                "unknown theme {theme:?} for --theme. Run rich-syntax --list-themes to see available names."
+            ));
+        }
         Ok(Command::Render(options))
     }
 
