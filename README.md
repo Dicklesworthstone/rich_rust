@@ -1656,6 +1656,15 @@ Decoded line breaks preserve empty rows and repeat nested container prefixes.
 
 ### JSON
 
+Use `rich-json` to pretty-print one file or to format a stream of JSON
+documents. With `--stream --compact`, each complete input value produces one
+output line while the producer is still running.
+
+```bash
+cargo run --features json --bin rich-json -- --indent 4 data.json
+printf '%s\n' '{"stage":"build"}' '{"stage":"test"}' | cargo run --features json --bin rich-json -- --stream --compact -
+```
+
 With the `json` feature, `Json` formats parsed or serialized values with the
 active Console's token styles. It also implements `RichMeasure`, so JSON can
 keep its natural width inside fitting panels, Groups, Columns, and table cells:

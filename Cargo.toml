@@ -136,6 +136,11 @@ name = "rich-syntax"
 path = "src/bin/rich-syntax.rs"
 required-features = ["syntax"]
 
+[[bin]]
+name = "rich-json"
+path = "src/bin/rich-json.rs"
+required-features = ["json"]
+
 [[example]]
 name = "basic"
 path = "examples/basic.rs"
