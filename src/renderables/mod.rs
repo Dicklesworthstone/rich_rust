@@ -300,6 +300,19 @@ impl Renderable for Json {
             bracket: console.get_style("json.brace"),
             punctuation: console.get_style("json.punctuation"),
         };
+        // Soft wrapping lets the terminal display a long physical line. Inserting
+        // a newline here would change quoted strings and break redirected JSON.
+        if options.no_wrap == Some(true)
+            && options.overflow == Some(crate::text::OverflowMethod::Ignore)
+        {
+            let tokens = self.render_for_viewport_with_theme(
+                console.tab_size(),
+                usize::MAX,
+                height,
+                Some(&theme),
+            );
+            return truncate_rendered_prefix(tokens, height, false);
+        }
         let tokens =
             self.render_for_viewport_with_theme(console.tab_size(), width, height, Some(&theme));
         let mut output = Vec::new();

@@ -16,6 +16,83 @@ use rich_rust::renderables::json::{Json, JsonTheme};
 use rich_rust::renderables::{Group, Renderable};
 use rich_rust::sync::lock_recover;
 
+#[test]
+fn buffered_json_streams_emit_complete_documents_and_stop_at_bad_input() {
+    use rich_rust::renderables::json::{JsonIndent, JsonOptions};
+    use std::io::BufReader;
+
+    let input = b"{\"z\":1,\n\"a\":2}\n[false, null]\n 42 \n{broken}\ntrue";
+    let options = JsonOptions {
+        indent: JsonIndent::None,
+        sort_keys: true,
+        ..JsonOptions::default()
+    };
+    let mut records = Json::stream(BufReader::with_capacity(1, &input[..]), options);
+    for expected in [r#"{"a": 2, "z": 1}"#, "[false, null]", "42"] {
+        assert_eq!(records.next().unwrap().unwrap().to_plain_string(), expected);
+    }
+    assert!(records.next().unwrap().is_err());
+    assert!(records.next().is_none());
+    assert!(Json::from_reader(&b"false true"[..]).is_err());
+    assert_eq!(
+        Json::from_reader(&b"\nfalse\n"[..])
+            .unwrap()
+            .to_plain_string(),
+        "false"
+    );
+}
+
+#[test]
+fn narrow_console_can_print_parseable_json_records_and_retain_their_styles() {
+    use rich_rust::console::{PrintItem, PrintOptions};
+
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let console = Console::builder()
+        .file(Box::new(BufferWriter(Arc::clone(&buffer))))
+        .width(3)
+        .force_terminal(false)
+        .record(true)
+        .build();
+    let value = serde_json::json!({"wide key": "界  wide\nstring with \"quotes\""});
+    let json = Json::new(value.clone()).compact();
+    console.try_print_json(&json).unwrap();
+    console.print_json(&Json::new(serde_json::Value::Bool(false)));
+    let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    assert_eq!(output, format!("{}\nfalse\n", json.to_plain_string()));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(output.lines().next().unwrap()).unwrap(),
+        value
+    );
+    assert_eq!(console.export_recorded_text(false, false), output);
+    assert!(console.export_html(false).contains("class=\"r"));
+
+    let printed = console.capture(|console| {
+        console.print_items_with_options(
+            &[PrintItem::Renderable(&json)],
+            &PrintOptions::new().with_soft_wrap(true),
+        );
+    });
+    assert_eq!(printed, json.to_plain_string());
+    let mut options = console.options();
+    options.no_wrap = Some(true);
+    options.overflow = Some(rich_rust::text::OverflowMethod::Ignore);
+    options.height_limit = Some(2);
+    let pretty = Json::new(value);
+    let visible: String = Renderable::render(&pretty, &console, &options)
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(
+        visible,
+        pretty
+            .to_plain_string()
+            .lines()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 // ============================================================================
 // Helpers
 // ============================================================================

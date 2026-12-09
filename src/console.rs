@@ -1536,6 +1536,26 @@ impl Console {
         self.write_rendered_segments(segments)
     }
 
+    /// Print a complete JSON document followed by a newline. Long keys and
+    /// strings stay intact when the terminal is narrow or output is redirected.
+    #[cfg(feature = "json")]
+    pub fn print_json(&self, document: &crate::renderables::Json) {
+        let _ = self.try_print_json(document);
+    }
+
+    /// Fallible [`Self::print_json`]. Styles use this console's theme. The
+    /// document and its terminator share a single print and recording operation.
+    #[cfg(feature = "json")]
+    pub fn try_print_json(&self, document: &crate::renderables::Json) -> io::Result<()> {
+        let options = self.print_render_options(&PrintOptions::new().with_soft_wrap(true));
+        let mut segments: Vec<_> = Renderable::render(document, self, &options)
+            .into_iter()
+            .map(Segment::into_owned)
+            .collect();
+        segments.push(Segment::line());
+        self.write_rendered_segments(segments)
+    }
+
     fn render_rich_cast_segments(
         &self,
         value: &dyn RichCast,

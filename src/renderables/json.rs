@@ -112,8 +112,8 @@
 //!
 //! - **Large JSON**: Very large JSON documents may be slow to render due to
 //!   per-token segment creation
-//! - **Streaming**: Does not support streaming JSON parsing; the entire document
-//!   must fit in memory
+//! - **Streaming**: [`Json::stream`] reads consecutive documents one at a time.
+//!   Each individual document must fit in memory.
 //! - **Trailing commas**: Standard JSON only; no trailing comma support
 //! - **Python Rich JSON option parity**: `rich_rust` matches Python Rich JSON formatting
 //!   for the supported option set (`indent: None|int|str`, `sort_keys`, `ensure_ascii`,
@@ -422,6 +422,55 @@ impl Json {
     pub fn from_str_with_options(s: &str, options: JsonOptions) -> Result<Self, JsonError> {
         let value: Value = serde_json::from_str(s).map_err(JsonError::Parse)?;
         Ok(Self::with_options(value, options))
+    }
+
+    /// Read one complete JSON document. Use a buffered reader for files.
+    ///
+    /// # Errors
+    ///
+    /// Returns a parse or input error, including for trailing non-whitespace.
+    pub fn from_reader(reader: impl std::io::Read) -> Result<Self, JsonError> {
+        Self::from_reader_with_options(reader, JsonOptions::default())
+    }
+
+    /// Read one complete JSON document with the supplied formatting options.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::from_reader`].
+    pub fn from_reader_with_options(
+        reader: impl std::io::Read,
+        options: JsonOptions,
+    ) -> Result<Self, JsonError> {
+        let value = serde_json::from_reader(reader).map_err(JsonError::Parse)?;
+        Ok(Self::with_options(value, options))
+    }
+
+    /// Read successive JSON values from a buffered input, including JSON Lines.
+    /// Whitespace and newlines inside a document are allowed. A top-level array
+    /// is one document. Each iteration reads just the next value, and the first
+    /// syntax or input error terminates the stream.
+    ///
+    /// ```
+    /// use rich_rust::renderables::json::{Json, JsonOptions};
+    ///
+    /// let mut records = Json::stream(&b"42\n{\"ok\":true}"[..], JsonOptions::default());
+    /// assert_eq!(records.next().unwrap()?.to_plain_string(), "42");
+    /// assert!(records.next().unwrap().is_ok());
+    /// assert!(records.next().is_none());
+    /// # Ok::<(), rich_rust::renderables::json::JsonError>(())
+    /// ```
+    pub fn stream(
+        reader: impl std::io::BufRead,
+        options: JsonOptions,
+    ) -> impl Iterator<Item = Result<Self, JsonError>> {
+        serde_json::Deserializer::from_reader(reader)
+            .into_iter::<Value>()
+            .map(move |value| {
+                value
+                    .map(|value| Self::with_options(value, options.clone()))
+                    .map_err(JsonError::Parse)
+            })
     }
 
     /// Encode JSON from serializable Rust data (Python Rich `JSON.from_data` equivalent).
