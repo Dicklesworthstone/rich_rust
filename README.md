@@ -361,6 +361,9 @@ diagnostics.print("[yellow]Skipped a row with a missing date[/]");
 The diagnostic console checks stderr for terminal and color support. Its
 Live displays leave piped stdout available for data even with the default
 redirection settings. An explicit `.file(...)` takes precedence over `.stderr(true)`.
+Setting `FORCE_COLOR=1` allows styled output on a standard stream connected to
+a pipe. Live still prints its final snapshot there, and prompts honor their
+noninteractive defaults. Use `.force_terminal(true)` to request terminal controls.
 
 Custom writers default to nonterminal output without automatic ANSI styling.
 Use `.force_terminal(true)` or an explicit `.color_system(...)` when the writer

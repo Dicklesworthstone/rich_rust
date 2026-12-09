@@ -66,22 +66,20 @@ pub fn get_terminal_height() -> usize {
 /// Check if stdout is connected to a terminal.
 #[must_use]
 pub fn is_terminal() -> bool {
-    if force_color_forces_terminal(std::env::var("FORCE_COLOR").ok().as_deref()) {
-        return true;
-    }
     std::io::stdout().is_terminal()
 }
 
 /// Check if stderr is connected to a terminal.
 #[must_use]
 pub fn is_stderr_terminal() -> bool {
-    if force_color_forces_terminal(std::env::var("FORCE_COLOR").ok().as_deref()) {
-        return true;
-    }
     std::io::stderr().is_terminal()
 }
 
-fn force_color_forces_terminal(force_color: Option<&str>) -> bool {
+pub(crate) fn color_is_forced() -> bool {
+    force_color_enabled(std::env::var("FORCE_COLOR").ok().as_deref())
+}
+
+fn force_color_enabled(force_color: Option<&str>) -> bool {
     let Some(force_color) = force_color else {
         return false;
     };
@@ -110,7 +108,7 @@ pub fn is_dumb_terminal() -> bool {
 /// - Otherwise: Standard 16 colors (if terminal)
 #[must_use]
 pub fn detect_color_system() -> Option<ColorSystem> {
-    detect_color_system_with(&read_env_settings(), is_terminal())
+    detect_color_system_with(&read_env_settings(), is_terminal() || color_is_forced())
 }
 
 /// Detect color system with an explicit TTY assumption.
@@ -331,14 +329,14 @@ mod tests {
     }
 
     #[test]
-    fn test_force_color_forces_terminal() {
-        assert!(!force_color_forces_terminal(None));
-        assert!(!force_color_forces_terminal(Some("")));
-        assert!(!force_color_forces_terminal(Some("   ")));
-        assert!(!force_color_forces_terminal(Some("0")));
-        assert!(!force_color_forces_terminal(Some(" 0 ")));
-        assert!(force_color_forces_terminal(Some("1")));
-        assert!(force_color_forces_terminal(Some("true")));
+    fn test_force_color_enabled() {
+        assert!(!force_color_enabled(None));
+        assert!(!force_color_enabled(Some("")));
+        assert!(!force_color_enabled(Some("   ")));
+        assert!(!force_color_enabled(Some("0")));
+        assert!(!force_color_enabled(Some(" 0 ")));
+        assert!(force_color_enabled(Some("1")));
+        assert!(force_color_enabled(Some("true")));
     }
 
     #[test]

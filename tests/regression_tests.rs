@@ -1901,6 +1901,15 @@ fn regression_console_color_output_policy() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        for bytes in [&output.stdout, &output.stderr] {
+            let log = String::from_utf8_lossy(bytes);
+            assert_eq!(log.matches("FORCED_COLOR_FINAL").count(), 1, "{log:?}");
+            assert!(!log.contains("FORCED_COLOR_INTERMEDIATE"), "{log:?}");
+            assert!(
+                !log.contains("\x1b[?25") && !log.contains("\x1b[2K"),
+                "{log:?}"
+            );
+        }
         assert!(
             String::from_utf8_lossy(&output.stdout).contains(&format!("COLOR_POLICY_OK:{case}")),
             "color policy child did not run to completion",
@@ -1918,12 +1927,7 @@ fn regression_console_color_output_policy_child() {
         "auto" | "env_no_color" | "empty_no_color"
     ));
 
-    let builder = || {
-        Console::builder()
-            .width(40)
-            .highlight(false)
-            .file(Box::new(io::sink()))
-    };
+    let builder = || Console::builder().width(40).highlight(false);
     let styled = Segment::styled(
         "visible",
         Style::parse("bold red")
@@ -1964,13 +1968,50 @@ fn regression_console_color_output_policy_child() {
     } else {
         Some(ColorSystem::TrueColor)
     };
-    assert!(builder().build().is_terminal());
-    assert_output(builder().build(), auto_system);
+    for stderr in [false, true] {
+        let console = builder().stderr(stderr).build();
+        assert!(
+            !console.is_terminal(),
+            "FORCE_COLOR promoted a pipe to a TTY"
+        );
+        assert!(!console.is_interactive());
+        assert!(
+            console
+                .capture(|c| c.show_cursor(false).unwrap())
+                .is_empty()
+        );
+        let mut input = io::Cursor::new(b"consume this only on a terminal\n");
+        assert_eq!(
+            Prompt::new("value")
+                .default("fallback")
+                .ask_from(&console, &mut input)
+                .unwrap(),
+            "fallback"
+        );
+        assert_eq!(input.position(), 0);
+        let live = Live::with_options(
+            builder().stderr(stderr).build().shared(),
+            LiveOptions {
+                auto_refresh: false,
+                ..LiveOptions::default()
+            },
+        )
+        .renderable(Text::new("FORCED_COLOR_INTERMEDIATE"));
+        live.start(true).unwrap();
+        live.update(Text::new("FORCED_COLOR_FINAL"), true);
+        live.stop().unwrap();
+        assert_output(console, auto_system);
+    }
+    let custom = builder().file(Box::new(io::sink())).build();
+    assert!(!custom.is_terminal());
+    assert_output(custom, None);
     assert_output(builder().force_terminal(true).build(), auto_system);
     assert_output(builder().force_terminal(false).build(), None);
 
+    let plain_pipe = builder().no_color().build();
+    assert!(!plain_pipe.is_terminal());
+    assert_output(plain_pipe, None);
     for console in [
-        builder().no_color().build(),
         builder().no_color().force_terminal(true).build(),
         builder().force_terminal(true).no_color().build(),
         builder()

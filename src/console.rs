@@ -650,7 +650,9 @@ impl Console {
         } else {
             (Box::new(io::stdout()), terminal::is_terminal())
         };
-        let detected_color_system = if is_terminal {
+        // A colored pipe can carry styled logs without accepting cursor
+        // operations, prompting the user, or starting Live redraws.
+        let detected_color_system = if is_terminal || (standard && terminal::color_is_forced()) {
             terminal::detect_color_system_forced(true)
         } else {
             None
