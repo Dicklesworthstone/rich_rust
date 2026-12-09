@@ -1084,8 +1084,12 @@ fn run_panic_hook_child(case: &str) -> (String, String) {
 }
 
 fn panic_at_known_location() {
-    println!("PANIC_LOCATION={}:{}", file!(), line!() + 1);
-    panic!("[bold]literal panic[/]");
+    #[track_caller]
+    fn raise() {
+        println!("PANIC_LOCATION={}", std::panic::Location::caller());
+        panic!("[bold]literal panic[/]");
+    }
+    raise();
 }
 
 #[test]
@@ -1199,6 +1203,79 @@ fn e2e_panic_hook_preserves_payloads_and_location_on_stderr() {
             .lines()
             .all(|line| rich_rust::cells::cell_len(line) <= 80)
     );
+}
+
+fn underlined_text(segments: &[rich_rust::segment::Segment<'_>]) -> String {
+    segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.attributes.contains(Attributes::UNDERLINE))
+        })
+        .map(|segment| segment.text.as_ref())
+        .collect()
+}
+
+#[test]
+fn traceback_columns_mark_the_original_source_across_tabs_unicode_and_wrapping() {
+    use rich_rust::renderables::traceback::{Traceback, TracebackFrame};
+
+    let mut report = Traceback::new(Vec::new(), "Error", "bad call");
+    let frame = TracebackFrame::new("call", 1)
+        .filename("sample.rs")
+        .source_context("\u{feff}界\tbad(42);\nnext();", 1);
+    // The BOM, wide character, and tab each occupy one source column.
+    report.push_frame_with_columns(frame, 4..=6);
+    let check = |report: &Traceback| {
+        for width in [25, 80] {
+            let console = Console::builder().width(width).build();
+            let segments = report.render(&console, &console.options());
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(plain.contains("sample.rs:1:4"), "{plain}");
+            assert_eq!(underlined_text(&segments), "bad", "{plain}");
+            assert!(
+                plain
+                    .lines()
+                    .all(|line| rich_rust::cells::cell_len(line) <= width),
+                "{plain}"
+            );
+        }
+    };
+    check(&report);
+    #[cfg(feature = "syntax")]
+    check(&report.source_theme("python-rich-default"));
+}
+
+#[test]
+fn traceback_keeps_columns_without_source_and_handles_unknown_or_excess_columns() {
+    use rich_rust::renderables::traceback::{Traceback, TracebackFrame};
+
+    let mut report = Traceback::new(Vec::new(), "Error", "bad call");
+    report.push_frame_with_columns(
+        TracebackFrame::new("read", 8).filename("absent/frame.rs"),
+        13..=13,
+    );
+    report.push_frame_with_columns(TracebackFrame::new("unknown", 7), 0..=20);
+    report.push_frame_with_columns(
+        TracebackFrame::new("end", 2).source_context("abc", 2),
+        2..=usize::MAX,
+    );
+
+    let console = Console::builder().width(100).build();
+    let segments = report.render(&console, &console.options());
+    let plain: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert!(plain.contains("absent/frame.rs:8:13 in read"), "{plain}");
+    assert!(plain.contains("in unknown:7"), "{plain}");
+    assert!(!plain.contains("unknown:7:"), "{plain}");
+    assert_eq!(underlined_text(&segments), "bc");
 }
 
 #[test]

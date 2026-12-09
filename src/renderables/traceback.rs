@@ -39,7 +39,7 @@ use crate::text::Text;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::error::Error;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range, RangeInclusive};
 use std::panic::PanicHookInfo;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -128,10 +128,34 @@ impl TracebackFrame {
     }
 }
 
+/// Optional source coordinates accompany a frame without changing its public
+/// struct-literal representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocatedFrame {
+    frame: TracebackFrame,
+    /// Zero-based, half-open Unicode character offsets before tab expansion.
+    columns: Option<Range<usize>>,
+}
+
+impl LocatedFrame {
+    fn new(frame: TracebackFrame) -> Self {
+        Self {
+            frame,
+            columns: None,
+        }
+    }
+
+    fn set_columns(&mut self, columns: RangeInclusive<usize>) {
+        if self.frame.line != 0 && !columns.is_empty() && *columns.start() > 0 {
+            self.columns = Some((columns.start() - 1)..*columns.end());
+        }
+    }
+}
+
 /// A rendered traceback, inspired by Python Rich.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Traceback {
-    frames: Vec<TracebackFrame>,
+    frames: Vec<LocatedFrame>,
     exception_type: String,
     exception_message: String,
     title: Text,
@@ -354,7 +378,7 @@ impl Traceback {
         exception_message: impl Into<String>,
     ) -> Self {
         Self {
-            frames: frames.into(),
+            frames: frames.into().into_iter().map(LocatedFrame::new).collect(),
             exception_type: exception_type.into(),
             exception_message: exception_message.into(),
             title: markup::render_or_plain(
@@ -432,26 +456,27 @@ impl Traceback {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("non-string panic payload");
+        let mut report = Self::new(Vec::new(), "Panic", message);
         #[cfg(feature = "backtrace")]
-        let frames = if capture {
-            Self::parse_backtrace(&BT::new())
-        } else {
-            Vec::new()
-        };
+        if capture {
+            report.frames = Self::parse_backtrace(&BT::new());
+        }
         #[cfg(not(feature = "backtrace"))]
-        let frames = {
-            let _ = capture;
-            Vec::new()
-        };
-        let mut report = Self::new(frames, "Panic", message);
+        let _ = capture;
         if let Some(location) = info.location() {
             let line = location.line() as usize;
             // Captured stacks can omit symbols or report a different inlined
             // location. Always retain the location supplied by the runtime.
-            if !report.frames.last().is_some_and(|frame| {
-                frame.filename.as_deref() == Some(location.file()) && frame.line == line
+            let column = location.column() as usize;
+            if let Some(entry) = report.frames.last_mut().filter(|entry| {
+                entry.frame.filename.as_deref() == Some(location.file()) && entry.frame.line == line
             }) {
-                report.push_frame(TracebackFrame::new("panic", line).filename(location.file()));
+                entry.set_columns(column..=column);
+            } else {
+                report.push_frame_with_columns(
+                    TracebackFrame::new("panic", line).filename(location.file()),
+                    column..=column,
+                );
             }
         }
         report
@@ -517,7 +542,24 @@ impl Traceback {
 
     /// Push a frame (builder-style).
     pub fn push_frame(&mut self, frame: TracebackFrame) {
-        self.frames.push(frame);
+        self.frames.push(LocatedFrame::new(frame));
+    }
+
+    /// Add a frame with an inclusive, one-based source column range on its
+    /// error line. Columns count Unicode scalar values in the original source;
+    /// a tab is one source character. The first column appears in the location
+    /// header, including when source is unavailable. Visible characters in the
+    /// range are underlined over their existing syntax colors.
+    ///
+    /// A zero start, reversed range, or unknown line leaves the frame unmarked.
+    pub fn push_frame_with_columns(
+        &mut self,
+        frame: TracebackFrame,
+        columns: RangeInclusive<usize>,
+    ) {
+        let mut entry = LocatedFrame::new(frame);
+        entry.set_columns(columns);
+        self.frames.push(entry);
     }
 
     /// Capture the current call stack and create a traceback.
@@ -564,8 +606,9 @@ impl Traceback {
         exception_type: impl Into<String>,
         exception_message: impl Into<String>,
     ) -> Self {
-        let frames = Self::parse_backtrace(bt);
-        Self::new(frames, exception_type, exception_message)
+        let mut report = Self::new(Vec::new(), exception_type, exception_message);
+        report.frames = Self::parse_backtrace(bt);
+        report
     }
 
     /// Parse a backtrace into `TracebackFrame` list.
@@ -573,7 +616,7 @@ impl Traceback {
     /// Filter recognized runtime frames. An unsymbolized frame still carries
     /// a useful instruction pointer, especially in stripped release builds.
     #[cfg(feature = "backtrace")]
-    fn parse_backtrace(bt: &BT) -> Vec<TracebackFrame> {
+    fn parse_backtrace(bt: &BT) -> Vec<LocatedFrame> {
         let mut frames = Vec::new();
 
         for frame in bt.frames() {
@@ -593,7 +636,7 @@ impl Traceback {
                 frame.symbols()
             };
             if symbols.is_empty() {
-                frames.push(TracebackFrame::new(format!("{ip:p}"), 0));
+                frames.push(LocatedFrame::new(TracebackFrame::new(format!("{ip:p}"), 0)));
             }
 
             for symbol in symbols {
@@ -612,7 +655,12 @@ impl Traceback {
                 if let Some(path) = symbol.filename() {
                     frame = frame.filename(path.display().to_string());
                 }
-                frames.push(frame);
+                let mut entry = LocatedFrame::new(frame);
+                if let Some(column) = symbol.colno() {
+                    let column = column as usize;
+                    entry.set_columns(column..=column);
+                }
+                frames.push(entry);
             }
         }
 
@@ -729,12 +777,13 @@ impl Traceback {
 impl Traceback {
     fn source_rows(
         &self,
-        frame: &TracebackFrame,
+        entry: &LocatedFrame,
         source: &str,
         first_line: usize,
         start: usize,
         end: usize,
     ) -> Vec<Vec<Segment<'static>>> {
+        let frame = &entry.frame;
         let start_idx = start - first_line;
         let count = end - start + 1;
         #[cfg(feature = "syntax")]
@@ -742,7 +791,7 @@ impl Traceback {
             use super::Syntax;
 
             let error_line = frame.line - first_line + 1;
-            let syntax = if let Some(filename) = &frame.filename {
+            let mut syntax = if let Some(filename) = &frame.filename {
                 Syntax::from_source_path(source, filename)
             } else {
                 Syntax::new(source, "rust")
@@ -753,6 +802,16 @@ impl Traceback {
                 Style::new().bold(),
                 (error_line, 0)..(error_line, usize::MAX),
             );
+            if (start..=end).contains(&frame.line)
+                && let Some(columns) = &entry.columns
+                && let Some(line) = source.lines().nth(error_line - 1)
+                && let Some(columns) = syntax_columns(line, columns, error_line == 1)
+            {
+                syntax = syntax.stylize_range(
+                    Style::new().underline(),
+                    (error_line, columns.start)..(error_line, columns.end),
+                );
+            }
             let mut rows = split_lines(syntax.render_for_console(0).into_iter());
             // A selected range emits a line ending after its last source row.
             rows.truncate(count);
@@ -765,6 +824,17 @@ impl Traceback {
             .take(count)
             .zip(start..=end)
             .map(|(code, line)| {
+                if line == frame.line
+                    && let Some(columns) = &entry.columns
+                {
+                    let mut text = Text::styled(code, Style::new().bold());
+                    text.stylize(columns.start, columns.end, Style::new().underline());
+                    return text
+                        .render("")
+                        .into_iter()
+                        .map(Segment::into_owned)
+                        .collect();
+                }
                 vec![Segment::new(
                     code.to_owned(),
                     (line == frame.line).then(|| Style::new().bold()),
@@ -800,7 +870,8 @@ impl Traceback {
         let visible = self.frames[..head]
             .iter()
             .chain(&self.frames[head + hidden..]);
-        for (index, frame) in visible.enumerate() {
+        for (index, entry) in visible.enumerate() {
+            let frame = &entry.frame;
             if hidden > 0 && index == head {
                 output.push_line(vec![Segment::new(
                     format!("... {hidden} frames hidden ..."),
@@ -818,6 +889,13 @@ impl Traceback {
             if frame.line != 0 {
                 header.push(Segment::new(":", separator_style.clone()));
                 header.push(Segment::new(frame.line.to_string(), lineno_style.clone()));
+                if let Some(columns) = &entry.columns {
+                    header.push(Segment::new(":", separator_style.clone()));
+                    header.push(Segment::new(
+                        (columns.start + 1).to_string(),
+                        lineno_style.clone(),
+                    ));
+                }
             }
             if frame.filename.is_some() {
                 header.push(Segment::new(" in ", separator_style.clone()));
@@ -856,7 +934,7 @@ impl Traceback {
                 {
                     // Keep the original number gutter even when only its first rows fit.
                     let visible_end = end.min(start.saturating_add(output.remaining - 1));
-                    let rows = self.source_rows(frame, &source, first_line, start, visible_end);
+                    let rows = self.source_rows(entry, &source, first_line, start, visible_end);
                     let line_number_width = end.to_string().len() + 5;
                     for (line_no, code) in (start..=end).zip(rows) {
                         let is_error_line = line_no == frame.line;
@@ -903,6 +981,25 @@ impl Traceback {
 
         ControlFlow::Continue(())
     }
+}
+
+/// Syntax marks are applied after removing a leading BOM and expanding tabs
+/// at four-cell stops. Project the source range through those same operations.
+#[cfg(feature = "syntax")]
+fn syntax_columns(line: &str, columns: &Range<usize>, first_line: bool) -> Option<Range<usize>> {
+    let mut columns = columns.clone();
+    let mut line = line;
+    if first_line && let Some(rest) = line.strip_prefix('\u{feff}') {
+        line = rest;
+        columns = columns.start.saturating_sub(1)..columns.end.saturating_sub(1);
+    }
+    if !line.contains('\t') {
+        return Some(columns);
+    }
+    let mut marked = Text::new(line);
+    marked.stylize(columns.start, columns.end, Style::new().underline());
+    let expanded = marked.expand_tabs(4);
+    expanded.spans().first().map(|span| span.start..span.end)
 }
 
 /// Render frame text only after the enclosing panel allocates its inner width.
@@ -1980,7 +2077,7 @@ mod tests {
 
         traceback.push_frame(TracebackFrame::new("added", 1));
         assert_eq!(traceback.frames.len(), 1);
-        assert_eq!(traceback.frames[0].name, "added");
+        assert_eq!(traceback.frames[0].frame.name, "added");
     }
 
     #[test]
@@ -2211,7 +2308,8 @@ mod tests {
             let traceback = Traceback::capture("Error", "test");
 
             // Should not contain std/core frames
-            for frame in &traceback.frames {
+            for entry in &traceback.frames {
+                let frame = &entry.frame;
                 assert!(
                     !frame.name.starts_with("std::"),
                     "should filter std:: frames: {}",
@@ -2328,7 +2426,7 @@ mod tests {
                 .collect();
             let mut frames = resolved.iter();
             for address in unknown {
-                assert!(frames.any(|frame| frame.name == address));
+                assert!(frames.any(|entry| entry.frame.name == address));
             }
         }
 
