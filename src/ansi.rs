@@ -5,6 +5,7 @@
 //! parity with Rich 13.9.4:
 //! - SGR (`ESC[...m`) for attributes and colors
 //! - OSC 8 hyperlinks to set/clear links (ST or BEL termination)
+//! - Streaming removal of non-text OSC commands, including titles, images and clipboards
 //! - Opaque 7-bit DCS, SOS, PM and APC strings (graphics and device messages)
 //!
 //! The implementation is intentionally lenient: invalid / incomplete sequences are ignored.
@@ -22,8 +23,14 @@ pub(crate) enum ControlStringFilter {
     #[default]
     Text,
     Escape,
-    Payload,
-    PayloadEscape,
+    OscCommand,
+    OscEight,
+    Payload {
+        osc: bool,
+    },
+    PayloadEscape {
+        osc: bool,
+    },
 }
 
 impl ControlStringFilter {
@@ -44,43 +51,71 @@ impl ControlStringFilter {
                     *self = Self::Escape;
                 }
                 Self::Escape if matches!(byte, b'P' | b'X' | b'^' | b'_') => {
-                    // Leave an ignored escape between adjacent visible fragments.
-                    // Removing it entirely could join a malformed CSI/OSC prefix
-                    // to text after the payload and synthesize a color or link.
-                    if !output.is_empty() && !output.ends_with(b"\n") && !output.ends_with(b"\x1b=")
-                    {
-                        output.extend_from_slice(b"\x1b=");
-                    }
+                    Self::separate_fragments(output);
                     bytes = &bytes[1..];
-                    *self = Self::Payload;
+                    *self = Self::Payload { osc: false };
+                }
+                Self::Escape if byte == b']' => {
+                    bytes = &bytes[1..];
+                    *self = Self::OscCommand;
                 }
                 Self::Escape => {
                     output.push(0x1b);
                     *self = Self::Text;
                 }
-                Self::Payload => {
-                    let Some(index) = bytes.iter().position(|b| matches!(b, 0x1b | 0x18 | 0x1a))
+                Self::OscCommand if byte == b'8' => {
+                    bytes = &bytes[1..];
+                    *self = Self::OscEight;
+                }
+                Self::OscEight if byte == b';' => {
+                    // OSC 8 is the one OSC whose payload is needed by Text.
+                    output.extend_from_slice(b"\x1b]8;");
+                    bytes = &bytes[1..];
+                    *self = Self::Text;
+                }
+                Self::OscCommand | Self::OscEight => {
+                    Self::separate_fragments(output);
+                    *self = Self::Payload { osc: true };
+                }
+                Self::Payload { osc } => {
+                    let Some(index) = bytes
+                        .iter()
+                        .position(|&b| matches!(b, 0x1b | 0x18 | 0x1a) || (osc && b == 0x07))
                     else {
                         return;
                     };
                     // ST ends a string. CAN and SUB cancel it.
                     *self = if bytes[index] == 0x1b {
-                        Self::PayloadEscape
+                        Self::PayloadEscape { osc }
                     } else {
                         Self::Text
                     };
                     bytes = &bytes[index + 1..];
                 }
-                Self::PayloadEscape => {
+                Self::PayloadEscape { osc } => {
+                    if osc && !matches!(byte, b'\\' | 0x07 | 0x18 | 0x1a) {
+                        // As in scan_escape, a new ESC aborts a damaged OSC.
+                        // Reprocess this byte as the start of its next command.
+                        *self = Self::Escape;
+                        continue;
+                    }
                     // A quoted ESC pair in a multiplexer payload is data.
-                    *self = if matches!(byte, b'\\' | 0x18 | 0x1a) {
+                    *self = if matches!(byte, b'\\' | 0x18 | 0x1a) || osc {
                         Self::Text
                     } else {
-                        Self::Payload
+                        Self::Payload { osc }
                     };
                     bytes = &bytes[1..];
                 }
             }
+        }
+    }
+
+    fn separate_fragments(output: &mut Vec<u8>) {
+        // Dropping a payload outright could join a damaged CSI prefix to
+        // following text and synthesize a color or link. ESC = is ignored.
+        if !output.is_empty() && !output.ends_with(b"\n") && !output.ends_with(b"\x1b=") {
+            output.extend_from_slice(b"\x1b=");
         }
     }
 
@@ -94,7 +129,9 @@ impl ControlStringFilter {
     fn strip<'a>(&mut self, input: &'a str) -> (Cow<'a, str>, bool) {
         if !self.pending()
             && !input.match_indices('\x1b').any(|(i, _)| {
-                matches!(input.as_bytes().get(i + 1), Some(b'P' | b'X' | b'^' | b'_'))
+                let tail = &input.as_bytes()[i + 1..];
+                matches!(tail.first(), Some(b'P' | b'X' | b'^' | b'_'))
+                    || (tail.starts_with(b"]") && !tail.starts_with(b"]8;"))
             })
         {
             return (Cow::Borrowed(input), true);
@@ -651,6 +688,35 @@ mod tests {
         let last = decoder.decode("next\x1b_Gpending");
         assert_eq!(last[0].plain(), "next");
         assert_eq!(decoder.decode_line("unprinted\x1b\\done").plain(), "done");
+    }
+
+    #[test]
+    fn osc_metadata_is_removed_before_unicode_line_splitting_and_style_decoding() {
+        for command in ["0;title", "52;c;base64", "1337;File=data", "88;extension"] {
+            for end in ["\x07", "\x1b\\", "\u{18}", "\u{1a}"] {
+                let source = format!(
+                    "\x1b[34m\x1b]8;;https://example.org\x07left\x1b]{command}\r\n\u{2028}hidden{end}right\x1b]8;;\x07\ntail"
+                );
+                let text = Text::from_ansi(&source);
+                assert_eq!(text.plain(), "leftright\ntail");
+                for segment in text.render("").iter().filter(|s| !s.text.trim().is_empty()) {
+                    let style = segment.style.as_ref().unwrap();
+                    assert_eq!(style.color, Some(Color::from_ansi(4)));
+                    assert_eq!(
+                        style.link.as_deref(),
+                        (segment.text != "tail").then_some("https://example.org")
+                    );
+                }
+            }
+        }
+
+        let mut decoder = AnsiDecoder::new();
+        assert_eq!(decoder.decode_line("seen\x1b]52;c;hidden").plain(), "seen");
+        assert!(decoder.decode("more\nhidden\x1b").is_empty());
+        assert_eq!(decoder.decode_line("\\again").plain(), "again");
+        let aborted = decoder.decode_line("\x1b]0;broken\x1b[31mred");
+        assert_eq!(aborted.plain(), "red");
+        assert_eq!(aborted.spans()[0].style.color, Some(Color::from_ansi(1)));
     }
 
     #[test]

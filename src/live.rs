@@ -2558,30 +2558,41 @@ mod tests {
             .file(Box::new(buffer.clone()))
             .build()
             .shared();
-        let graphics = b"\x1b_Ga=T;encoded\n\r\x1b[31mdata\x1b\\";
-        for split in 1..graphics.len() {
-            buffer.clear();
-            let mut writer = LiveWriter::new(Arc::clone(&console));
-            writer.write_all(b"before").unwrap();
-            writer.write_all(&graphics[..split]).unwrap();
-            writer.flush().unwrap();
-            assert_eq!(buffer.text(), "", "split {split}");
-            writer.write_all(&graphics[split..]).unwrap();
-            writer.write_all("after界\n".as_bytes()).unwrap();
-            assert_eq!(buffer.text(), "beforeafter界\n", "split {split}");
+        for control in [
+            b"\x1b_Ga=T;encoded\n\r\x1b[31mdata\x1b\\".as_slice(),
+            b"\x1b]1337;File=inline:YWJj\r\nZGVm\x07",
+            b"\x1b]52;c;YWJj\nZGVm\x1b\\",
+        ] {
+            for split in 1..control.len() {
+                buffer.clear();
+                let mut writer = LiveWriter::new(Arc::clone(&console));
+                writer.write_all(b"before").unwrap();
+                writer.write_all(&control[..split]).unwrap();
+                writer.flush().unwrap();
+                assert_eq!(buffer.text(), "", "split {split}");
+                writer.write_all(&control[split..]).unwrap();
+                writer.write_all("after界\n".as_bytes()).unwrap();
+                assert_eq!(buffer.text(), "beforeafter界\n", "split {split}");
+            }
         }
 
-        buffer.clear();
-        let mut writer = LiveWriter::new(console);
-        writer.write_all(b"\x1bP").unwrap();
         let payload = vec![b'q'; 16 * 1024];
-        for _ in 0..32 {
-            writer.write_all(&payload).unwrap();
+        for command in [
+            b"\x1bP".as_slice(),
+            b"\x1b]1337;File=inline:",
+            b"\x1b]52;c;",
+        ] {
+            buffer.clear();
+            let mut writer = LiveWriter::new(Arc::clone(&console));
+            writer.write_all(command).unwrap();
+            for _ in 0..32 {
+                writer.write_all(&payload).unwrap();
+            }
+            assert!(writer.buffer.is_empty());
+            writer.finish().unwrap();
+            writer.write_all(b"next\n").unwrap();
+            assert_eq!(buffer.text(), "next\n");
         }
-        assert_eq!(writer.buffer.as_slice(), b"");
-        writer.finish().unwrap();
-        writer.write_all(b"next\n").unwrap();
-        assert_eq!(buffer.text(), "next\n");
     }
 
     #[test]
