@@ -12,7 +12,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::ansi::{AnsiDecoder, ControlStringFilter};
+use crate::ansi::AnsiStreamDecoder;
 use crate::console::{Console, ConsoleOptions, RenderHook};
 use crate::renderables::{Renderable, Screen, group};
 use crate::segment::{ControlCode, ControlType, Segment, adjust_line_length, split_lines};
@@ -159,9 +159,7 @@ impl Clone for Live {
 #[derive(Clone)]
 pub struct LiveWriter {
     console: Arc<Console>,
-    buffer: Vec<u8>,
-    decoder: AnsiDecoder,
-    control_strings: ControlStringFilter,
+    decoder: AnsiStreamDecoder,
     pending_error: Option<Arc<io::Error>>,
 }
 
@@ -170,9 +168,7 @@ impl LiveWriter {
     pub fn new(console: Arc<Console>) -> Self {
         Self {
             console,
-            buffer: Vec::new(),
-            decoder: AnsiDecoder::new(),
-            control_strings: ControlStringFilter::default(),
+            decoder: AnsiStreamDecoder::new(),
             pending_error: None,
         }
     }
@@ -181,7 +177,7 @@ impl LiveWriter {
     ///
     /// Unlike [`Write::flush`], this treats incomplete UTF-8 as malformed input
     /// and uses replacement characters. Incomplete ANSI commands are discarded
-    /// with the same recovery behavior as [`AnsiDecoder::decode_line`].
+    /// with the same recovery behavior as [`AnsiStreamDecoder::finish`].
     /// A deferred output error is returned before consuming any buffered tail;
     /// call again to finish that tail after handling the error.
     pub fn finish(&mut self) -> io::Result<()> {
@@ -192,35 +188,15 @@ impl LiveWriter {
         if let Some(error) = self.take_error() {
             return Err(error);
         }
-        if end_of_input {
-            self.control_strings.finish(&mut self.buffer);
-        } else if self.control_strings.pending() {
-            return self.console.flush_output();
-        }
-        if self.buffer.is_empty() {
-            return self.console.flush_output();
-        }
-        if !end_of_input && incomplete_utf8_tail(&self.buffer) {
-            return self.console.flush_output();
-        }
-        let remainder = String::from_utf8_lossy(&self.buffer);
-        let line = Self::normalize_trailing_cr(&remainder);
-        let mut decoded = if end_of_input {
-            self.decoder.decode_line(line)
-        } else if let Some(decoded) = self.decoder.decode_line_if_complete(line) {
-            decoded
+        let decoded = if end_of_input {
+            self.decoder.finish()
         } else {
-            return self.console.flush_output();
+            self.decoder.flush()
         };
-        // Consume only an attempted output batch. Deferred fragments above
-        // retain both their source bytes and the decoder's previous state.
-        self.buffer.clear();
-        decoded.end = "\n".to_string();
-        self.print_text(&decoded)
-    }
-
-    fn normalize_trailing_cr(line: &str) -> &str {
-        line.strip_suffix('\r').unwrap_or(line)
+        match decoded {
+            Some(text) => self.print_text(&text),
+            None => self.console.flush_output(),
+        }
     }
 
     fn print_text(&self, text: &Text) -> io::Result<()> {
@@ -245,32 +221,8 @@ impl io::Write for LiveWriter {
         if let Some(error) = self.take_error() {
             return Err(error);
         }
-        // Match Python Rich's FileProxy behavior: buffer until newline, then decode ANSI
-        // and print styled output.
-        // Earlier writes drained every complete line. Search only bytes
-        // appended by this write, even when a control string filters them all.
-        let prefix_len = self.buffer.len();
-        self.control_strings.extend(buf, &mut self.buffer);
-
-        let mut lines: Vec<Text> = Vec::new();
-        let mut consumed = 0;
-        for (offset, byte) in self.buffer[prefix_len..].iter().enumerate() {
-            if *byte != b'\n' {
-                continue;
-            }
-            let index = prefix_len + offset;
-            let line = String::from_utf8_lossy(&self.buffer[consumed..index]);
-            lines.push(
-                self.decoder
-                    .decode_line(Self::normalize_trailing_cr(line.as_ref())),
-            );
-            consumed = index + 1;
-        }
-        if consumed > 0 {
-            // Move the incomplete tail once, regardless of how many complete
-            // lines this write contained.
-            drop(self.buffer.drain(..consumed));
-        }
+        let mut lines = Vec::new();
+        self.decoder.push(buf, |line| lines.push(line));
 
         if !lines.is_empty() {
             let sep = Text::new("\n");
@@ -305,26 +257,6 @@ impl io::Write for LiveWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_buffer(false)
-    }
-}
-
-fn incomplete_utf8_tail(bytes: &[u8]) -> bool {
-    // A truncated UTF-8 sequence has at most three bytes. A continuation
-    // byte from an earlier complete character is skipped just like any other
-    // known invalid prefix in this suffix.
-    let mut bytes = &bytes[bytes.len().saturating_sub(3)..];
-    loop {
-        match std::str::from_utf8(bytes) {
-            Ok(_) => return false,
-            Err(error) => {
-                let Some(invalid_length) = error.error_len() else {
-                    return true;
-                };
-                // Known malformed bytes retain the existing lossy recovery.
-                // Continue checking in case a later code point is incomplete.
-                bytes = &bytes[error.valid_up_to() + invalid_length..];
-            }
-        }
     }
 }
 
@@ -1404,15 +1336,15 @@ impl StdioRedirect {
         // Complete batches already flushed their destination. Avoid redundant
         // empty flushes after restoration: a stopping caller may still hold a
         // standard-stream lock while waiting for this pump to finish.
-        let stdout = if stdout.buffer.is_empty() {
-            Ok(())
-        } else {
+        let stdout = if stdout.decoder.has_buffered_line() {
             stdout.finish()
-        };
-        let stderr = if stderr.buffer.is_empty() {
-            Ok(())
         } else {
+            Ok(())
+        };
+        let stderr = if stderr.decoder.has_buffered_line() {
             stderr.finish()
+        } else {
+            Ok(())
         };
         result.and(stdout).and(stderr)
     }
@@ -2588,7 +2520,7 @@ mod tests {
             for _ in 0..32 {
                 writer.write_all(&payload).unwrap();
             }
-            assert!(writer.buffer.is_empty());
+            assert!(!writer.decoder.has_buffered_line());
             writer.finish().unwrap();
             writer.write_all(b"next\n").unwrap();
             assert_eq!(buffer.text(), "next\n");

@@ -16,10 +16,117 @@ use crate::color::Color;
 use crate::style::{Attributes, Style};
 use crate::text::Text;
 
+/// Decode arbitrarily fragmented bytes from a terminal or subprocess into styled lines.
+///
+/// Each LF (including CRLF) emits one [`Text`] with its separator removed. Other
+/// carriage returns select the most recent progress update on the same line, as
+/// in [`AnsiDecoder::decode_line`]. Styles and hyperlinks carry across lines.
+/// Give stdout and stderr their own decoder when reading independent streams.
+///
+/// [`Self::push`] calls the consumer as each line completes, retaining at most
+/// one unfinished line. Image, clipboard and other opaque control payloads are
+/// discarded as they arrive. A long visible line still needs space for its text.
+///
+/// ```
+/// use rich_rust::ansi::AnsiStreamDecoder;
+///
+/// let mut decoder = AnsiStreamDecoder::new();
+/// let mut lines = Vec::new();
+/// decoder.push(b"\x1b[3", |line| lines.push(line));
+/// decoder.push(b"1merror\x1b[0m\r\ndone", |line| lines.push(line));
+/// lines.extend(decoder.finish());
+/// assert_eq!(lines[0].plain(), "error");
+/// assert_eq!(lines[1].plain(), "done");
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct AnsiStreamDecoder {
+    buffer: Vec<u8>,
+    decoder: AnsiDecoder,
+    control_strings: ControlStringFilter,
+}
+
+impl AnsiStreamDecoder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Consume a chunk and emit each completed line, including empty lines, in order.
+    /// UTF-8 code points and ANSI sequences may cross any number of chunk boundaries.
+    pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(Text)) {
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            self.control_strings.extend(part, &mut self.buffer);
+            if let Some(line) = self.buffer.strip_suffix(b"\n") {
+                let text = self.decoder.decode_line(&stream_line(line));
+                self.buffer.clear();
+                emit(text);
+            }
+        }
+    }
+
+    /// Take an unterminated line if its trailing character and escape sequence
+    /// are complete. An incomplete tail remains pending, including its visible prefix.
+    #[must_use]
+    pub fn flush(&mut self) -> Option<Text> {
+        if self.buffer.is_empty()
+            || self.control_strings.pending()
+            || incomplete_utf8_tail(&self.buffer)
+        {
+            return None;
+        }
+        let text = self
+            .decoder
+            .decode_line_if_complete(&stream_line(&self.buffer))?;
+        self.buffer.clear();
+        Some(text)
+    }
+
+    /// Resolve end of input and take the last line once. Malformed UTF-8 becomes
+    /// U+FFFD and incomplete terminal commands are discarded. A stream ending
+    /// with LF has already emitted its last line. Subsequent input keeps the
+    /// current style, as it does after a flush.
+    #[must_use]
+    pub fn finish(&mut self) -> Option<Text> {
+        self.control_strings.finish(&mut self.buffer);
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let text = self.decoder.decode_line(&stream_line(&self.buffer));
+        self.buffer.clear();
+        Some(text)
+    }
+
+    pub(crate) fn has_buffered_line(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+}
+
+fn stream_line(line: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+fn incomplete_utf8_tail(bytes: &[u8]) -> bool {
+    // A truncated UTF-8 sequence has at most three bytes. A continuation
+    // byte from an earlier complete character is skipped just like any other
+    // known invalid prefix in this suffix.
+    let mut bytes = &bytes[bytes.len().saturating_sub(3)..];
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(_) => return false,
+            Err(error) => {
+                let Some(invalid_length) = error.error_len() else {
+                    return true;
+                };
+                bytes = &bytes[error.valid_up_to() + invalid_length..];
+            }
+        }
+    }
+}
+
 /// Filter non-text terminal protocols before interpreting line separators, UTF-8,
-/// or ANSI styles. A `LiveWriter` may receive either end of a string across writes.
+/// or ANSI styles. The stream may receive either end of a string across writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ControlStringFilter {
+enum ControlStringFilter {
     #[default]
     Text,
     Escape,
@@ -34,11 +141,11 @@ pub(crate) enum ControlStringFilter {
 }
 
 impl ControlStringFilter {
-    pub(crate) fn pending(self) -> bool {
+    fn pending(self) -> bool {
         self != Self::Text
     }
 
-    pub(crate) fn extend(&mut self, mut bytes: &[u8], output: &mut Vec<u8>) {
+    fn extend(&mut self, mut bytes: &[u8], output: &mut Vec<u8>) {
         while let Some(&byte) = bytes.first() {
             match *self {
                 Self::Text => {
@@ -119,7 +226,7 @@ impl ControlStringFilter {
         }
     }
 
-    pub(crate) fn finish(&mut self, output: &mut Vec<u8>) {
+    fn finish(&mut self, output: &mut Vec<u8>) {
         if *self == Self::Escape {
             output.push(0x1b);
         }
@@ -249,7 +356,7 @@ impl AnsiDecoder {
 
     /// Decode a buffered line only when its final escape sequence is complete.
     /// An incomplete line leaves all style and hyperlink state untouched.
-    pub(crate) fn decode_line_if_complete(&mut self, line: &str) -> Option<Text> {
+    fn decode_line_if_complete(&mut self, line: &str) -> Option<Text> {
         let mut control_strings = self.control_strings;
         let (visible, complete) = control_strings.strip(line);
         if !complete {
@@ -627,6 +734,72 @@ fn style_with_bg(color: Color) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_chunks_emit_styled_subprocess_lines_at_any_byte_boundary() {
+        let source = "progress\r\x1b[34m界\x1b]8;;https://example.org\x07link\r\n\n\
+                      \x1b]1337;File=inline:image\npayload\x1b\\tail\x1b]8;;\x07\x1b[0m!";
+        for chunk_size in 1..=source.len() {
+            let mut decoder = AnsiStreamDecoder::new();
+            let mut lines = Vec::new();
+            for chunk in source.as_bytes().chunks(chunk_size) {
+                decoder.push(chunk, |line| lines.push(line));
+            }
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].plain(), "界link");
+            assert!(lines[1].is_empty());
+            let spans = lines[0].spans();
+            assert_eq!(spans[0].style.color, Some(Color::from_ansi(4)));
+            assert!(spans[0].style.link.is_none());
+            assert_eq!(spans[1].style.link.as_deref(), Some("https://example.org"));
+            let tail = decoder.finish().unwrap();
+            assert_eq!(tail.plain(), "tail!");
+            assert_eq!(tail.spans()[0].style, spans[1].style);
+            assert_eq!(tail.spans()[0].end, 4);
+            assert!(decoder.finish().is_none());
+        }
+    }
+
+    #[test]
+    fn stream_flush_preserves_incomplete_input_and_releases_finished_lines_once() {
+        let mut decoder = AnsiStreamDecoder::new();
+        let mut lines = Vec::new();
+        decoder.push(b"complete\nutf8 \xe7\x95", |line| lines.push(line));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].plain(), "complete");
+        assert!(decoder.flush().is_none());
+        decoder.push(b"\x8c\x1b[3", |_| panic!("incomplete ANSI"));
+        assert!(decoder.flush().is_none());
+        decoder.push(b"1mred", |_| panic!("no newline"));
+        let line = decoder.flush().unwrap();
+        assert_eq!(line.plain(), "utf8 界red");
+        assert_eq!(line.spans()[0].style.color, Some(Color::from_ansi(1)));
+        assert!(decoder.flush().is_none());
+        decoder.push(b"tail\xff\xf0", |_| panic!("no newline"));
+        assert!(decoder.flush().is_none());
+        let tail = decoder.finish().unwrap();
+        assert_eq!(tail.plain(), "tail��");
+        assert_eq!(tail.spans()[0].style.color, Some(Color::from_ansi(1)));
+        assert!(decoder.finish().is_none());
+    }
+
+    #[test]
+    fn a_bulk_read_buffers_only_its_longest_line() {
+        let records = 4096;
+        let mut input = b"record\n".repeat(records);
+        input.extend_from_slice(b"tail");
+        let mut decoder = AnsiStreamDecoder::new();
+        let mut count = 0;
+        decoder.push(&input, |line| {
+            assert_eq!(line.plain(), "record");
+            count += 1;
+        });
+        assert_eq!(count, records);
+        assert_eq!(decoder.buffer, b"tail");
+        // A completed bulk read should never leave a chunk-sized allocation.
+        assert!(decoder.buffer.capacity() < 1024);
+        assert_eq!(decoder.finish().unwrap().plain(), "tail");
+    }
 
     #[test]
     fn device_payloads_do_not_become_text_lines_colors_or_links() {

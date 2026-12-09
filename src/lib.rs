@@ -189,7 +189,7 @@ pub mod theme;
 
 /// Re-exports for convenient usage
 pub mod prelude {
-    pub use crate::ansi::AnsiDecoder;
+    pub use crate::ansi::{AnsiDecoder, AnsiStreamDecoder};
     pub use crate::r#box::BoxChars;
     pub use crate::color::{
         Color, ColorSystem, ColorTriplet, ColorType, DEFAULT_TERMINAL_THEME, DIMMED_MONOKAI,
