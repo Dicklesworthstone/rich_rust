@@ -36,6 +36,96 @@ impl fmt::Display for MarkupError {
 
 impl std::error::Error for MarkupError {}
 
+/// A property of a rendered style that Rich markup cannot express verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkupEncodeError {
+    /// Application-specific style metadata.
+    Metadata,
+    /// An explicit OSC 8 hyperlink ID.
+    HyperlinkId,
+    /// A hyperlink containing a tag delimiter or leading/trailing whitespace.
+    HyperlinkTarget,
+    /// A color or attribute combination without an equivalent style definition.
+    Style,
+}
+
+impl fmt::Display for MarkupEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Metadata => "Rich markup cannot encode style metadata",
+            Self::HyperlinkId => "Rich markup cannot encode an explicit hyperlink ID",
+            Self::HyperlinkTarget => "Rich markup cannot preserve this hyperlink target",
+            Self::Style => "Rich markup cannot represent this color or attribute combination",
+        })
+    }
+}
+
+impl std::error::Error for MarkupEncodeError {}
+
+fn encode_style(mut style: Style) -> Result<String, MarkupEncodeError> {
+    if style.meta.is_some() {
+        return Err(MarkupEncodeError::Metadata);
+    }
+    if style.link_id.is_some() {
+        return Err(MarkupEncodeError::HyperlinkId);
+    }
+    let link = style.link.take();
+    let mut tag = if style.is_null() || style == Style::default() {
+        String::new()
+    } else {
+        let definition = style.to_string();
+        // Style and Color have public fields. Check the representation before
+        // emitting it, including for colors downgraded to a Windows palette.
+        if Style::parse(&definition).ok().as_ref() != Some(&style) {
+            return Err(MarkupEncodeError::Style);
+        }
+        definition
+    };
+    if let Some(url) = link {
+        if url.contains(['[', ']']) || url.trim() != url {
+            return Err(MarkupEncodeError::HyperlinkTarget);
+        }
+        if !tag.is_empty() {
+            tag.push(' ');
+        }
+        tag.push_str("link=");
+        tag.push_str(&url);
+    }
+    Ok(tag)
+}
+
+pub(crate) fn encode(text: &Text) -> Result<String, MarkupEncodeError> {
+    let mut markup = String::with_capacity(text.plain().len());
+    let mut active_tag = String::new();
+    let mut run_start = 0;
+    let mut pos = 0;
+    for segment in text.render("") {
+        let tag = encode_style(segment.style.unwrap_or_default())?;
+        if tag != active_tag {
+            markup.push_str(&escape_before_tag(&text.plain()[run_start..pos]));
+            if !active_tag.is_empty() {
+                markup.push_str("[/]");
+            }
+            if !tag.is_empty() {
+                markup.push('[');
+                markup.push_str(&tag);
+                markup.push(']');
+            }
+            active_tag = tag;
+            run_start = pos;
+        }
+        pos += segment.text.len();
+    }
+    let tail = &text.plain()[run_start..];
+    if active_tag.is_empty() {
+        markup.push_str(&escape(tail));
+    } else {
+        markup.push_str(&escape_before_tag(tail));
+        markup.push_str("[/]");
+    }
+    Ok(markup)
+}
+
 /// A parsed tag from markup.
 #[derive(Debug, Clone)]
 pub struct Tag {

@@ -556,6 +556,45 @@ impl Default for FromAnsiOptions {
 }
 
 impl Text {
+    /// Parse Rich markup into styled text, preserving literal emoji shortcodes.
+    ///
+    /// Style tags use the built-in style parser. For named theme styles, use
+    /// [`crate::markup::render_with_style_resolver`] with a Console's resolver.
+    ///
+    /// # Errors
+    ///
+    /// Returns a markup error for a closing tag with no matching open tag.
+    pub fn from_markup(markup: &str) -> Result<Self, crate::markup::MarkupError> {
+        crate::markup::render(markup)
+    }
+
+    /// Encode the text and its effective styles as a Rich markup string.
+    ///
+    /// Parsing the result with [`Self::from_markup`] preserves the characters
+    /// and the combined colors, attributes, and hyperlink at each character.
+    /// The original span boundaries, wrapping settings, and print terminator
+    /// belong to the `Text` object and are not part of the markup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::markup::MarkupEncodeError`] for unrepresentable style
+    /// metadata, explicit hyperlink IDs, tag-delimited URLs, or a style with
+    /// no equivalent markup definition.
+    ///
+    /// ```
+    /// use rich_rust::{style::Style, text::Text};
+    ///
+    /// let mut text = Text::new("build ");
+    /// text.append_styled("[ok]", Style::new().bold());
+    /// let markup = text.to_markup()?;
+    /// assert_eq!(markup, r"build [bold]\[ok][/]");
+    /// assert_eq!(Text::from_markup(&markup)?.plain(), text.plain());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn to_markup(&self) -> Result<String, crate::markup::MarkupEncodeError> {
+        crate::markup::encode(self)
+    }
+
     /// Create a [`Text`] object from a string containing ANSI escape codes.
     ///
     /// Python reference: `rich.text.Text.from_ansi` + `rich.ansi.AnsiDecoder`.

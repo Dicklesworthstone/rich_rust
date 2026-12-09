@@ -1784,3 +1784,89 @@ fn e2e_text_validation_summary() {
 
     tracing::info!("=== TEXT MODULE MATCHES RICH_SPEC.md ===");
 }
+
+mod markup_round_trip {
+    use super::*;
+    use rich_rust::markup::MarkupEncodeError;
+    use rich_rust::style::Attributes;
+
+    fn characters(text: &Text) -> Vec<(char, Style)> {
+        text.render("")
+            .into_iter()
+            .flat_map(|segment| {
+                let style = segment.style.unwrap_or_default();
+                segment
+                    .text
+                    .chars()
+                    .map(|ch| (ch, style.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn crossing_overlays_keep_actual_render_precedence_and_link_targets() {
+        let mut text = Text::new("A界 [ok] e\u{301}\n🦀\\Z");
+        text.set_style(Style::parse("bold #0000ff on color(118)").unwrap());
+        text.stylize(2, 11, Style::parse("italic red").unwrap());
+        text.stylize(0, 6, Style::new().not(Attributes::BOLD));
+        text.stylize(4, 12, Style::new().link("https://Example/X?q=A=b &x=2"));
+        text.stylize_before(0, text.len(), Style::new().underline());
+        let markup = text.to_markup().unwrap();
+        let decoded = Text::from_markup(&markup).unwrap();
+        assert_eq!(decoded.plain(), text.plain());
+        assert_eq!(characters(&decoded), characters(&text));
+        assert!(markup.contains("link=https://Example/X?q=A=b &x=2"));
+    }
+
+    #[test]
+    fn tag_looking_literals_and_backslashes_survive_every_style_boundary() {
+        for plain in [
+            r"\[bold]",
+            r"[b]a[/]",
+            r"\[12][",
+            r"\\",
+            r"[/]\\",
+            "界[🦀]",
+            ":wave:\n",
+        ] {
+            let len = plain.chars().count();
+            for start in 0..=len {
+                for end in start..=len {
+                    let mut original = Text::new(plain);
+                    original.stylize(start, end, Style::new().bold());
+                    let encoded = original.to_markup().unwrap();
+                    let decoded = Text::from_markup(&encoded).unwrap();
+                    assert_eq!(characters(&original), characters(&decoded), "{encoded:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encodes_only_style_changes_and_reports_unrepresentable_data() {
+        let mut text = Text::new("read [ok]");
+        text.stylize(0, 4, Style::new().bold());
+        text.stylize(1, 3, Style::new().bold());
+        assert_eq!(text.to_markup().unwrap(), r"[bold]read[/] \[ok]");
+        assert_eq!(Text::new("").to_markup().unwrap(), "");
+        assert!(Text::from_markup("[/red]").is_err());
+        for (style, expected) in [
+            (Style::new().meta(vec![1, 2]), MarkupEncodeError::Metadata),
+            (
+                Style::new().link_with_id("https://example.com", "x"),
+                MarkupEncodeError::HyperlinkId,
+            ),
+            (
+                Style::new().link("https://[::1]"),
+                MarkupEncodeError::HyperlinkTarget,
+            ),
+            (
+                Style::new().link(" trailing "),
+                MarkupEncodeError::HyperlinkTarget,
+            ),
+        ] {
+            assert_eq!(Text::styled("a", style).to_markup(), Err(expected));
+        }
+    }
+}
