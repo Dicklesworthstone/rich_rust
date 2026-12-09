@@ -124,6 +124,7 @@
 //!   value model.
 
 use std::fmt::Write as _;
+use std::io::{self, Read};
 
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer as _, Serialize};
@@ -445,7 +446,8 @@ impl Json {
         reader: impl std::io::Read,
         options: JsonOptions,
     ) -> Result<Self, JsonError> {
-        let raw: Box<RawValue> = serde_json::from_reader(reader).map_err(JsonError::Parse)?;
+        let raw: Box<RawValue> =
+            serde_json::from_reader(JsonDepthReader::new(reader)).map_err(JsonError::Parse)?;
         Self::from_str_with_options(raw.get(), options)
     }
 
@@ -467,7 +469,7 @@ impl Json {
         reader: impl std::io::BufRead,
         options: JsonOptions,
     ) -> impl Iterator<Item = Result<Self, JsonError>> {
-        serde_json::Deserializer::from_reader(reader)
+        serde_json::Deserializer::from_reader(JsonDepthReader::new(reader))
             .into_iter::<SourceValue>()
             .map(move |value| {
                 value
@@ -476,11 +478,13 @@ impl Json {
             })
     }
 
-    /// Encode JSON from serializable Rust data (Python Rich `JSON.from_data` equivalent).
+    /// Encode structured Rust data using [`serde_json::to_value`]. When the input
+    /// is already a [`RawValue`], pass `raw.get()` to [`Self::from_str`] to apply
+    /// the same number and object-key handling as a JSON file.
     ///
     /// # Errors
     ///
-    /// Returns an error if serialization fails (e.g. non-finite floats).
+    /// Returns an error if the input cannot be represented as a JSON value.
     pub fn from_data<T: Serialize>(data: &T) -> Result<Self, JsonError> {
         let value = serde_json::to_value(data).map_err(JsonError::Serialize)?;
         Ok(Self::new(value))
@@ -931,6 +935,82 @@ impl<'de> Deserialize<'de> for SourceValue {
     }
 }
 
+// Match serde_json's default maximum of 127 open containers.
+const MAX_JSON_DEPTH: usize = 127;
+
+/// RawValue frames a document before deserializing it and skips serde_json's
+/// normal depth checks. Reject an over-deep stream as soon as the offending
+/// opening delimiter arrives, even when a pipe stays open without sending EOF.
+struct JsonDepthReader<R> {
+    inner: R,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    exceeded: bool,
+}
+
+impl<R> JsonDepthReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            depth: 0,
+            quoted: false,
+            escaped: false,
+            exceeded: false,
+        }
+    }
+
+    fn accept(&mut self, byte: u8) -> bool {
+        if self.quoted {
+            if self.escaped {
+                self.escaped = false;
+            } else {
+                self.escaped = byte == b'\\';
+                self.quoted = byte != b'"';
+            }
+        } else {
+            match byte {
+                b'"' => self.quoted = true,
+                b'[' | b'{' => {
+                    if self.depth == MAX_JSON_DEPTH {
+                        return false;
+                    }
+                    self.depth += 1;
+                }
+                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+impl<R: Read> Read for JsonDepthReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let depth_error = || io::Error::new(io::ErrorKind::InvalidData, "recursion limit exceeded");
+        if self.exceeded {
+            return Err(depth_error());
+        }
+        let count = self.inner.read(buffer)?;
+        for (index, &byte) in buffer[..count].iter().enumerate() {
+            if !self.accept(byte) {
+                self.exceeded = true;
+                // Deliver a valid prefix, including any complete earlier records,
+                // before the parser encounters the error on its next read.
+                return if index == 0 {
+                    Err(depth_error())
+                } else {
+                    Ok(index)
+                };
+            }
+        }
+        Ok(count)
+    }
+}
+
 fn parse_json_source(source: &str) -> serde_json::Result<Value> {
     // With arbitrary_precision and raw_value, Value::deserialize interprets
     // certain first object keys as internal tokens. A JSON Unicode escape can
@@ -941,7 +1021,7 @@ fn parse_json_source(source: &str) -> serde_json::Result<Value> {
     if !possible_marker {
         return serde_json::from_str(source);
     }
-    parse_literal_node(source, 127)
+    parse_literal_node(source, MAX_JSON_DEPTH)
 }
 
 fn parse_literal_node(source: &str, remaining_depth: usize) -> serde_json::Result<Value> {
@@ -1027,6 +1107,33 @@ impl std::error::Error for JsonError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_reader_counts_only_unquoted_delimiters_and_delivers_the_valid_prefix() {
+        // Escaped quotes, literal backslashes and unmatched brackets in strings
+        // remain data even when a read stops in the middle of an escape.
+        let quoted = serde_json::to_string(&format!("{}\\\"{{}}\\\\", "[".repeat(200))).unwrap();
+        let prefix = format!("[{quoted}]\n{}", "[".repeat(MAX_JSON_DEPTH));
+        let bytes = format!("{prefix}{{");
+        for chunk in [1, 2, 3, 1024] {
+            let mut reader = JsonDepthReader::new(bytes.as_bytes());
+            let mut buffer = vec![0; chunk];
+            let mut seen = Vec::new();
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => panic!("nesting violation was accepted"),
+                    Ok(n) => seen.extend_from_slice(&buffer[..n]),
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(seen, prefix.as_bytes());
+            assert_eq!(reader.read(&mut []).unwrap(), 0);
+            assert!(reader.read(&mut buffer).is_err());
+        }
+    }
 
     #[test]
     fn test_json_null() {

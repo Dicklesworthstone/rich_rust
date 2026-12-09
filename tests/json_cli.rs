@@ -109,6 +109,18 @@ fn stream_outputs_each_completed_value_before_eof_and_reports_a_later_parse_erro
 }
 
 #[test]
+fn streaming_preserves_unbounded_numbers_and_literal_keys() {
+    let source = br#"18446744073709551617
+{"\u0024serde_json::private::Number":"123","id":-9223372036854775809}"#;
+    let result = pipe(&["--stream", "--compact", "-"], source);
+    assert!(result.status.success() && result.stderr.is_empty());
+    assert_eq!(
+        result.stdout,
+        b"18446744073709551617\n{\"$serde_json::private::Number\": \"123\", \"id\": -9223372036854775809}\n"
+    );
+}
+
+#[test]
 fn strict_input_rejects_extra_values_and_stream_accepts_an_empty_sequence() {
     for source in [b"12 34".as_slice(), b""] {
         let invalid = pipe(&["-"], source);
@@ -129,4 +141,35 @@ fn strict_input_rejects_extra_values_and_stream_accepts_an_empty_sequence() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty() && !output.stderr.is_empty());
     }
+}
+
+#[test]
+fn overnested_live_record_fails_while_the_producer_is_still_connected() {
+    let mut child = viewer()
+        .args(["--stream", "--compact", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"17\n").unwrap();
+    input.write_all(&[b'['; 128]).unwrap();
+    input.flush().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            drop(input);
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("reader waited for EOF after the nesting limit was exceeded");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"17\n");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("record 2") && message.contains("recursion limit"));
 }
