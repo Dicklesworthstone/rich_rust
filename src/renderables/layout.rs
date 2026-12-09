@@ -9,7 +9,7 @@ use std::{
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
-use crate::segment::{Segment, adjust_line_length};
+use crate::segment::Segment;
 use crate::sync::lock_recover;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
@@ -413,25 +413,50 @@ impl Layout {
             return self.render_leaf(console, options, region);
         }
 
-        let mut rendered_children = Vec::new();
+        let mut lines: Vec<Vec<Segment<'static>>> = Vec::new();
+        let mut filled_width = 0;
         for (child_region, child) in child_regions {
             // Divide the complete allocation so clipping cannot move split
             // boundaries. Only children intersecting the prefix need render.
             let remaining = visible_height.saturating_sub(child_region.y - region.y);
             if remaining == 0 {
-                continue;
+                break;
             }
             let child_options = options
                 .update_dimensions(child_region.width, child_region.height)
                 .update_height_limit(remaining.min(child_region.height));
             let child_lines = child.render_region(console, &child_options, child_region);
-            rendered_children.push((child_region, child_lines));
+            match self.splitter {
+                // Child rows already fill exactly their allocated width and
+                // visible height. Vertical splits concatenate these blocks.
+                LayoutSplitter::Column => lines.extend(child_lines),
+                LayoutSplitter::Row => {
+                    filled_width += child_region.width;
+                    if lines.is_empty() {
+                        lines = child_lines;
+                    } else {
+                        for (row, child_row) in lines.iter_mut().zip(child_lines) {
+                            row.extend(child_row);
+                        }
+                    }
+                }
+            }
         }
 
-        merge_children(
-            Region::new(region.x, region.y, region.width, visible_height),
-            &rendered_children,
-        )
+        // If every child has a fixed size, its siblings may leave some of
+        // the parent's width or height unused. Paint that tail with spaces.
+        if self.splitter == LayoutSplitter::Row && filled_width < region.width {
+            let filler = Segment::new(" ".repeat(region.width - filled_width), None);
+            for line in &mut lines {
+                line.push(filler.clone());
+            }
+        } else if lines.len() < visible_height {
+            lines.resize(
+                visible_height,
+                vec![Segment::new(" ".repeat(region.width), None)],
+            );
+        }
+        lines
     }
 
     fn render_leaf(
@@ -742,45 +767,6 @@ fn placeholder_segments(name: Option<&str>, width: usize, height: usize) -> Vec<
         .into_iter()
         .map(Segment::into_owned)
         .collect()
-}
-
-fn merge_children(
-    region: Region,
-    children: &[(Region, Vec<Vec<Segment<'static>>>)],
-) -> Vec<Vec<Segment<'static>>> {
-    let mut lines: Vec<Vec<Segment<'static>>> = Vec::with_capacity(region.height);
-    for row in 0..region.height {
-        let mut line = Vec::new();
-        let mut cursor = 0usize;
-        let abs_row = region.y + row;
-
-        let mut children_for_row: Vec<(usize, &Vec<Segment<'static>>)> = Vec::new();
-        for (child_region, child_lines) in children {
-            if abs_row >= child_region.y && abs_row < child_region.y + child_region.height {
-                let child_line = &child_lines[abs_row - child_region.y];
-                // Store relative x offset
-                children_for_row.push((child_region.x - region.x, child_line));
-            }
-        }
-
-        children_for_row.sort_by_key(|(x, _)| *x);
-        for (x, child_line) in children_for_row {
-            if x > cursor {
-                line.push(Segment::new(" ".repeat(x - cursor), None));
-                cursor = x;
-            }
-            line.extend(child_line.clone());
-            cursor =
-                cursor.saturating_add(child_line.iter().map(Segment::cell_length).sum::<usize>());
-        }
-
-        if cursor < region.width {
-            line.push(Segment::new(" ".repeat(region.width - cursor), None));
-        }
-
-        lines.push(adjust_line_length(line, region.width, None, true));
-    }
-    lines
 }
 
 fn divide_row<'a>(children: &[&'a Layout], region: Region) -> Vec<(Region, &'a Layout)> {

@@ -134,6 +134,47 @@ fn region_map_never_renders_and_distinguishes_unnamed_and_unallocated_cells() {
 }
 
 #[test]
+fn nested_splits_preserve_styled_rows_and_fill_unused_fixed_space() {
+    let console = Console::new();
+    let link = Style::new().bold().link("https://example.org/");
+    let mut row = Layout::new().size(3);
+    row.split_row(vec![
+        Layout::from_renderable(Text::styled("界x\n\ny", link.clone())).size(3),
+        Layout::from_renderable(Text::new("A\nB")).size(1),
+    ]);
+    let mut root = Layout::new();
+    root.split_column(vec![row, Layout::from_renderable("last").size(1)]);
+
+    let options = console.options().update_dimensions(6, 5);
+    let rows = |options: &ConsoleOptions| {
+        let output = root.render(&console, options);
+        let lines = rich_rust::segment::split_lines(output.into_iter());
+        lines
+            .into_iter()
+            .map(|line| {
+                for segment in &line {
+                    if segment.text.contains('界') || segment.text.contains('y') {
+                        assert_eq!(segment.style.as_ref(), Some(&link));
+                    }
+                }
+                line.into_iter()
+                    .map(|s| s.text.into_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(&options),
+        ["界xA  ", "   B  ", "y     ", "last  ", "      "]
+    );
+    // A truncated Layout emits a newline after its last visible row.
+    assert_eq!(
+        rows(&options.update_height_limit(2)),
+        ["界xA  ", "   B  ", ""]
+    );
+}
+
+#[test]
 fn shared_dashboard_updates_live_content_geometry_and_individual_panes() {
     let buffer = Buffer::default();
     let console = Console::builder()
