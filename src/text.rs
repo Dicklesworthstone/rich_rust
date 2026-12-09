@@ -1404,12 +1404,17 @@ impl Text {
     /// Render text to segments.
     #[must_use]
     pub fn render<'a>(&'a self, end: &'a str) -> Vec<Segment<'a>> {
-        if self.plain.is_empty() {
-            return if end.is_empty() {
-                Vec::new()
-            } else {
-                vec![Segment::new(end, None)]
-            };
+        if self.spans.is_empty() {
+            let mut segments = Vec::with_capacity(
+                usize::from(!self.plain.is_empty()) + usize::from(!end.is_empty()),
+            );
+            if !self.plain.is_empty() {
+                segments.push(Segment::new(self.plain(), Some(self.style.clone())));
+            }
+            if !end.is_empty() {
+                segments.push(Segment::new(end, None));
+            }
+            return segments;
         }
 
         // Build event map: position -> list of (span_index, is_start)
@@ -1419,27 +1424,29 @@ impl Text {
             events.entry(span.end).or_default().push((idx, false));
         }
 
-        // Map character indices to byte indices for slicing
-        let mut byte_indices: Vec<usize> = Vec::with_capacity(self.length + 1);
-        for (i, _) in self.plain.char_indices() {
-            byte_indices.push(i);
-        }
-        byte_indices.push(self.plain.len());
-
         // Pre-allocate based on expected sizes to minimize reallocations
         let mut result = Vec::with_capacity(self.spans.len() + 2);
         let mut active_spans: Vec<usize> = Vec::with_capacity(self.spans.len());
         let mut style_cache: HashMap<u64, Style> = HashMap::with_capacity(self.spans.len() + 1);
         let mut pos = 0;
+        let mut remaining = self.plain();
 
         for (event_pos, span_events) in events {
             // Emit text before this event
             if event_pos > pos && pos < self.length {
-                let start_byte = byte_indices[pos];
                 let end_char_idx = event_pos.min(self.length);
-                let end_byte = byte_indices[end_char_idx];
-
-                let text_slice = &self.plain[start_byte..end_byte];
+                // Walk forward only to the next boundary. The final slice can
+                // use its known byte length without scanning the text at all.
+                let end_byte = if end_char_idx == self.length {
+                    remaining.len()
+                } else {
+                    remaining
+                        .char_indices()
+                        .nth(end_char_idx - pos)
+                        .map_or(remaining.len(), |(byte, _)| byte)
+                };
+                let (text_slice, rest) = remaining.split_at(end_byte);
+                remaining = rest;
                 let style = self.compute_style(&active_spans, &mut style_cache);
                 result.push(Segment::new(text_slice, Some(style)));
                 pos = event_pos;
@@ -1471,12 +1478,9 @@ impl Text {
         }
 
         // Emit remaining text
-        if pos < self.length {
-            let start_byte = byte_indices[pos];
-            let end_byte = byte_indices[self.length];
-            let text_slice = &self.plain[start_byte..end_byte];
+        if !remaining.is_empty() {
             let style = self.compute_style(&active_spans, &mut style_cache);
-            result.push(Segment::new(text_slice, Some(style)));
+            result.push(Segment::new(remaining, Some(style)));
         }
 
         // Append end string
