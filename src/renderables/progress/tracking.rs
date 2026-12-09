@@ -4,11 +4,13 @@
 //! removed or its count overflows, the adapter records the first tracking error
 //! and stops updating that task, while iteration and I/O remain usable.
 
-use super::{Progress, ProgressError, TaskId};
+use super::{Progress, ProgressError, TaskId, TaskOptions};
 use crate::text::Text;
 use std::fmt;
-use std::io::{self, BufRead, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 use std::iter::FusedIterator;
+use std::path::Path;
 
 struct Tracker {
     progress: Progress,
@@ -151,6 +153,7 @@ impl Progress {
             inner: reader,
             tracker: Tracker::new(self.clone(), task_id)?,
             buffered: 0,
+            track_seeks: false,
         })
     }
 
@@ -177,7 +180,77 @@ impl Progress {
                 error: None,
             },
             buffered: 0,
+            track_seeks: false,
         }
+    }
+
+    /// Open a file for buffered reading and display its position in a new task.
+    ///
+    /// The size comes from the open handle. Buffered reads, including
+    /// [`BufRead::lines`], count bytes as the caller consumes them. Seeking
+    /// backward reopens a completed task. An open or metadata error leaves the
+    /// task list untouched. See [`Self::track_file`] for streams and timing.
+    ///
+    /// ```no_run
+    /// use rich_rust::{Console, renderables::Progress};
+    /// use std::io::BufRead;
+    ///
+    /// let progress = Progress::new(Console::new().shared());
+    /// let records = progress.open("records.jsonl", "Reading records")?;
+    /// progress.start()?;
+    /// for line in records.lines() {
+    ///     let _record = line?; // Process this record.
+    /// }
+    /// progress.stop()?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn open(
+        &self,
+        path: impl AsRef<Path>,
+        description: impl Into<Text>,
+    ) -> io::Result<ProgressReader<BufReader<File>>> {
+        self.track_file(File::open(path)?, description)
+    }
+
+    /// Track the position of an already-open regular file, starting at its
+    /// current offset. Its initial length supplies the total; callers can
+    /// update the total if the file grows. Successful seeks set the completed
+    /// count to the new absolute position. Reads after a rewind count from
+    /// that position, including when a previously finished task is reopened.
+    ///
+    /// Pipes and devices use an unknown total and count bytes consumed.
+    /// Opening or reading never starts or stops the live display.
+    pub fn track_file(
+        &self,
+        mut file: File,
+        description: impl Into<Text>,
+    ) -> io::Result<ProgressReader<BufReader<File>>> {
+        let metadata = file.metadata()?;
+        if metadata.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::IsADirectory));
+        }
+        if !metadata.is_file() {
+            return Ok(self.track_read(BufReader::new(file), description, None));
+        }
+        let position = file.stream_position()?;
+        let task_id = self.add_task_with_options(
+            description,
+            TaskOptions {
+                total: Some(metadata.len()),
+                completed: position,
+                ..TaskOptions::default()
+            },
+        );
+        Ok(ProgressReader {
+            inner: BufReader::new(file),
+            tracker: Tracker {
+                progress: self.clone(),
+                task_id,
+                error: None,
+            },
+            buffered: 0,
+            track_seeks: true,
+        })
     }
 
     /// Count bytes accepted by a writer into an existing task.
@@ -331,8 +404,10 @@ impl<I: Iterator> FusedIterator for ProgressIterator<I> {}
 /// a successful read with an error that could cause data loss on retry.
 ///
 /// `BufRead::fill_buf` peeks without advancing progress; matching `consume` calls
-/// count only the observed buffered bytes. Seeks change position without adding
-/// work, and rereading bytes counts another transfer. Buffered consumption
+/// count only the observed buffered bytes. With [`Progress::wrap_read`] or
+/// [`Progress::track_read`], seeks do not add work and rereading counts another
+/// transfer. Files opened with [`Progress::open`] or [`Progress::track_file`]
+/// track their logical position across seeks instead. Buffered consumption
 /// requires a successful `fill_buf` through this adapter after a seek, read
 /// error, or direct mutable access to the underlying reader.
 #[derive(Debug)]
@@ -341,6 +416,8 @@ pub struct ProgressReader<R> {
     tracker: Tracker,
     /// Bytes most recently exposed by `fill_buf`, minus subsequent consumption.
     buffered: usize,
+    /// A dedicated file task follows the cursor; shared transfer tasks accumulate bytes.
+    track_seeks: bool,
 }
 
 impl<R> ProgressReader<R> {
@@ -364,7 +441,9 @@ impl<R> ProgressReader<R> {
 
     /// Access the reader directly. Reads through this reference are not counted.
     /// This invalidates the buffered-byte observation; call [`BufRead::fill_buf`]
-    /// again before resuming buffered consumption.
+    /// again before resuming buffered consumption. After moving a tracked file
+    /// cursor directly, use [`Seek::stream_position`] on the adapter to publish
+    /// its new position before continuing.
     pub fn get_mut(&mut self) -> &mut R {
         self.buffered = 0;
         &mut self.inner
@@ -422,7 +501,11 @@ impl<R: BufRead> BufRead for ProgressReader<R> {
 impl<R: Seek> Seek for ProgressReader<R> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.buffered = 0;
-        self.inner.seek(position)
+        let position = self.inner.seek(position)?;
+        if self.track_seeks && self.tracker.error.is_none() {
+            self.tracker.error = self.tracker.progress.update(self.task_id(), position).err();
+        }
+        Ok(position)
     }
 }
 
