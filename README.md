@@ -1452,6 +1452,14 @@ cargo run --bin demo_showcase --features showcase -- --export
 
 ### Syntax Highlighting (requires `syntax` feature)
 
+Use `rich-syntax` to inspect a source file or piped input. A line range keeps
+the original source numbers, and `--wrap` carries long lines onto the next row.
+
+```bash
+cargo run --features syntax --bin rich-syntax -- --line-numbers --line-range 10:30 --highlight-line 18 src/lib.rs
+git show HEAD:src/lib.rs | cargo run --features syntax --bin rich-syntax -- --lexer rust --wrap -
+```
+
 ```rust
 use rich_rust::prelude::*;
 

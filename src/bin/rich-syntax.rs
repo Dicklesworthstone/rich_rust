@@ -1,0 +1,240 @@
+//! Render a UTF-8 source file or standard input with the bundled syntax highlighter.
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use rich_rust::Color;
+use rich_rust::Console;
+use rich_rust::renderables::Syntax;
+
+const HELP: &str = "\
+Usage: rich-syntax [OPTIONS] <FILE|->
+       rich-syntax --list-themes | --list-languages
+
+Highlight a UTF-8 file. Use - for standard input. The filename and first
+line select the language automatically. Unknown files are shown as plain text.
+
+  -x, --lexer NAME         Select a language by name or extension
+  -t, --theme NAME         Select a bundled color theme
+  -b, --background-color COLOR  Override the theme background
+  -l, --line-numbers       Show original source line numbers
+      --line-range A:B     Show inclusive source lines (A: or :B for open ends)
+      --highlight-line N   Mark a line in the number gutter (repeatable)
+  -i, --indent-guides      Show indentation guides
+  -w, --width COLUMNS      Set the viewport width (default: detected width)
+  -r, --wrap               Wrap long lines to the viewport
+  -s, --soft-wrap          Leave long lines intact for the terminal to wrap
+  -p, --padding CELLS      Add padding on all four sides
+  -c, --force-color        Include terminal styles even when output is redirected
+      --list-themes        List bundled color themes
+      --list-languages     List bundled language names
+  -h, --help               Show this help
+";
+
+enum Command {
+    Render(Options),
+    Print(String),
+}
+
+#[derive(Default)]
+struct Options {
+    path: PathBuf,
+    lexer: Option<String>,
+    theme: Option<String>,
+    background: Option<Color>,
+    line_numbers: bool,
+    lines: Option<RangeInclusive<usize>>,
+    highlights: Vec<usize>,
+    indent_guides: bool,
+    width: Option<usize>,
+    wrap: bool,
+    soft_wrap: bool,
+    padding: usize,
+    force_color: bool,
+}
+
+fn line_number(value: &str) -> Result<usize, String> {
+    value
+        .parse::<NonZeroUsize>()
+        .map(NonZeroUsize::get)
+        .map_err(|_| format!("expected a positive line number, got {value:?}"))
+}
+
+fn line_range(value: &str) -> Result<RangeInclusive<usize>, String> {
+    let Some((start, end)) = value.split_once(':') else {
+        let n = line_number(value)?;
+        return Ok(n..=n);
+    };
+    if start.is_empty() && end.is_empty() {
+        return Err("a line range needs a start or end".to_owned());
+    }
+    let start = if start.is_empty() {
+        1
+    } else {
+        line_number(start)?
+    };
+    let end = if end.is_empty() {
+        usize::MAX
+    } else {
+        line_number(end)?
+    };
+    if end < start {
+        return Err("the end of a line range must follow its start".to_owned());
+    }
+    Ok(start..=end)
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+        let mut options = Self::default();
+        let mut path = None;
+        let mut positional = false;
+        while let Some(arg) = args.next() {
+            if !positional && arg == "--" {
+                positional = true;
+                continue;
+            }
+            let Some(flag) = arg
+                .to_str()
+                .filter(|s| !positional && s.starts_with('-') && *s != "-")
+            else {
+                if path.replace(PathBuf::from(arg)).is_some() {
+                    return Err("expected one input file".to_owned());
+                }
+                continue;
+            };
+            let (name, attached) = flag
+                .split_once('=')
+                .map_or((flag, None), |(k, v)| (k, Some(v)));
+            let mut value = || {
+                attached
+                    .map(str::to_owned)
+                    .or_else(|| args.next()?.into_string().ok())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{name} requires a value"))
+            };
+            match name {
+                "-x" | "--lexer" => options.lexer = Some(value()?),
+                "-t" | "--theme" => options.theme = Some(value()?),
+                "-b" | "--background-color" => {
+                    let color = value()?;
+                    options.background = Some(Color::parse(&color).map_err(|e| e.to_string())?);
+                }
+                "-w" | "--width" => {
+                    let width = value()?
+                        .parse::<std::num::NonZeroU16>()
+                        .map_err(|_| "width must be an integer from 1 to 65535".to_owned())?;
+                    options.width = Some(usize::from(width.get()));
+                }
+                "-p" | "--padding" => {
+                    options.padding =
+                        usize::from(value()?.parse::<u16>().map_err(|_| {
+                            "padding must be an integer from 0 to 65535".to_owned()
+                        })?);
+                }
+                "--line-range" => options.lines = Some(line_range(&value()?)?),
+                "--highlight-line" => options.highlights.push(line_number(&value()?)?),
+                _ if attached.is_some() => return Err(format!("unrecognized option {flag}")),
+                "-c" | "--force-color" => options.force_color = true,
+                "-l" | "--line-numbers" => options.line_numbers = true,
+                "-i" | "--indent-guides" => options.indent_guides = true,
+                "-r" | "--wrap" => options.wrap = true,
+                "-s" | "--soft-wrap" => options.soft_wrap = true,
+                "--list-languages" => {
+                    return Ok(Command::Print(
+                        Syntax::available_languages().join("\n") + "\n",
+                    ));
+                }
+                "--list-themes" => {
+                    return Ok(Command::Print(Syntax::available_themes().join("\n") + "\n"));
+                }
+                "-h" | "--help" => return Ok(Command::Print(HELP.to_owned())),
+                _ => return Err(format!("unrecognized option {flag}")),
+            }
+        }
+        options.path =
+            path.ok_or_else(|| "expected a file path or - for standard input".to_owned())?;
+        Ok(Command::Render(options))
+    }
+
+    fn render(self) -> io::Result<()> {
+        let source = if self.path.as_os_str() == "-" {
+            io::read_to_string(io::stdin().lock())
+                .map_err(|e| io::Error::new(e.kind(), format!("standard input: {e}")))?
+        } else {
+            fs::read_to_string(&self.path)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))?
+        };
+        let mut syntax = match self.lexer {
+            Some(lexer) => Syntax::new(source, lexer),
+            None => Syntax::from_source_path(source, &self.path),
+        };
+        let mut builder = Console::builder();
+        if self.force_color {
+            builder = builder.force_terminal(true);
+        }
+        if let Some(width) = self.width {
+            builder = builder.width(width);
+        }
+        let console = builder.build();
+        let width = console.width();
+        if let Some(theme) = self.theme {
+            syntax = syntax.theme(theme);
+        }
+        if let Some(background) = self.background {
+            syntax = syntax.background_color(background);
+        }
+        if let Some(range) = self.lines {
+            syntax = syntax.line_range(range);
+        }
+        syntax = syntax
+            .line_numbers(self.line_numbers || !self.highlights.is_empty())
+            .highlight_lines(self.highlights)
+            .indent_guides(self.indent_guides)
+            .padding(self.padding, self.padding)
+            .word_wrap(self.wrap.then_some(width));
+        // Only physical soft wrapping can exceed the viewport. The highlighter
+        // reserves room for the gutter and padding when it builds wrapped rows.
+        let max_width = (!self.soft_wrap || self.wrap).then_some(width);
+        let mut segments = syntax
+            .render(max_width)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // Natural-width rendering also serves inline library callers. A displayed
+        // document should finish its last line before the shell prompt returns.
+        if segments
+            .last()
+            .is_some_and(|segment| !segment.text.ends_with('\n'))
+        {
+            segments.push(rich_rust::Segment::line());
+        }
+        console.try_print_segments(&segments)
+    }
+}
+
+fn main() -> ExitCode {
+    let result = match Options::parse(env::args_os().skip(1)) {
+        Ok(Command::Render(options)) => options.render(),
+        Ok(Command::Print(text)) => io::stdout().lock().write_all(text.as_bytes()),
+        Err(error) => {
+            eprintln!("rich-syntax: {error}\nTry rich-syntax --help for usage.");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rich-syntax: {error}");
+            if error.kind() == io::ErrorKind::InvalidInput {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}

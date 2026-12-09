@@ -131,6 +131,11 @@ name = "rich-markdown"
 path = "src/bin/rich-markdown.rs"
 required-features = ["markdown"]
 
+[[bin]]
+name = "rich-syntax"
+path = "src/bin/rich-syntax.rs"
+required-features = ["syntax"]
+
 [[example]]
 name = "basic"
 path = "examples/basic.rs"

@@ -1,0 +1,133 @@
+#![cfg(feature = "syntax")]
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn viewer() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rich-syntax"));
+    command
+        .env_remove("NO_COLOR")
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm-256color");
+    command
+}
+
+fn pipe(args: &[&str], input: &[u8]) -> Output {
+    let mut child = viewer()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn stdout(result: Output) -> String {
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stderr.is_empty());
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn detects_file_lexer_and_matches_explicit_stdin_with_real_terminal_styles() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/basic.rs");
+    let source = std::fs::read(&path).unwrap();
+    let common = [
+        "--force-color",
+        "--theme",
+        "Nord",
+        "--width",
+        "50",
+        "--line-range",
+        "1:10",
+    ];
+    let file = stdout(viewer().args(common).arg(path).output().unwrap());
+    let mut args = common.to_vec();
+    args.extend(["--lexer", "rust", "-"]);
+    let stdin = stdout(pipe(&args, &source));
+    assert!(file.contains("\x1b["));
+    assert_eq!(stdin, file);
+}
+
+#[test]
+fn excerpt_marks_original_line_numbers_and_wraps_without_dropping_source() {
+    let text = stdout(pipe(
+        &[
+            "-x",
+            "text",
+            "-t",
+            "ansi_dark",
+            "-w",
+            "10",
+            "-r",
+            "--line-range=2:3",
+            "--highlight-line",
+            "3",
+            "-",
+        ],
+        b"first\nabcdefghijkz\nthird\nlast",
+    ));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines, ["  2 abcdef", "    ghijkz", "❱ 3 third"]);
+    assert!(!text.contains('\x1b'));
+}
+
+#[test]
+fn soft_wrap_preserves_long_lines_and_word_wrap_reports_each_row() {
+    let common = ["--lexer", "text", "--theme", "ansi_dark", "-w", "5"];
+    let source = b"123456789";
+    let output = |extra: &[&str]| {
+        let mut args = common.to_vec();
+        args.extend_from_slice(extra);
+        args.push("-");
+        stdout(pipe(&args, source))
+    };
+    assert_eq!(output(&[]), "12345\n");
+    assert_eq!(output(&["--soft-wrap"]), "123456789\n");
+    assert_eq!(output(&["--wrap"]), "12345\n6789\n");
+}
+
+#[test]
+fn catalogs_and_errors_use_the_correct_output_stream() {
+    for (arg, expected) in [("--list-languages", "Rust"), ("--list-themes", "Nord")] {
+        let listing = stdout(viewer().arg(arg).output().unwrap());
+        assert!(listing.lines().any(|line| line == expected));
+    }
+    for (args, message) in [
+        (&["--line-range", "3:1", "-"][..], "line range"),
+        (
+            &["--lexer", "no-such-rich-lexer", "-"],
+            "no-such-rich-lexer",
+        ),
+        (
+            &["--theme", "no-such-rich-theme", "-"],
+            "no-such-rich-theme",
+        ),
+    ] {
+        let output = viewer().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+    let file = viewer()
+        .arg("missing-rich-syntax-input/not-here.rs")
+        .output()
+        .unwrap();
+    assert_eq!(file.status.code(), Some(1));
+    assert!(
+        file.stdout.is_empty() && String::from_utf8_lossy(&file.stderr).contains("not-here.rs")
+    );
+    let invalid = pipe(&["-"], &[0xff]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        invalid.stdout.is_empty()
+            && String::from_utf8_lossy(&invalid.stderr).contains("standard input")
+    );
+}
