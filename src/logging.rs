@@ -18,6 +18,7 @@
 //! `tracing` feature is enabled.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::sync::lock_recover;
@@ -41,6 +42,92 @@ use crate::renderables::traceback::TracebackFrame;
 const DEFAULT_KEYWORDS: [&str; 8] = [
     "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "PATCH",
 ];
+
+/// Construct a file URI without requiring source files to exist on this host.
+/// Rust's `file!()` usually supplies a relative path; its first component must
+/// never become a URI authority. Records can also contain foreign absolute paths.
+fn source_file_uri(path: &str, root: Option<&Path>) -> Option<String> {
+    if path.is_empty()
+        || path.starts_with('<') && path.ends_with('>')
+        || path.split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        })
+        || path.contains('\0')
+    {
+        return None;
+    }
+
+    if path.starts_with(r"\\") || is_windows_drive_path(path) {
+        return windows_file_uri(path);
+    }
+    if path.starts_with('/') && !(cfg!(windows) && path.starts_with("//")) {
+        return Some(format!("file://{}", encode_file_path(path.as_bytes())));
+    }
+    let native = root?.join(path);
+    #[cfg(windows)]
+    {
+        windows_file_uri(native.to_str()?)
+    }
+    #[cfg(not(windows))]
+    {
+        Some(format!(
+            "file://{}",
+            encode_file_path(native.as_os_str().as_encoded_bytes())
+        ))
+    }
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn windows_file_uri(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let path = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    if is_windows_drive_path(path) {
+        return Some(format!(
+            "file:///{}{}",
+            &path[..2],
+            encode_file_path(&path.as_bytes()[2..])
+        ));
+    }
+    let tail = if normalized.starts_with("//?/") {
+        let (prefix, share) = path.split_once('/')?;
+        if !prefix.eq_ignore_ascii_case("UNC") {
+            return None;
+        }
+        share
+    } else {
+        path.strip_prefix("//")?
+    };
+    let (host, share_path) = tail.split_once('/')?;
+    if host.is_empty() || matches!(host, "." | "?") || share_path.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "file://{}/{}",
+        encode_file_path(host.as_bytes()),
+        encode_file_path(share_path.as_bytes())
+    ))
+}
+
+fn encode_file_path(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    encoded
+}
 
 /// Snapshot a record's user-provided fields before any output or logger lock.
 /// Neither `count` nor `get` is used: their defaults would visit the source again.
@@ -100,6 +187,7 @@ pub struct RichLogger {
     show_level: bool,
     show_path: bool,
     enable_link_path: bool,
+    source_root: Option<PathBuf>,
     markup: bool,
     keywords: Vec<String>,
     highlighter: Arc<dyn Highlighter>,
@@ -128,6 +216,7 @@ impl RichLogger {
             show_level: true,
             show_path: true,
             enable_link_path: true,
+            source_root: std::env::current_dir().ok(),
             markup: false,
             keywords: DEFAULT_KEYWORDS.iter().map(ToString::to_string).collect(),
             highlighter: Arc::new(ReprHighlighter::default()),
@@ -181,6 +270,16 @@ impl RichLogger {
     #[must_use]
     pub fn enable_link_path(mut self, enable: bool) -> Self {
         self.enable_link_path = enable;
+        self
+    }
+
+    /// Resolve relative file names from log and tracing records against this
+    /// source checkout. The default is the working directory at logger creation.
+    /// Use `env!("CARGO_MANIFEST_DIR")` for a binary run outside its checkout
+    /// when its record paths are relative to the package directory.
+    #[must_use]
+    pub fn source_root(mut self, directory: impl AsRef<Path>) -> Self {
+        self.source_root = std::path::absolute(directory).ok();
         self
     }
 
@@ -347,20 +446,24 @@ impl RichLogger {
         let label = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let mut text = Text::styled("", self.console.get_style("log.path"));
         text.tab_size = self.console.tab_size();
-        let link = if self.enable_link_path {
-            Style::new().link(format!("file://{path}"))
+        let uri = if self.enable_link_path {
+            source_file_uri(path, self.source_root.as_deref())
         } else {
-            Style::default()
+            None
         };
-        text.append_styled(label, link);
+        if let Some(uri) = &uri {
+            text.append_styled(label, Style::new().link(uri.clone()));
+        } else {
+            text.append(label);
+        }
         if let Some(line_no) = record.line() {
             text.append(":");
-            let link = if self.enable_link_path {
-                Style::new().link(format!("file://{path}#{line_no}"))
+            let number = line_no.to_string();
+            if let Some(uri) = uri {
+                text.append_styled(&number, Style::new().link(format!("{uri}#{number}")));
             } else {
-                Style::default()
-            };
-            text.append_styled(&line_no.to_string(), link);
+                text.append(&number);
+            }
         }
         Some(text)
     }

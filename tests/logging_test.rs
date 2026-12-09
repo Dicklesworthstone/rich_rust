@@ -165,6 +165,83 @@ mod rich_log {
             .keywords(Vec::new())
     }
 
+    fn source_links(console: &Console, logger: &RichLogger, file: &str) -> Vec<(String, String)> {
+        let record = Record::builder()
+            .args(format_args!("source"))
+            .level(Level::Info)
+            .file(Some(file))
+            .line(Some(42))
+            .build();
+        console
+            .capture_segments(|_| logger.log(&record))
+            .into_iter()
+            .filter_map(|segment| {
+                let uri = segment.style?.link?;
+                Some((segment.text.into_owned(), uri))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn relative_log_sources_open_in_the_checkout_with_a_separate_line_anchor() {
+        let console = capture_console();
+        let (root, base) = if cfg!(windows) {
+            (r"C:\work tree", "file:///C:/work%20tree")
+        } else {
+            ("/work tree", "file:///work%20tree")
+        };
+        let logger = logger(console.clone()).show_path(true).source_root(root);
+        let target = format!("{base}/src/caf%C3%A9%23%3F%2520.rs");
+        assert_eq!(
+            source_links(&console, &logger, "src/café#?%20.rs"),
+            [
+                ("café#?%20.rs".into(), target.clone()),
+                ("42".into(), format!("{target}#42")),
+            ]
+        );
+    }
+
+    #[test]
+    fn absolute_log_sources_preserve_posix_drive_and_unc_destinations() {
+        let console = capture_console();
+        let logger = logger(console.clone()).show_path(true);
+        for (source, uri) in [
+            ("/work/#dir/lib.rs", "file:///work/%23dir/lib.rs"),
+            (r"D:\work\lib.rs", "file:///D:/work/lib.rs"),
+            (r"\\?\D:\space dir\lib.rs", "file:///D:/space%20dir/lib.rs"),
+            (r"\\server\a b\lib.rs", "file://server/a%20b/lib.rs"),
+            (r"\\?\UNC\server\a b\lib.rs", "file://server/a%20b/lib.rs"),
+        ] {
+            assert_eq!(
+                source_links(&console, &logger, source),
+                [
+                    ("lib.rs".into(), uri.into()),
+                    ("42".into(), format!("{uri}#42")),
+                ],
+                "{source}"
+            );
+        }
+        for synthetic in ["<unknown>", "https://host/path.rs", r"\\.\pipe\logger"] {
+            assert!(
+                source_links(&console, &logger, synthetic).is_empty(),
+                "{synthetic}"
+            );
+        }
+        assert!(source_links(&console, &logger.enable_link_path(false), "src/main.rs").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_log_sources_preserve_non_unicode_checkout_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let console = capture_console();
+        let root = std::ffi::OsStr::from_bytes(b"/tree/\xff");
+        let logger = logger(console.clone()).show_path(true).source_root(root);
+        let links = source_links(&console, &logger, "src/main.rs");
+        assert_eq!(links[0].1, "file:///tree/%FF/src/main.rs");
+    }
+
     fn plain(segments: &[Segment<'_>]) -> String {
         let rendered: String = segments
             .iter()
