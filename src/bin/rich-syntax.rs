@@ -1,8 +1,8 @@
 //! Render a UTF-8 source file or standard input with the bundled syntax highlighter.
 use std::env;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ line select the language automatically. Unknown files are shown as plain text.
   -t, --theme NAME         Select a bundled color theme
   -b, --background-color COLOR  Override the theme background
   -l, --line-numbers       Show original source line numbers
-      --line-range A:B     Show inclusive source lines (A: or :B for open ends)
+      --line-range A:B     Show inclusive lines; a finite end stops reading early
       --highlight-line N   Mark a line in the number gutter (repeatable)
   -i, --indent-guides      Show indentation guides
   -w, --width COLUMNS      Set the viewport width (default: detected width)
@@ -177,16 +177,28 @@ impl Options {
     }
 
     fn render(self) -> io::Result<()> {
-        let source = if self.path.as_os_str() == "-" {
-            io::read_to_string(io::stdin().lock())
+        let read = |reader: &mut dyn BufRead| -> io::Result<Syntax> {
+            if let Some(range) = &self.lines {
+                let mut syntax = Syntax::from_reader_range(reader, &self.path, range.clone())?;
+                if let Some(lexer) = &self.lexer {
+                    syntax = syntax.language(lexer);
+                }
+                Ok(syntax)
+            } else {
+                let source = io::read_to_string(reader)?;
+                Ok(match &self.lexer {
+                    Some(lexer) => Syntax::new(source, lexer),
+                    None => Syntax::from_source_path(source, &self.path),
+                })
+            }
+        };
+        let mut syntax = if self.path.as_os_str() == "-" {
+            read(&mut io::stdin().lock())
                 .map_err(|e| io::Error::new(e.kind(), format!("standard input: {e}")))?
         } else {
-            fs::read_to_string(&self.path)
+            File::open(&self.path)
+                .and_then(|file| read(&mut BufReader::new(file)))
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))?
-        };
-        let mut syntax = match self.lexer {
-            Some(lexer) => Syntax::new(source, lexer),
-            None => Syntax::from_source_path(source, &self.path),
         };
         let mut builder = Console::builder();
         if self.force_color {
@@ -202,9 +214,6 @@ impl Options {
         }
         if let Some(background) = self.background {
             syntax = syntax.background_color(background);
-        }
-        if let Some(range) = self.lines {
-            syntax = syntax.line_range(range);
         }
         syntax = syntax
             .line_numbers(self.line_numbers || !self.highlights.is_empty())

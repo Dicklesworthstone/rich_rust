@@ -1454,6 +1454,10 @@ cargo run --bin demo_showcase --features showcase -- --export
 
 Use `rich-syntax` to inspect a source file or piped input. A line range keeps
 the original source numbers, and `--wrap` carries long lines onto the next row.
+A range with a finite end finishes as soon as that line arrives, even if stdin
+stays open. Earlier lines supply lexer context for multiline strings and
+comments. Rust callers can use `Syntax::from_reader_range` with a buffered
+file or pipe for the same behavior.
 
 ```bash
 cargo run --features syntax --bin rich-syntax -- --line-numbers --line-range 10:30 --highlight-line 18 src/lib.rs

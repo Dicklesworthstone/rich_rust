@@ -95,6 +95,67 @@ fn soft_wrap_preserves_long_lines_and_word_wrap_reports_each_row() {
 }
 
 #[test]
+fn bounded_source_excerpts_finish_while_the_producer_is_still_running() {
+    use std::time::{Duration, Instant};
+
+    let mut child = viewer()
+        .args([
+            "--line-range",
+            "2:2",
+            "--line-numbers",
+            "-x",
+            "text",
+            "-t",
+            "ansi_dark",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut producer = child.stdin.take().unwrap();
+    producer
+        .write_all("first\r\nselected 界\r".as_bytes())
+        .unwrap();
+    producer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the viewer waited on an open pipe after a complete excerpt");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        stdout(child.wait_with_output().unwrap()),
+        "  2 selected 界\n"
+    );
+}
+
+#[test]
+fn reader_excerpts_preserve_multiline_lexer_state_and_validate_only_the_prefix() {
+    use rich_rust::renderables::Syntax;
+    use std::io::{self, BufReader, Cursor};
+
+    let prefix = "\u{feff}/* start\r\ninside 界\r\nstill inside\r";
+    let mut bytes = prefix.as_bytes().to_vec();
+    bytes.extend([b'\n', 0xff]);
+    let whole = Syntax::from_source_path(format!("{prefix}\n*/ end"), "code.rs").line_range(2..=3);
+    for buffer_size in [1, 3, 8, 32, 512] {
+        let input = BufReader::with_capacity(buffer_size, Cursor::new(&bytes));
+        let excerpt = Syntax::from_reader_range(input, "code.rs", 2..=3).unwrap();
+        assert_eq!(
+            excerpt.render(Some(30)).unwrap(),
+            whole.render(Some(30)).unwrap()
+        );
+    }
+    let error = Syntax::from_reader_range(Cursor::new(bytes), "code.rs", 2..).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
 fn viewers_reject_unknown_highlighting_options_while_stdin_stays_open() {
     use std::time::{Duration, Instant};
     const SYNTAX: &str = env!("CARGO_BIN_EXE_rich-syntax");

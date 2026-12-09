@@ -98,6 +98,7 @@ use crate::text::Text;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, BufRead};
 use std::ops::{Bound, Range, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -490,6 +491,60 @@ impl Syntax {
         let path = path.as_ref();
         let code = fs::read_to_string(path).map_err(|e| SyntaxError::IoError(e.to_string()))?;
         Ok(Self::from_source_path(code, path))
+    }
+
+    /// Read a source excerpt from a buffered stream, using the path as a hint
+    /// for language detection. Lines are one-based as in [`Self::line_range`].
+    ///
+    /// A finite end stops at that line's first terminating CR or LF, or at EOF.
+    /// CRLF counts as one break. If the final delimiter is CRLF and the caller
+    /// reuses the reader, its LF remains available.
+    /// This lets a pipe remain open and avoids loading or validating the rest
+    /// of a large file. The prefix before the excerpt is retained for multiline
+    /// lexer context. Line-number padding is based on the loaded source.
+    /// An open-ended range reads to EOF. Invalid UTF-8 in the consumed source
+    /// returns [`io::ErrorKind::InvalidData`].
+    pub fn from_reader_range(
+        mut reader: impl BufRead,
+        path: impl AsRef<Path>,
+        lines: impl RangeBounds<usize>,
+    ) -> io::Result<Self> {
+        let range = source_line_range(lines);
+        let source = if range.is_empty() {
+            String::new()
+        } else if range.end == usize::MAX {
+            io::read_to_string(reader)?
+        } else {
+            let mut bytes = Vec::new();
+            let mut remaining = range.end;
+            let mut previous_cr = false;
+            while remaining > 0 {
+                let chunk = match reader.fill_buf() {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                let mut len = chunk.len();
+                for (index, &byte) in chunk.iter().enumerate() {
+                    if byte == b'\r' || (byte == b'\n' && !previous_cr) {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            len = index + 1;
+                            break;
+                        }
+                    }
+                    previous_cr = byte == b'\r';
+                }
+                bytes.extend_from_slice(&chunk[..len]);
+                reader.consume(len);
+            }
+            String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        };
+        let mut syntax = Self::from_source_path(source, path);
+        syntax.source_lines = Some(range);
+        Ok(syntax)
     }
 
     /// Highlight in-memory source using its filename and first line for
