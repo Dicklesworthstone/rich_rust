@@ -3228,6 +3228,19 @@ measurement retain their existing whole-document behavior.
 Decoded line breaks retain empty rows and repeat nested container prefixes in
 both full and bounded output.
 
+The default Rust compatibility scanner recognizes binary, octal and hexadecimal
+integers, decimal fractions/exponents, and complete numeric suffix identifiers.
+Numeric type suffixes use the existing type color; arbitrary macro suffixes stay
+plain. Floating literals stop before range or member-access dots. Raw and Unicode
+XID identifiers remain whole, and declaration-name state survives Rust whitespace,
+comments and physical lines, including the hidden prelude of an excerpt. Other
+tokens consume that state, so function-pointer types cannot mark unrelated later
+names as declarations. Declaration/macro/call context takes precedence over
+primitive-type spelling. The weak keyword `union` retains its existing identifier
+color while permitting a following declaration name. Strings and comments retain
+their independent lexical states. Source-coordinate styles and Markdown code use
+the same token stream; these rules do not constitute a complete Rust parser.
+
 The default non-Rust `python-rich-default` Syntax theme maps lexical scopes to
 its compatibility palette. Strings, comments, escapes, interpolation expressions,
 imports and declarations keep their semantic styles through excerpts, wrapping,

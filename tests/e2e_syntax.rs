@@ -49,6 +49,311 @@ fn syntax_style_at(text: &Text, needle: &str) -> Style {
         .unwrap_or_default()
 }
 
+fn assert_syntax_token_color(text: &Text, needle: &str, expected: &Color) {
+    let byte = text.plain().find(needle).expect("highlighted token exists");
+    let start = text.plain()[..byte].chars().count();
+    let token = text.slice(start, start + needle.chars().count());
+    for segment in token.render("") {
+        assert_eq!(
+            segment
+                .style
+                .as_ref()
+                .and_then(|style| style.color.as_ref()),
+            Some(expected),
+            "wrong lexical color in {needle:?}: {:?}",
+            segment.text
+        );
+    }
+}
+
+#[test]
+fn default_rust_literals_keep_radix_fraction_exponent_and_suffix_classes() {
+    // Numeric families and suffix styles checked independently with
+    // Pygments 2.21's RustLexer and MonokaiStyle. Keep the established palette.
+    let source = concat!(
+        "let values = [0xff, 0b1010_0101, 0o755, 98_222, 1.25e-3, 2E+10, 3.];\n",
+        "let typed = (0xFF_u8, 12_345u64, 127i128, 0.125f32, 12E+99_f64);\n",
+    );
+    let syntax = Syntax::new(source, "rust");
+    for theme in ["python-rich-default", "monokai"] {
+        let syntax = syntax.clone().theme(theme);
+        let text = syntax.highlight(source);
+        assert_eq!(text.plain(), source);
+        for literal in [
+            "0xff",
+            "0b1010_0101",
+            "0o755",
+            "98_222",
+            "1.25e-3",
+            "2E+10",
+            "3.",
+            "0xFF_",
+            "12_345",
+            "127",
+            "0.125",
+            "12E+99_",
+        ] {
+            assert_syntax_token_color(&text, literal, &Color::from_rgb(174, 129, 255));
+        }
+        for suffix in ["u8", "u64", "i128", "f32", "f64"] {
+            assert_syntax_token_color(&text, suffix, &Color::from_rgb(102, 217, 239));
+        }
+        let rendered: String = syntax
+            .render(None)
+            .unwrap()
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(rendered, source);
+    }
+}
+
+#[test]
+fn default_rust_literal_boundaries_preserve_ranges_members_and_macro_suffixes() {
+    let number = Color::from_rgb(174, 129, 255);
+    let plain = Color::from_rgb(248, 248, 242);
+    let operator = Color::from_rgb(255, 70, 137);
+    // The Rust Reference excludes member-access dots from floating literals.
+    // In particular, Pygments' older `1.to_string` float rule is not copied.
+    for (source, expected) in [
+        (
+            "1..2",
+            vec![("1", &number), ("..", &operator), ("2", &number)],
+        ),
+        (
+            "3..=4",
+            vec![("3", &number), ("..=", &operator), ("4", &number)],
+        ),
+        ("5.member", vec![("5", &number), (".member", &plain)]),
+        ("6._field", vec![("6", &number), ("._field", &plain)]),
+        ("7.界", vec![("7", &number), (".界", &plain)]),
+        (
+            "8.5custom_suffix",
+            vec![("8.5", &number), ("custom_suffix", &plain)],
+        ),
+        ("42u64tag", vec![("42", &number), ("u64tag", &plain)]),
+        (
+            "left!=right",
+            vec![("left", &plain), ("!=", &operator), ("right", &plain)],
+        ),
+    ] {
+        let text = Syntax::new("", "rust").highlight(source);
+        assert_eq!(text.plain(), format!("{source}\n"));
+        for (token, color) in expected {
+            assert_syntax_token_color(&text, token, color);
+        }
+    }
+}
+
+#[test]
+fn default_rust_unfinished_tokens_preserve_source_and_do_not_invent_declarations() {
+    for source in [
+        "",
+        "0x",
+        "0b_",
+        "0o_8",
+        "1e+",
+        "2e_",
+        "3._field",
+        "r#",
+        "r##",
+        "123界",
+        "fn /* incomplete\n comment",
+        "fn (ordinary)",
+        "fn \"not a name\" ordinary",
+        "let malformed = r##\"quote\"#;\n界",
+    ] {
+        let syntax = Syntax::new(source, "rust");
+        assert_eq!(
+            syntax
+                .render(None)
+                .unwrap()
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            source
+        );
+        let highlighted = syntax.highlight(source);
+        assert_eq!(highlighted.plain(), format!("{source}\n"));
+        if source.contains("ordinary") {
+            assert_syntax_token_color(&highlighted, "ordinary", &Color::from_rgb(248, 248, 242));
+        }
+    }
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn default_rust_literal_highlighting_reaches_markdown_inline_and_fenced_code() {
+    use rich_rust::renderables::{Markdown, Renderable};
+
+    let markdown = Markdown::new("Inline `0xffu8`.\n\n```rust\nfn parse<T>() {1.25e-3}\n```")
+        .inline_code_lexer("rust")
+        .code_theme("python-rich-default");
+    let console = Console::builder().width(60).build();
+    let mut text = Text::new("");
+    for segment in Renderable::render(&markdown, &console, &console.options()) {
+        text.append_styled(&segment.text, segment.style.unwrap_or_default());
+    }
+    for token in ["0xff", "1.25e-3"] {
+        assert_syntax_token_color(&text, token, &Color::from_rgb(174, 129, 255));
+    }
+    assert_syntax_token_color(&text, "u8", &Color::from_rgb(102, 217, 239));
+    assert_syntax_token_color(&text, "parse", &Color::from_rgb(166, 226, 46));
+}
+
+#[test]
+fn default_rust_declarations_and_raw_unicode_identifiers_keep_their_identity() {
+    let source = concat!(
+        "fn parse<T>() {}\nstruct Config<T> { value: T }\nenum Message { Empty }\n",
+        "union Bits { value: u8 }\ntype Handle<T> = T;\n",
+        "fn /* header\n comment */\n split<T>() {}\n",
+        "let r#type = 1;\nfn r#match<T>() {}\nfn café<T>() {}\nfn μ<T>() {}\n",
+        "fn a\u{301}<T>() {}\nlet let界 = 2;\nlet r#async = 3;\n",
+        "fn u64<T>() {}\nbool!();\n",
+    );
+    let syntax = Syntax::new(source, "rust");
+    let text = syntax.highlight(source);
+    assert_eq!(text.plain(), source);
+    // Generic declaration names remain declarations even without an adjacent
+    // `(`; comments and line breaks are legal between a keyword and its name.
+    for name in [
+        "parse", "Config", "Message", "Bits", "Handle", "split", "r#match", "café", "μ",
+        "a\u{301}", "u64", "bool!",
+    ] {
+        assert_syntax_token_color(&text, name, &Color::from_rgb(166, 226, 46));
+    }
+    for name in ["r#type", "r#async", "let界"] {
+        assert_syntax_token_color(&text, name, &Color::from_rgb(248, 248, 242));
+    }
+    assert_syntax_token_color(&text, "comment", &Color::from_rgb(117, 113, 94));
+    assert_syntax_token_color(&text, "u8", &Color::from_rgb(102, 217, 239));
+
+    for separator in ['\u{0085}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}'] {
+        let source = format!("fn{separator}build<T>() {{}}\ninvoke{separator}();\n");
+        let text = syntax.highlight(&source);
+        assert_eq!(text.plain(), source);
+        for name in ["build", "invoke"] {
+            assert_syntax_token_color(&text, name, &Color::from_rgb(166, 226, 46));
+        }
+    }
+    let non_rust_whitespace = syntax.highlight("fn\u{a0}ordinary<T>() {}");
+    assert_syntax_token_color(
+        &non_rust_whitespace,
+        "ordinary",
+        &Color::from_rgb(248, 248, 242),
+    );
+    // `union` is a weak keyword: declaring a union type must not prevent its
+    // use as a function, macro, or variable name elsewhere.
+    for (source, color) in [
+        ("fn union<T>() {}", Color::from_rgb(166, 226, 46)),
+        ("union!();", Color::from_rgb(166, 226, 46)),
+        ("let union = 1;", Color::from_rgb(248, 248, 242)),
+    ] {
+        assert_syntax_token_color(&syntax.highlight(source), "union", &color);
+    }
+    for name in ["u64", "bool", "str"] {
+        assert_syntax_token_color(
+            &syntax.highlight(&format!("{name}()")),
+            name,
+            &Color::from_rgb(166, 226, 46),
+        );
+        assert_syntax_token_color(
+            &syntax.highlight(&format!("let value: {name};")),
+            name,
+            &Color::from_rgb(102, 217, 239),
+        );
+    }
+
+    // A function-pointer type has no declaration name. Pending context must
+    // stop at the delimiter, so an unrelated later name is not highlighted.
+    let pointer = Syntax::new("", "rust").highlight("fn() -> T; let ordinary = 0;");
+    assert_syntax_token_color(&pointer, "ordinary", &Color::from_rgb(248, 248, 242));
+}
+
+#[test]
+fn default_rust_literal_lookalikes_in_strings_and_comments_stay_literal() {
+    let source = concat!(
+        "let quoted = \"0xff 1.25e-3 fn parse<T> r#type\";\n",
+        "let raw = r##\"0b1010 struct Config<T>\n",
+        "0o755 fn split<T>\"##;\n",
+        "/* 123.4e+5 type Handle<T>\n",
+        "0xffu8 r#async */\n",
+        "let after = 0xCAFEu16;\n",
+    );
+    let text = Syntax::new("", "rust").highlight(source);
+    assert_eq!(text.plain(), source);
+    for content in [
+        "0xff 1.25e-3 fn parse<T> r#type",
+        "0b1010 struct Config<T>",
+        "0o755 fn split<T>",
+    ] {
+        assert_syntax_token_color(&text, content, &Color::from_rgb(230, 219, 116));
+    }
+    for content in ["123.4e+5 type Handle<T>", "0xffu8 r#async"] {
+        assert_syntax_token_color(&text, content, &Color::from_rgb(117, 113, 94));
+    }
+    assert_syntax_token_color(&text, "0xCAFE", &Color::from_rgb(174, 129, 255));
+    assert_syntax_token_color(&text, "u16", &Color::from_rgb(102, 217, 239));
+}
+
+#[test]
+fn default_rust_excerpt_wrapping_retains_declaration_context_and_literal_links() {
+    let source = "fn\nparse<T>() {0xffu8}\n";
+    let syntax = Syntax::new(source, "rust")
+        .line_range(2..=2)
+        .word_wrap(Some(5))
+        .stylize_range(
+            Style::new().underline().link("https://example.com/value"),
+            (2, 12)..(2, 18),
+        );
+    let segments = syntax.render(Some(5)).unwrap();
+    let linked: Vec<_> = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.link.is_some())
+        })
+        .collect();
+    assert_eq!(
+        linked
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect::<String>(),
+        "0xffu8"
+    );
+    assert!(linked.iter().all(|segment| {
+        segment
+            .style
+            .as_ref()
+            .unwrap()
+            .attributes
+            .contains(rich_rust::style::Attributes::UNDERLINE)
+    }));
+    for (color, expected) in [
+        (Color::from_rgb(166, 226, 46), "parse"),
+        (Color::from_rgb(174, 129, 255), "0xff"),
+        (Color::from_rgb(102, 217, 239), "u8"),
+    ] {
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| segment
+                    .style
+                    .as_ref()
+                    .and_then(|style| style.color.as_ref())
+                    == Some(&color))
+                .map(|segment| segment.text.as_ref())
+                .collect::<String>(),
+            expected
+        );
+    }
+    let prefix = syntax.highlight_range(source, 2..=2);
+    assert_eq!(prefix.plain(), source);
+    assert_syntax_token_color(&prefix, "parse", &Color::from_rgb(166, 226, 46));
+}
+
 #[test]
 fn supplementary_grammars_highlight_modern_languages_and_embedded_code() {
     for (language, source) in [

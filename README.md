@@ -1532,6 +1532,14 @@ newline-sensitive and tab-sensitive grammar rules. Tabs expand at terminal cell
 stops, including after wide Unicode characters; indentation guides are drawn
 after highlighting.
 
+The default Rust palette recognizes complete radix, fractional and exponential
+literals, with numeric type suffixes styled separately. Range operators and
+member-access dots retain their own token boundaries. Raw identifiers such as
+`r#type` and Unicode identifiers keep their identity, and generic declaration
+names remain highlighted across intervening comments or line breaks. The same
+behavior applies to Rust code in Markdown and source excerpts with links or
+style overlays.
+
 Cropped or height-limited code retains only the highlighted source prefix needed
 for display, including partial tabs and boundary characters. Hidden excerpt lines
 and cropped suffixes still advance lexical state, so later comments and strings

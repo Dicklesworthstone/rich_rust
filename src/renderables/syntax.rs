@@ -124,6 +124,10 @@ static ANSI_LIGHT_THEME: LazyLock<ScopeSyntaxTheme> =
     LazyLock::new(|| ScopeSyntaxTheme::ansi(false));
 static PYTHON_RICH_SCOPE_THEME: LazyLock<ScopeSyntaxTheme> =
     LazyLock::new(ScopeSyntaxTheme::python_rich);
+static RUST_IDENTIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\A[_\p{XID_Start}]\p{XID_Continue}*")
+        .expect("valid Rust Unicode identifier pattern")
+});
 
 /// Palettes mapped to lexical scopes rather than another theme's RGB colors
 /// or the spelling of individual tokens. String contents, comments and plain
@@ -1501,7 +1505,7 @@ impl Syntax {
         let mut scope_highlighter = scope_theme.map(|theme| {
             ScopeSyntaxHighlighter::new(syntax, theme, scope_background, keep_newlines)
         });
-        let mut rust_state = RustLexState::Normal;
+        let mut rust_state = RustLexState::default();
         let indexed_colors = self.uses_indexed_theme();
         move |line, mut output| {
             if let Some(highlighter) = &mut scope_highlighter {
@@ -1657,8 +1661,8 @@ impl Syntax {
         let mut i = 0usize;
 
         while i < bytes.len() {
-            match *state {
-                RustLexState::BlockComment { mut depth } => {
+            match state.mode {
+                RustLexMode::BlockComment { mut depth } => {
                     let start = i;
                     while i < bytes.len() {
                         if bytes[i..].starts_with(b"/*") {
@@ -1674,15 +1678,15 @@ impl Syntax {
                             i += 1;
                         }
                     }
-                    *state = if depth == 0 {
-                        RustLexState::Normal
+                    state.mode = if depth == 0 {
+                        RustLexMode::Normal
                     } else {
-                        RustLexState::BlockComment { depth }
+                        RustLexMode::BlockComment { depth }
                     };
                     emit(&line[start..i], RustTokenKind::Comment);
                     continue;
                 }
-                RustLexState::QuotedString => {
+                RustLexMode::QuotedString => {
                     let start = i;
                     // A backslash at a physical line's end escapes that newline,
                     // not the first character on the following source line.
@@ -1703,16 +1707,16 @@ impl Syntax {
                     if i < bytes.len() {
                         emit("\"", RustTokenKind::String);
                         i += 1;
-                        *state = RustLexState::Normal;
+                        state.mode = RustLexMode::Normal;
                     }
                     continue;
                 }
-                RustLexState::RawString { hashes } => {
+                RustLexMode::RawString { hashes } => {
                     let start = i;
                     while i < bytes.len() {
                         if let Some(end) = rust_raw_string_end(bytes, i, hashes) {
                             i = end;
-                            *state = RustLexState::Normal;
+                            state.mode = RustLexMode::Normal;
                             break;
                         }
                         i += 1;
@@ -1720,17 +1724,16 @@ impl Syntax {
                     emit(&line[start..i], RustTokenKind::String);
                     continue;
                 }
-                RustLexState::Normal => {}
+                RustLexMode::Normal => {}
             }
 
             let b = bytes[i];
 
-            if b.is_ascii_whitespace() {
+            let rest = &line[i..];
+            let whitespace_bytes = rest.len() - rest.trim_start_matches(is_rust_whitespace).len();
+            if whitespace_bytes > 0 {
                 let start = i;
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
+                i += whitespace_bytes;
                 emit(&line[start..i], RustTokenKind::Plain);
                 continue;
             }
@@ -1743,14 +1746,19 @@ impl Syntax {
             if bytes[i..].starts_with(b"/*") {
                 emit("/*", RustTokenKind::Comment);
                 i += 2;
-                *state = RustLexState::BlockComment { depth: 1 };
+                state.mode = RustLexMode::BlockComment { depth: 1 };
                 continue;
             }
+
+            // A declaration name can follow whitespace, line breaks or
+            // comments, including ones before a visible source excerpt.
+            // Any other token consumes that context (e.g. `fn()` is a type).
+            let declaration_name = std::mem::take(&mut state.declaration_name);
 
             if let Some((end, hashes)) = rust_raw_string_start(bytes, i) {
                 emit(&line[i..end], RustTokenKind::String);
                 i = end;
-                *state = RustLexState::RawString { hashes };
+                state.mode = RustLexMode::RawString { hashes };
                 continue;
             }
 
@@ -1765,46 +1773,75 @@ impl Syntax {
             if b == b'"' {
                 emit("\"", RustTokenKind::String);
                 i += 1;
-                *state = RustLexState::QuotedString;
+                state.mode = RustLexMode::QuotedString;
                 continue;
             }
 
             if b.is_ascii_digit() {
                 let start = i;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                    i += 1;
-                }
+                i = rust_number_end(line, i);
                 emit(&line[start..i], RustTokenKind::Number);
+                if let Some(end) = rust_identifier_end(line, i) {
+                    let suffix = &line[i..end];
+                    let kind = if is_rust_number_suffix(suffix) {
+                        RustTokenKind::Keyword
+                    } else {
+                        // Arbitrary literal suffixes are valid macro input.
+                        // Do not split a longer name into a known type prefix.
+                        RustTokenKind::Plain
+                    };
+                    emit(suffix, kind);
+                    i = end;
+                }
                 continue;
             }
 
-            if is_identifier_start(b) {
+            let raw_identifier = bytes[i..].starts_with(b"r#");
+            let name_start = if raw_identifier { i + 2 } else { i };
+            if let Some(name_end) = rust_identifier_end(line, name_start) {
                 let start = i;
-                i += 1;
-                while i < bytes.len() && is_identifier_continue(bytes[i]) {
+                let name = &line[name_start..name_end];
+                i = name_end;
+                let macro_bang = bytes.get(i) == Some(&b'!') && bytes.get(i + 1) != Some(&b'=');
+                if macro_bang {
                     i += 1;
                 }
-
-                let mut end = i;
-                if end < bytes.len() && bytes[end] == b'!' {
-                    end += 1;
-                    i = end;
-                }
-
-                let lexeme = &line[start..end];
-                let keyword_lexeme = lexeme.strip_suffix('!').unwrap_or(lexeme);
-                let next_non_whitespace = next_non_whitespace_byte(bytes, i);
-
-                let kind = if is_rust_keyword(keyword_lexeme) {
+                let next_non_whitespace = next_non_whitespace_byte(line, i);
+                let keyword = !raw_identifier && is_rust_keyword(name);
+                let kind = if keyword
+                    || (!declaration_name
+                        && !macro_bang
+                        && next_non_whitespace != Some(b'(')
+                        && !raw_identifier
+                        && is_rust_primitive_type(name))
+                {
                     RustTokenKind::Keyword
-                } else if lexeme.ends_with('!') || next_non_whitespace == Some(b'(') {
+                } else if declaration_name || macro_bang || next_non_whitespace == Some(b'(') {
                     RustTokenKind::Function
                 } else {
                     RustTokenKind::Plain
                 };
+                state.declaration_name = (keyword
+                    && matches!(name, "fn" | "struct" | "enum" | "type" | "trait"))
+                    // `union` is a weak keyword and is also a valid variable,
+                    // function or macro name. Preserve its identifier style
+                    // while recognizing the following declared type name.
+                    || (!raw_identifier
+                        && !declaration_name
+                        && !macro_bang
+                        && next_non_whitespace != Some(b'(')
+                        && name == "union");
+                emit(&line[start..i], kind);
+                continue;
+            }
 
-                emit(lexeme, kind);
+            if bytes[i..].starts_with(b"..") {
+                let start = i;
+                i += 2;
+                if bytes.get(i) == Some(&b'=') {
+                    i += 1;
+                }
+                emit(&line[start..i], RustTokenKind::Operator);
                 continue;
             }
 
@@ -1891,12 +1928,23 @@ impl RichMeasure for Syntax {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RustLexState {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct RustLexState {
+    mode: RustLexMode,
+    declaration_name: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RustLexMode {
+    #[default]
     Normal,
-    BlockComment { depth: usize },
+    BlockComment {
+        depth: usize,
+    },
     QuotedString,
-    RawString { hashes: usize },
+    RawString {
+        hashes: usize,
+    },
 }
 
 fn rust_raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
@@ -2004,6 +2052,123 @@ fn is_identifier_continue(byte: u8) -> bool {
     is_identifier_start(byte) || byte.is_ascii_digit()
 }
 
+fn rust_identifier_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let first = *bytes.get(start)?;
+    if !first.is_ascii() {
+        return RUST_IDENTIFIER
+            .find(&line[start..])
+            .map(|name| start + name.end());
+    }
+    if !is_identifier_start(first) {
+        return None;
+    }
+    let mut end = start + 1;
+    while let Some(&byte) = bytes.get(end) {
+        if !byte.is_ascii() {
+            // Unicode XID continuations include combining marks, not only
+            // alphabetic characters. Keep the common ASCII path allocation-free.
+            return RUST_IDENTIFIER
+                .find(&line[start..])
+                .map(|name| start + name.end());
+        }
+        if !is_identifier_continue(byte) {
+            break;
+        }
+        end += 1;
+    }
+    Some(end)
+}
+
+fn rust_number_end(line: &str, start: usize) -> usize {
+    let bytes = line.as_bytes();
+    if bytes[start] == b'0' {
+        let radix = match bytes.get(start + 1) {
+            Some(b'b') => Some(2),
+            Some(b'o') => Some(8),
+            Some(b'x') => Some(16),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            let mut end = start + 2;
+            let mut has_digit = false;
+            while let Some(&byte) = bytes.get(end) {
+                if char::from(byte).is_digit(radix) {
+                    has_digit = true;
+                } else if byte != b'_' {
+                    break;
+                }
+                end += 1;
+            }
+            return if has_digit { end } else { start + 1 };
+        }
+    }
+
+    let mut end = start + 1;
+    while bytes
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'_')
+    {
+        end += 1;
+    }
+    // A range or field access begins a new token. A floating literal's dot
+    // cannot precede another dot, an underscore, or a Unicode identifier.
+    if bytes.get(end) == Some(&b'.')
+        && bytes.get(end + 1) != Some(&b'.')
+        && rust_identifier_end(line, end + 1).is_none()
+    {
+        end += 1;
+        while bytes
+            .get(end)
+            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'_')
+        {
+            end += 1;
+        }
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let mut exponent_end = end + 1;
+        if matches!(bytes.get(exponent_end), Some(b'+' | b'-')) {
+            exponent_end += 1;
+        }
+        let mut has_digit = false;
+        while let Some(&byte) = bytes.get(exponent_end) {
+            if byte.is_ascii_digit() {
+                has_digit = true;
+            } else if byte != b'_' {
+                break;
+            }
+            exponent_end += 1;
+        }
+        if has_digit {
+            end = exponent_end;
+        }
+    }
+    end
+}
+
+fn is_rust_number_suffix(token: &str) -> bool {
+    matches!(
+        token,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    )
+}
+
+fn is_rust_primitive_type(token: &str) -> bool {
+    is_rust_number_suffix(token) || matches!(token, "bool" | "char" | "str")
+}
+
 fn is_operator_byte(byte: u8) -> bool {
     matches!(
         byte,
@@ -2011,14 +2176,21 @@ fn is_operator_byte(byte: u8) -> bool {
     )
 }
 
-fn next_non_whitespace_byte(bytes: &[u8], mut index: usize) -> Option<u8> {
-    while index < bytes.len() {
-        if !bytes[index].is_ascii_whitespace() {
-            return Some(bytes[index]);
-        }
-        index += 1;
-    }
-    None
+fn is_rust_whitespace(ch: char) -> bool {
+    // Rust uses Unicode Pattern_White_Space, which differs from the broader
+    // White_Space property used by `char::is_whitespace` (for example, NBSP).
+    matches!(
+        ch,
+        '\t'..='\r' | ' ' | '\u{0085}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn next_non_whitespace_byte(line: &str, index: usize) -> Option<u8> {
+    line[index..]
+        .trim_start_matches(is_rust_whitespace)
+        .as_bytes()
+        .first()
+        .copied()
 }
 
 fn is_rust_keyword(token: &str) -> bool {
@@ -2640,13 +2812,17 @@ mod tests {
         };
         let mut styled_tokens = 0;
         let mut visited_bytes = 0;
-        Syntax::python_rich_rust_highlight(&source, &mut RustLexState::Normal, |token, _kind| {
-            visited_bytes += token.len();
-            output.append(token, || {
-                styled_tokens += 1;
-                Style::new().bold()
-            });
-        });
+        Syntax::python_rich_rust_highlight(
+            &source,
+            &mut RustLexState::default(),
+            |token, _kind| {
+                visited_bytes += token.len();
+                output.append(token, || {
+                    styled_tokens += 1;
+                    Style::new().bold()
+                });
+            },
+        );
         assert_eq!(visited_bytes, source.len());
         assert_eq!(styled_tokens, 1);
         assert_eq!(text.plain(), "let");
@@ -3449,7 +3625,7 @@ contexts:
         let mut highlighted = Vec::new();
         Syntax::python_rich_rust_highlight(
             "let x = 1234;",
-            &mut RustLexState::Normal,
+            &mut RustLexState::default(),
             |token, kind| {
                 highlighted.push((
                     token.to_owned(),

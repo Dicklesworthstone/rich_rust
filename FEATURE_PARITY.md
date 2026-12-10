@@ -161,6 +161,14 @@ behavior without changing Python fixtures.
 
 ---
 
+Default Rust highlighting recognizes complete radix/fraction/exponent literals,
+numeric type suffixes, raw and Unicode identifiers, and generic declaration
+names across comments and source lines. Seven `default_rust_` E2E regressions
+cover full-token colors, ranges/member access, weak-keyword and primitive-name
+contexts, malformed-source fidelity, strings/comments, Markdown code and linked
+wrapped excerpts. These targeted lexer improvements retain the existing palette
+and do not claim exhaustive Pygments or Rust parser parity.
+
 `Traceback::from_panic` snapshots panic payloads and runtime source locations.
 The opt-in `install_panic_hook` prints through a dedicated stderr Console and
 returns the previous handler for explicit restoration. Its recursion guard and

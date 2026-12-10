@@ -388,6 +388,15 @@ source links, wrapping, and Markdown code. These scope-based tests supplement
 the unchanged exact Syntax/Markdown fixtures without claiming that every Syntect
 grammar classifies tokens identically to Pygments.
 
+Seven `default_rust_` public Syntax regressions check entire token colors for
+radix/fraction/exponent literals and suffixes, using independently checked
+Pygments 2.21.0 Rust colors. Rust token boundaries govern range/member access and
+arbitrary macro suffixes. Further cases cover raw/Unicode identifiers, declaration
+names across comments and exact Rust whitespace, primitive/weak-keyword name
+contexts, malformed-source fidelity, strings/comments, Markdown inline/fenced
+code, and linked wrapped excerpts. Existing Python fixture expectations and the
+compatibility palette remain unchanged; exhaustive lexer parity is not claimed.
+
 The `test_md_custom_registries_*` and `test_md_custom_themes_*` public regressions
 exercise custom syntect assets through block and inline Markdown. They check
 token colors, theme precedence and fallback, nested/table reflow, emphasis,
