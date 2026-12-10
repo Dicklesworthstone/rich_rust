@@ -17,8 +17,6 @@ use std::time::Duration;
 /// task mutex. Return text for natural width measurement or a
 /// [`TableEntry::renderable`] for content that needs the allocated width and
 /// active console. All visible tasks share the same table column widths.
-/// Returned cells own their snapshot contents and remain independent of the
-/// column, task snapshot, and console used to create them.
 /// Rendering should be free of side effects: a display may refresh repeatedly
 /// without any task updates. A closure `Fn(&TaskSnapshot) -> Text` can also be a
 /// column. Plain strings and task fields never implicitly parse markup.
@@ -45,14 +43,15 @@ use std::time::Duration;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait ProgressColumn: Send + Sync {
-    /// Render one task cell from an immutable snapshot.
-    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static>;
+    /// Render one task cell from an immutable snapshot. The returned cell may
+    /// borrow a reusable renderable stored in this column.
+    fn render(&self, task: &TaskSnapshot) -> TableEntry<'_>;
 
     /// Render using the Console that owns the current output, including its
     /// active theme. Built-in columns resolve their semantic defaults here.
     /// Custom columns retain their existing callback unless they override this
     /// hook. Like [`Self::render`], this runs without holding the task mutex.
-    fn render_with_console(&self, task: &TaskSnapshot, _console: &Console) -> TableEntry<'static> {
+    fn render_with_console(&self, task: &TaskSnapshot, _console: &Console) -> TableEntry<'_> {
         self.render(task)
     }
 
@@ -93,11 +92,11 @@ pub struct ConfiguredColumn<C> {
 }
 
 impl<C: ProgressColumn> ProgressColumn for ConfiguredColumn<C> {
-    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static> {
+    fn render(&self, task: &TaskSnapshot) -> TableEntry<'_> {
         self.inner.render(task)
     }
 
-    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'_> {
         self.inner.render_with_console(task, console)
     }
 
@@ -124,7 +123,7 @@ impl ProgressColumn for DescriptionColumn {
         task.description.clone().into()
     }
 
-    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'_> {
         themed_cell(self.render(task), console, "progress.description")
     }
 }
@@ -143,7 +142,7 @@ impl ProgressColumn for TaskProgressColumn {
             .into()
     }
 
-    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'_> {
         themed_cell(self.render(task), console, "progress.percentage")
     }
 
@@ -362,15 +361,19 @@ impl SpinnerColumn {
         self.finished_text = text.into();
         self
     }
-}
 
-impl ProgressColumn for SpinnerColumn {
-    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static> {
+    fn render_task_cell(&self, task: &TaskSnapshot) -> TableEntry<'static> {
         if task.finished {
             return self.finished_text.clone().into();
         }
         let frame = self.spinner.render_at(task.elapsed.unwrap_or_default());
         Text::styled(frame.text.as_ref(), frame.style.unwrap_or_default()).into()
+    }
+}
+
+impl ProgressColumn for SpinnerColumn {
+    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static> {
+        self.render_task_cell(task)
     }
 
     fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
@@ -388,7 +391,7 @@ impl ProgressColumn for SpinnerColumn {
             "progress.spinner",
             "none",
         ));
-        column.render(task)
+        column.render_task_cell(task)
     }
 }
 
@@ -403,7 +406,7 @@ impl ProgressColumn for TimeElapsedColumn {
             .into()
     }
 
-    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'_> {
         themed_cell(self.render(task), console, "progress.elapsed")
     }
 }
@@ -427,7 +430,7 @@ impl ProgressColumn for TimeRemainingColumn {
             .into()
     }
 
-    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
+    fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'_> {
         themed_cell(self.render(task), console, "progress.remaining")
     }
 }
@@ -460,8 +463,8 @@ impl ProgressColumn for FileSizeColumn {
     }
 }
 
-impl ProgressColumn for TotalFileSizeColumn {
-    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static> {
+impl TotalFileSizeColumn {
+    fn render_task_cell(&self, task: &TaskSnapshot) -> TableEntry<'static> {
         let Some(total) = task.total else {
             return Text::styled(
                 "?",
@@ -478,6 +481,12 @@ impl ProgressColumn for TotalFileSizeColumn {
         column.inner.set_size(total);
         as_text(column.render())
     }
+}
+
+impl ProgressColumn for TotalFileSizeColumn {
+    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static> {
+        self.render_task_cell(task)
+    }
 
     fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
         let mut column = self.clone();
@@ -487,7 +496,7 @@ impl ProgressColumn for TotalFileSizeColumn {
             "progress.filesize.total",
             "green",
         ));
-        ProgressColumn::render(&column, task)
+        column.render_task_cell(task)
     }
 }
 
@@ -509,8 +518,8 @@ impl ProgressColumn for DownloadColumn {
     }
 }
 
-impl ProgressColumn for TransferSpeedColumn {
-    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static> {
+impl TransferSpeedColumn {
+    fn render_task_cell(&self, task: &TaskSnapshot) -> TableEntry<'static> {
         let Some(speed) = task.speed else {
             return Text::styled(
                 "?",
@@ -522,6 +531,12 @@ impl ProgressColumn for TransferSpeedColumn {
         column.set_speed(speed);
         as_text(column.render())
     }
+}
+
+impl ProgressColumn for TransferSpeedColumn {
+    fn render(&self, task: &TaskSnapshot) -> TableEntry<'static> {
+        self.render_task_cell(task)
+    }
 
     fn render_with_console(&self, task: &TaskSnapshot, console: &Console) -> TableEntry<'static> {
         let mut column = self.clone();
@@ -531,7 +546,7 @@ impl ProgressColumn for TransferSpeedColumn {
             "progress.data.speed",
             "red",
         ));
-        ProgressColumn::render(&column, task)
+        column.render_task_cell(task)
     }
 }
 
@@ -570,6 +585,45 @@ mod tests {
             panic!("expected a measured text cell");
         };
         cell.content
+    }
+
+    #[test]
+    fn configured_column_can_borrow_its_renderable_across_task_rows() {
+        struct Badge(Text);
+        impl ProgressColumn for Badge {
+            fn render(&self, _task: &TaskSnapshot) -> TableEntry<'_> {
+                TableEntry::measurable(&self.0)
+            }
+        }
+
+        let style = Style::parse("italic cyan link https://example.com/build").unwrap();
+        let console = Console::builder().width(18).build().shared();
+        let progress = Progress::new(Arc::clone(&console)).with_columns(vec![
+            Arc::new(
+                Badge(Text::styled("CI", style.clone()))
+                    .with_table_column(Column::default().width(2)),
+            ),
+            Arc::new(DescriptionColumn),
+        ]);
+        progress.add_task("compile", Some(10));
+        progress.add_task("test", Some(20));
+
+        for width in [12, 18, 12] {
+            let output =
+                Renderable::render(&progress, &console, &console.options().update_width(width));
+            let badges: Vec<_> = output
+                .iter()
+                .filter(|segment| segment.text == "CI")
+                .collect();
+            assert_eq!(badges.len(), 2);
+            assert!(
+                badges
+                    .iter()
+                    .all(|segment| segment.style.as_ref() == Some(&style))
+            );
+            assert!(plain(&output).contains("compile"));
+            assert!(plain(&output).contains("test"));
+        }
     }
 
     #[test]

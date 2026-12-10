@@ -98,6 +98,12 @@ composition: borrowed header/body/footer renderers, measurement without renderin
 non-Clone values, live data across table clones, nested panels, scoped themes,
 width/height allocation, and retained owned Live use. These do not modify or
 extend the Python fixture corpus.
+Additional cases cover erased measured children, shared-child destruction,
+exact styled equivalence with owned cells, and unsized Debug reports.
+
+The inline configured-column regression in `src/renderables/progress/column.rs`
+checks cells borrowing a reusable column-owned renderable across multiple tasks
+and changing widths, retaining the child's styles and hyperlinks.
 
 `markdown_table_measurement_accumulates_native_cell_bounds` compares intrinsic
 widths with native Table geometry across available widths, quote gutters and

@@ -86,6 +86,14 @@ active console remain effective. Four public table regressions cover borrowed
 non-Clone data, headers/footers, live interior-mutable values, reflow, scoped
 styles and hyperlinks, skipped zero-height callbacks, and owned tables in Live.
 This extends Rust composition without changing Python fixtures.
+Additional regressions cover erased measured children, shared-child drop behavior,
+exact styled equivalence across viewports, and unsized Debug values.
+
+Custom `ProgressColumn` callbacks can return `TableEntry<'_>` borrowing a reusable
+renderable held by the column. The display retains its column snapshot until
+cells are rendered; built-ins continue to produce owned cells. An inline
+regression checks configured borrowed cells across tasks and viewport changes,
+including styles and links.
 
 `Text::split_with_options` supports literal separators, retained delimiters,
 and trailing empty fields. Its regressions cover Unicode character offsets,

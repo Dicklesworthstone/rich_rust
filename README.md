@@ -466,8 +466,10 @@ Console::new().print_renderable(&table);
 `Table<'a>` and `TableEntry<'a>` retain those borrows without cloning the child
 or eagerly formatting it. Table clones share renderable children, and each
 render uses their current data and the active console. Owned table factories
-can return `Table<'static>` for use in Live, Layout, or another thread. Custom
-`ProgressColumn` implementations continue to return `TableEntry<'static>`.
+can return `Table<'static>` for use in Live, Layout, or another thread.
+Custom `ProgressColumn` callbacks may return `TableEntry<'_>` to borrow a reusable
+renderable stored in the column. Built-in columns keep their owned snapshots;
+the Progress display retains the column while rendering borrowed cells.
 
 For expanded tables, positive column ratios divide the entire flexible width
 after reserving the other columns. Equal ratios therefore stay balanced even

@@ -1707,8 +1707,10 @@ cells, headers, and footers. Their shared child storage carries `'a`; cloning a
 table does not clone or eagerly render a child. Measurement and rendering retain
 the active console, natural width, styles, hyperlinks, and viewport behavior.
 Owned factories may return `Table<'static>` for Live and Layout. The thread-safety
-bounds remain `Send + Sync`, and Progress columns still return owned
-`TableEntry<'static>` snapshots. This is a Rust ownership/composition contract.
+bounds remain `Send + Sync`. Custom Progress callbacks may borrow a renderable
+from the column through `TableEntry<'_>`; the display retains its shared column
+snapshot until all borrowed cells are rendered. Built-in columns produce owned
+snapshots. This is a Rust ownership/composition contract.
 
 The Rust `Renderable` adapter honors an explicit `ConsoleOptions::height`, capped
 by `max_height`, across the complete table flow. Its output is the styled prefix

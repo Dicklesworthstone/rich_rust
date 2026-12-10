@@ -747,6 +747,195 @@ fn e2e_table_row_styles_survive_nested_cell_reflow_and_console_output() {
 }
 
 #[test]
+fn borrowed_table_headers_cells_and_footers_keep_measurement_and_theme() {
+    use rich_rust::measure::{Measurement, RichMeasure};
+    use rich_rust::renderables::Renderable;
+    use rich_rust::renderables::table::MeasurableTableCell;
+    use rich_rust::segment::Segment;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Label<'a> {
+        text: &'a str,
+        renders: &'a AtomicUsize,
+    }
+
+    impl Renderable for Label<'_> {
+        fn render<'a>(&'a self, console: &Console, _options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            vec![Segment::new(
+                self.text,
+                Some(console.get_style("report.cell")),
+            )]
+        }
+    }
+
+    impl RichMeasure for Label<'_> {
+        fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+            Measurement::exact(cells::cell_len(self.text))
+        }
+    }
+
+    let header_text = String::from("HEAD");
+    let value_text = String::from("猫go");
+    let footer_text = String::from("DONE");
+    let renders = AtomicUsize::new(0);
+    let header = Label {
+        text: &header_text,
+        renders: &renders,
+    };
+    let value = Label {
+        text: &value_text,
+        renders: &renders,
+    };
+    let footer = Label {
+        text: &footer_text,
+        renders: &renders,
+    };
+    let erased_header: &(dyn MeasurableTableCell + Send + Sync) = &header;
+    let mut table = Table::grid()
+        .show_header(true)
+        .show_footer(true)
+        .with_column_entries(Column::from_entries(
+            TableEntry::measurable(erased_header),
+            TableEntry::measurable(&footer),
+        ));
+    table.add_row_entries(Row::from_entries([TableEntry::measurable(&value)]));
+
+    let theme = Theme::from_style_definitions(
+        [("report.cell", "italic cyan link https://example.com/report")],
+        true,
+    )
+    .unwrap();
+    let console = Console::builder().width(20).theme(theme).build();
+    assert_eq!(console.measure(&table, None), Measurement::exact(4));
+    assert_eq!(
+        renders.load(Ordering::SeqCst),
+        0,
+        "measurement must not render borrowed children"
+    );
+
+    for width in [4, 12, 4] {
+        let output = Renderable::render(&table, &console, &console.options().update_width(width));
+        let plain: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+        assert_eq!(plain, "HEAD\n猫go\nDONE\n");
+        for label in ["HEAD", "猫go", "DONE"] {
+            let segment = output.iter().find(|segment| segment.text == label).unwrap();
+            let style = segment.style.as_ref().unwrap();
+            assert_eq!(style.link.as_deref(), Some("https://example.com/report"));
+            assert_eq!(style.color, console.get_style("report.cell").color);
+        }
+    }
+    assert_eq!(renders.load(Ordering::SeqCst), 9);
+}
+
+#[test]
+fn cloned_borrowed_tables_share_non_clone_children_and_observe_updates() {
+    use rich_rust::measure::{Measurement, RichMeasure};
+    use rich_rust::renderables::Renderable;
+    use rich_rust::segment::Segment;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counter<'a> {
+        value: &'a AtomicUsize,
+        drops: &'a AtomicUsize,
+    }
+    impl Renderable for Counter<'_> {
+        fn render<'a>(&'a self, _console: &Console, _options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            vec![Segment::plain(
+                self.value.load(Ordering::SeqCst).to_string(),
+            )]
+        }
+    }
+    impl RichMeasure for Counter<'_> {
+        fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+            Measurement::exact(self.value.load(Ordering::SeqCst).to_string().len())
+        }
+    }
+    impl Drop for Counter<'_> {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let value = AtomicUsize::new(7);
+    let drops = AtomicUsize::new(0);
+    let table = Table::grid().with_row_cells([TableEntry::measurable(Counter {
+        value: &value,
+        drops: &drops,
+    })]);
+    let copy = table.clone();
+    let console = Console::builder().width(20).build();
+    assert_eq!(console.export_renderable_text(&table), "7\n");
+    drop(table);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    value.store(123, Ordering::SeqCst);
+    assert_eq!(console.measure(&copy, None), Measurement::exact(3));
+    assert_eq!(console.export_renderable_text(&copy), "123\n");
+    drop(copy);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn borrowed_table_composition_matches_owned_cells_across_viewports() {
+    use rich_rust::renderables::{Group, Renderable};
+
+    let text = Text::styled(
+        "猫e\u{301} alpha beta\nnext line",
+        Style::parse("italic yellow link https://example.com/cell").unwrap(),
+    );
+    let panel = Panel::default().expand(false).with_measurable(&text);
+    let erased: &(dyn Renderable + Send + Sync) = &text;
+    let borrowed = Table::grid().padding(1, 0).with_row_cells([
+        TableEntry::measurable(&panel),
+        TableEntry::renderable(erased),
+    ]);
+    let owned = Table::grid().padding(1, 0).with_row_cells([
+        TableEntry::measurable(Panel::default().expand(false).with_measurable(text.clone())),
+        TableEntry::renderable(text.clone()),
+    ]);
+    let borrowed = Panel::default()
+        .expand(false)
+        .with_measurable(Group::new().push_measurable(borrowed));
+    let owned = Panel::default()
+        .expand(false)
+        .with_measurable(Group::new().push_measurable(owned));
+    let console = Console::builder().width(40).build();
+    for width in [8, 18, 40, 8] {
+        for height in [0, 1, 5, 30] {
+            let options = console.options().update_dimensions(width, height);
+            assert_eq!(
+                Renderable::render(&borrowed, &console, &options),
+                Renderable::render(&owned, &console, &options),
+                "borrowing changed output at {width}x{height}"
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_table_reports_accept_unsized_debug_data() {
+    use std::fmt::{self, Debug};
+
+    struct Record(String);
+    impl Debug for Record {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Record").field("message", &self.0).finish()
+        }
+    }
+    fn report(value: &(dyn Debug + Send + Sync)) -> Table<'_> {
+        Table::grid().with_row_cells([TableEntry::measurable(Pretty::new(value))])
+    }
+
+    let data = Record(String::from("borrowed payload"));
+    let table = report(&data);
+    let console = Console::builder().width(80).build();
+    assert_eq!(
+        console.export_renderable_text(&table),
+        "Record { message: \"borrowed payload\" }\n"
+    );
+}
+
+#[test]
 fn e2e_table_row_styles_cover_padding_ragged_cells_and_vertical_fill() {
     let style = Style::parse("not bold cyan on blue link https://example.com/row").unwrap();
     let mut table = Table::grid()
