@@ -642,7 +642,7 @@ impl Markdown {
         let mut counted_segments = 0;
 
         // Table state
-        let mut table: Option<Table> = None;
+        let mut table: Option<Table<'static>> = None;
         let mut table_rows_left = 0;
         let mut omitted_row_widths: Vec<usize> = Vec::new();
         let mut table_alignments: &[Alignment] = &[];
@@ -1308,7 +1308,7 @@ impl RichMeasure for Markdown {
         let mut link = None;
         let mut code = None;
         let mut code_uses_syntax = false;
-        let mut table: Option<Table> = None;
+        let mut table: Option<Table<'static>> = None;
         let mut table_widths = Vec::new();
         let mut table_column = 0;
 

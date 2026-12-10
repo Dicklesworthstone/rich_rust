@@ -99,7 +99,7 @@ fn assert_perf_within_threshold(name: &str, elapsed_ms: u128) {
 // =============================================================================
 
 /// Create a large table for performance testing
-fn create_large_table(rows: usize, cols: usize) -> Table {
+fn create_large_table(rows: usize, cols: usize) -> Table<'static> {
     let mut table = Table::new();
 
     // Add columns

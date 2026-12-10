@@ -151,12 +151,15 @@ impl Column {
     }
 }
 
-impl Column<TableEntry> {
+impl<'a> Column<TableEntry<'a>> {
     /// Create a column with rich header and footer cells. Their contents
     /// participate in layout only while the corresponding row is visible.
     /// Use [`TableEntry::measurable`] for children with a natural width.
     #[must_use]
-    pub fn from_entries(header: impl Into<TableEntry>, footer: impl Into<TableEntry>) -> Self {
+    pub fn from_entries(
+        header: impl Into<TableEntry<'a>>,
+        footer: impl Into<TableEntry<'a>>,
+    ) -> Self {
         Self::with_labels(header.into(), footer.into())
     }
 }
@@ -252,7 +255,7 @@ impl<T> Column<T> {
     }
 }
 
-impl From<Column> for Column<TableEntry> {
+impl From<Column> for Column<TableEntry<'_>> {
     fn from(column: Column) -> Self {
         Self {
             header: column.header.into(),
@@ -354,20 +357,23 @@ pub trait MeasurableTableCell: Renderable + RichMeasure {}
 impl<T: Renderable + RichMeasure> MeasurableTableCell for T {}
 
 /// Contents of a table cell. A nested renderable receives its allocated column width.
+///
+/// Children may be owned or borrow data for the lifetime of the table. Cloning
+/// an entry shares the child without cloning it or formatting it eagerly.
 #[derive(Clone)]
-pub enum TableEntry {
+pub enum TableEntry<'a> {
     /// Text with an optional cell-specific style.
     Text(Box<Cell>),
-    /// An owned renderable shared when the table is cloned.
-    Renderable(Arc<dyn Renderable + Send + Sync>),
+    /// An owned or borrowed renderable shared when the table is cloned.
+    Renderable(Arc<dyn Renderable + Send + Sync + 'a>),
     /// A child whose natural width participates in column allocation.
-    Measurable(Arc<dyn MeasurableTableCell + Send + Sync>),
+    Measurable(Arc<dyn MeasurableTableCell + Send + Sync + 'a>),
 }
 
-impl TableEntry {
-    /// Place a renderable in a cell using the enclosing console and its settings.
+impl<'a> TableEntry<'a> {
+    /// Place an owned or borrowed renderable in a cell using the enclosing console.
     #[must_use]
-    pub fn renderable(child: impl Renderable + Send + Sync + 'static) -> Self {
+    pub fn renderable(child: impl Renderable + Send + Sync + 'a) -> Self {
         Self::Renderable(Arc::new(child))
     }
 
@@ -376,7 +382,7 @@ impl TableEntry {
     /// Both measurement and rendering receive the enclosing console. Use this
     /// for nested tables, panels, and other children implementing `RichMeasure`.
     #[must_use]
-    pub fn measurable(child: impl MeasurableTableCell + Send + Sync + 'static) -> Self {
+    pub fn measurable(child: impl MeasurableTableCell + Send + Sync + 'a) -> Self {
         Self::Measurable(Arc::new(child))
     }
 
@@ -388,13 +394,13 @@ impl TableEntry {
     }
 }
 
-impl<T: Into<Cell>> From<T> for TableEntry {
+impl<T: Into<Cell>> From<T> for TableEntry<'_> {
     fn from(value: T) -> Self {
         Self::Text(Box::new(value.into()))
     }
 }
 
-impl fmt::Debug for TableEntry {
+impl fmt::Debug for TableEntry<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(cell) => fmt::Debug::fmt(cell, f),
@@ -436,10 +442,10 @@ impl Row {
     }
 }
 
-impl Row<TableEntry> {
+impl<'a> Row<TableEntry<'a>> {
     /// Create a row containing text and nested renderables.
     #[must_use]
-    pub fn from_entries(cells: impl IntoIterator<Item = TableEntry>) -> Self {
+    pub fn from_entries(cells: impl IntoIterator<Item = TableEntry<'a>>) -> Self {
         Self {
             cells: cells.into_iter().collect(),
             ..Self::default()
@@ -477,12 +483,28 @@ impl From<Vec<Cell>> for Row {
 /// rendered for normal scrolling output. If all columns are top-aligned, the
 /// table passes its remaining row budget to nested renderables. Middle and
 /// bottom alignment use the natural height of every cell to position content.
+///
+/// Cells, headers, and footers may borrow renderables or application data for
+/// `'a`. A table containing only owned data can be `Table<'static>` and used in
+/// Live and Layout. Borrowed tables compose in borrowing containers such as
+/// Panel and Columns, retaining their `Send + Sync` guarantees.
+///
+/// ```
+/// use rich_rust::prelude::*;
+///
+/// let values = vec!["queued", "running"];
+/// let table = Table::grid().with_row_cells([
+///     TableEntry::from("Jobs"),
+///     TableEntry::measurable(Pretty::new(&values)),
+/// ]);
+/// Console::new().print_renderable(&table);
+/// ```
 #[derive(Debug, Clone)]
-pub struct Table {
+pub struct Table<'a> {
     /// Column definitions.
-    columns: Vec<Column<TableEntry>>,
+    columns: Vec<Column<TableEntry<'a>>>,
     /// Data rows.
-    rows: Vec<Row<TableEntry>>,
+    rows: Vec<Row<TableEntry<'a>>>,
     /// Table title.
     title: Option<Text>,
     /// Table caption (below).
@@ -610,7 +632,7 @@ impl TableRenderBuffer {
     }
 }
 
-impl Default for Table {
+impl Default for Table<'_> {
     fn default() -> Self {
         Self {
             columns: Vec::new(),
@@ -643,7 +665,7 @@ impl Default for Table {
     }
 }
 
-impl Table {
+impl<'a> Table<'a> {
     /// Create a new empty table.
     #[must_use]
     pub fn new() -> Self {
@@ -673,7 +695,7 @@ impl Table {
     }
 
     /// Add a column with text or nested renderables in its header and footer.
-    pub fn add_column_entries(&mut self, column: Column<TableEntry>) {
+    pub fn add_column_entries(&mut self, column: Column<TableEntry<'a>>) {
         self.columns.push(column);
     }
 
@@ -692,7 +714,7 @@ impl Table {
 
     /// Add a column with renderable header or footer cells (builder pattern).
     #[must_use]
-    pub fn with_column_entries(mut self, column: Column<TableEntry>) -> Self {
+    pub fn with_column_entries(mut self, column: Column<TableEntry<'a>>) -> Self {
         self.add_column_entries(column);
         self
     }
@@ -714,7 +736,7 @@ impl Table {
     }
 
     /// Add a row of text and renderables with its own style and section boundary.
-    pub fn add_row_entries(&mut self, row: Row<TableEntry>) {
+    pub fn add_row_entries(&mut self, row: Row<TableEntry<'a>>) {
         if row.cells.len() > self.columns.len() {
             self.columns
                 .resize_with(row.cells.len(), || Column::from_entries("", ""));
@@ -748,13 +770,13 @@ impl Table {
     /// This does **NOT** parse Rich markup. If you pass strings like
     /// `"[bold]text[/]"`, the literal markup will be shown. Use
     /// [`Table::add_row_markup`] if you want markup parsing.
-    pub fn add_row_cells<T: Into<TableEntry>>(&mut self, cells: impl IntoIterator<Item = T>) {
+    pub fn add_row_cells<T: Into<TableEntry<'a>>>(&mut self, cells: impl IntoIterator<Item = T>) {
         self.add_row_entries(Row::from_entries(cells.into_iter().map(Into::into)));
     }
 
     /// Add a row from cell values (builder pattern).
     #[must_use]
-    pub fn with_row_cells<T: Into<TableEntry>>(
+    pub fn with_row_cells<T: Into<TableEntry<'a>>>(
         mut self,
         cells: impl IntoIterator<Item = T>,
     ) -> Self {
@@ -1444,12 +1466,15 @@ impl Table {
     }
 
     /// Keep text borrowed and render nested entries only after allocating their column.
-    fn resolve_cells<'a>(
-        entries: impl Iterator<Item = Option<&'a TableEntry>>,
+    fn resolve_cells<'b>(
+        entries: impl Iterator<Item = Option<&'b TableEntry<'a>>>,
         widths: &[usize],
         height_limit: Option<usize>,
         render_child: &impl Fn(&dyn Renderable, usize, Option<usize>) -> Text,
-    ) -> Vec<Cow<'a, Text>> {
+    ) -> Vec<Cow<'b, Text>>
+    where
+        'a: 'b,
+    {
         entries
             .zip(widths)
             .map(|(entry, &width)| match entry {
@@ -2130,7 +2155,7 @@ impl Table {
     }
 }
 
-impl Table {
+impl Table<'_> {
     /// Measure using already accumulated cell bounds alongside retained cells.
     /// This lets streaming callers share native column constraints and geometry
     /// without retaining every row solely for its intrinsic width.
@@ -2186,13 +2211,13 @@ impl Table {
     }
 }
 
-impl RichMeasure for Table {
+impl RichMeasure for Table<'_> {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
         self.measure_with_column_widths(console, options, &[])
     }
 }
 
-impl Renderable for Table {
+impl Renderable for Table<'_> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         self.render_with(
             TableRenderOptions {

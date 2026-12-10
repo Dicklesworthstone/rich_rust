@@ -1702,6 +1702,14 @@ rendering. Fitting Panels, Groups, and automatic Columns layouts can measure a
 Table directly. Natural sizing does not claim complete parity with Python's
 column-collapse algorithm.
 
+`Table<'a>` and `TableEntry<'a>` accept owned or borrowed renderables in body
+cells, headers, and footers. Their shared child storage carries `'a`; cloning a
+table does not clone or eagerly render a child. Measurement and rendering retain
+the active console, natural width, styles, hyperlinks, and viewport behavior.
+Owned factories may return `Table<'static>` for Live and Layout. The thread-safety
+bounds remain `Send + Sync`, and Progress columns still return owned
+`TableEntry<'static>` snapshots. This is a Rust ownership/composition contract.
+
 The Rust `Renderable` adapter honors an explicit `ConsoleOptions::height`, capped
 by `max_height`, across the complete table flow. Its output is the styled prefix
 of the unbounded table, including titles, borders, header/footer rows, padding,

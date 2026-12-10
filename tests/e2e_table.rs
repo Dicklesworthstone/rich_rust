@@ -10,6 +10,7 @@ mod common;
 use common::init_test_logging;
 use rich_rust::cells;
 use rich_rust::prelude::*;
+use rich_rust::renderables::Renderable;
 
 // =============================================================================
 // Scenario 1: Simple Table
@@ -1588,4 +1589,194 @@ fn table_semantic_styles_survive_nested_layout_and_bounded_padding() {
     let segments = Renderable::render(&table, &console, &options);
     let header = segments.iter().find(|segment| segment.text == "H").unwrap();
     assert_eq!(header.style, Some(console.get_style("table.header")));
+}
+
+#[test]
+fn table_borrows_headers_footers_and_cells_without_rendering_during_measurement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rich_rust::console::ConsoleOptions;
+    use rich_rust::measure::{Measurement, RichMeasure};
+    use rich_rust::segment::{Segment, line_length, split_lines};
+
+    // No Clone implementation and no owned copy of the label or counters.
+    struct BorrowedLabel<'a> {
+        text: &'a Text,
+        renders: &'a AtomicUsize,
+    }
+    impl Renderable for BorrowedLabel<'_> {
+        fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            self.renders.fetch_add(1, Ordering::Relaxed);
+            Renderable::render(self.text, console, options)
+        }
+    }
+    impl RichMeasure for BorrowedLabel<'_> {
+        fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+            self.text.rich_measure(console, options)
+        }
+    }
+
+    // Returning the table verifies that its lifetime describes the data, not
+    // a temporary adapter created while building it.
+    fn report<'a>(
+        header: &'a Text,
+        body: &'a Text,
+        footer: &'a Text,
+        renders: &'a AtomicUsize,
+    ) -> Table<'a> {
+        let entry = |text| TableEntry::measurable(BorrowedLabel { text, renders });
+        let mut table = Table::grid()
+            .show_header(true)
+            .show_footer(true)
+            .header_style(Style::new())
+            .footer_style(Style::new())
+            .with_column_entries(Column::from_entries(entry(header), entry(footer)));
+        table.add_row_entries(Row::from_entries([entry(body)]));
+        table
+    }
+
+    let renders = AtomicUsize::new(0);
+    let header = Text::new("head");
+    let footer = Text::new("tail");
+    let body = Text::styled(
+        "wide word",
+        Style::parse("bold red link https://example.org/job").unwrap(),
+    );
+    let table = report(&header, &body, &footer, &renders);
+    let console = Console::builder().width(20).highlight(false).build();
+    assert_eq!(console.measure(&table, None), Measurement::new(4, 9));
+    assert_eq!(renders.load(Ordering::Relaxed), 0);
+    assert_eq!(table.render_plain(20), "head     \nwide word\ntail     \n");
+    assert_eq!(renders.load(Ordering::Relaxed), 3);
+
+    for width in [5, 20, 7] {
+        let options = console.options().update_width(width);
+        let output = Renderable::render(&table, &console, &options);
+        let word = output
+            .iter()
+            .find(|segment| segment.text.contains("wide"))
+            .unwrap();
+        assert_eq!(word.style.as_ref(), Some(body.style()));
+        assert!(
+            split_lines(output.into_iter())
+                .iter()
+                .all(|line| line_length(line) <= width)
+        );
+    }
+    assert_eq!(renders.load(Ordering::Relaxed), 12);
+}
+
+#[test]
+fn table_borrows_pretty_values_and_nested_panels_across_clones_and_reflows() {
+    use std::sync::Mutex;
+
+    use rich_rust::measure::RichMeasure;
+    use rich_rust::renderables::Pretty;
+    use rich_rust::segment::{line_length, split_lines};
+
+    #[derive(Debug)]
+    struct Job<'a> {
+        name: &'a str,
+        count: usize,
+    }
+
+    let name = String::from("compile");
+    let value = Mutex::new(Job {
+        name: &name,
+        count: 3,
+    });
+    let pretty = Pretty::new(&value).highlight(false).max_depth(3);
+    let panel = Panel::default().expand(false).with_measurable(&pretty);
+    let table = Table::grid().with_row_cells([TableEntry::measurable(&panel)]);
+    let clone = table.clone();
+    let console = Console::builder().width(60).highlight(false).build();
+    assert!(console.export_renderable_text(&table).contains("compile"));
+
+    // The original value remains live. Neither table construction nor cloning
+    // captures a formatted snapshot, and the table does not own the value.
+    {
+        let mut job = value.lock().unwrap();
+        assert_eq!(job.name, "compile");
+        job.count = 27;
+    }
+    drop(table);
+    for width in [60, 24, 60] {
+        let options = console.options().update_width(width);
+        assert_eq!(
+            clone.rich_measure(&console, &options),
+            panel.rich_measure(&console, &options)
+        );
+        let actual = Renderable::render(&clone, &console, &options);
+        let plain: String = actual.iter().map(|segment| segment.text.as_ref()).collect();
+        assert!(plain.contains("27"), "{plain}");
+        assert!(
+            split_lines(actual.into_iter())
+                .iter()
+                .all(|line| line_length(line) <= width)
+        );
+    }
+    assert_eq!(value.lock().unwrap().count, 27);
+}
+
+#[test]
+fn borrowed_table_renderers_keep_the_active_console_and_zero_height_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rich_rust::console::ConsoleOptions;
+    use rich_rust::segment::Segment;
+    use rich_rust::theme::Theme;
+
+    struct Themed<'a>(&'a str, &'a AtomicUsize);
+    impl Renderable for Themed<'_> {
+        fn render<'a>(&'a self, console: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            vec![Segment::styled(self.0, console.get_style("table.borrowed"))]
+        }
+    }
+    let text = String::from("界e\u{301}");
+    let renders = AtomicUsize::new(0);
+    let child = Themed(&text, &renders);
+    let table = Table::grid().with_row_cells([TableEntry::renderable(&child)]);
+    let console = Console::builder().width(6).build();
+    assert!(Renderable::render(&table, &console, &console.options().update_height(0)).is_empty());
+    assert_eq!(renders.load(Ordering::Relaxed), 0);
+    for definition in [
+        "bold red",
+        "not bold blue link https://example.org/borrowed",
+    ] {
+        let _theme = console.use_theme(
+            Theme::from_style_definitions([("table.borrowed", definition)], true).unwrap(),
+            true,
+        );
+        let output = Renderable::render(&table, &console, &console.options());
+        let label = output.iter().find(|segment| segment.text == text).unwrap();
+        assert_eq!(label.style, Some(Style::parse(definition).unwrap()));
+    }
+    assert_eq!(renders.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn owned_tables_still_cross_threads_and_belong_to_live_displays() {
+    use rich_rust::live::{Live, LiveOptions};
+
+    fn owned_report() -> Table<'static> {
+        Table::grid().with_row_cells([TableEntry::measurable(
+            Panel::from_text("owned report").expand(false),
+        )])
+    }
+    let table = std::thread::spawn(owned_report).join().unwrap();
+    let console = Console::builder()
+        .file(Box::new(std::io::sink()))
+        .build()
+        .shared();
+    let live = Live::with_options(
+        console,
+        LiveOptions {
+            auto_refresh: false,
+            ..LiveOptions::default()
+        },
+    )
+    .renderable(table);
+    live.start(false).unwrap();
+    live.stop().unwrap();
 }

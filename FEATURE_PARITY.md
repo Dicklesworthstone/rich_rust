@@ -79,6 +79,14 @@ borrowed segments, print options, cycle-break results and Live ownership.
 
 ## Renderables (Structured Output)
 
+`Table<'a>` and `TableEntry<'a>` support borrowed children in body cells,
+headers, and footers, including `Pretty::new(&value)` and borrowed nested panels.
+Clones share renderables without eager formatting; natural measurement and the
+active console remain effective. Four public table regressions cover borrowed
+non-Clone data, headers/footers, live interior-mutable values, reflow, scoped
+styles and hyperlinks, skipped zero-height callbacks, and owned tables in Live.
+This extends Rust composition without changing Python fixtures.
+
 `Text::split_with_options` supports literal separators, retained delimiters,
 and trailing empty fields. Its regressions cover Unicode character offsets,
 overlapping style spans, and hyperlinks. `split_lines` retains its trailing

@@ -383,7 +383,7 @@ impl StatusDisplay {
         content_width: usize,
         height: Option<usize>,
         height_limit: Option<usize>,
-    ) -> Table {
+    ) -> Table<'static> {
         let measured = matches!(content, StatusContent::Measurable(_));
         let child = StatusChild {
             content,

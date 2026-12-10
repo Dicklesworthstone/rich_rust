@@ -452,6 +452,23 @@ and automatic Columns packing. Measurements include visible headers and footers,
 text tab stops, column constraints, and the same bounded padding used when
 rendering.
 
+Cells, headers, and footers can also borrow renderables or application data:
+
+```rust
+let jobs = vec!["queued", "running"];
+let table = Table::grid().with_row_cells([
+    TableEntry::from("Jobs"),
+    TableEntry::measurable(Pretty::new(&jobs)),
+]);
+Console::new().print_renderable(&table);
+```
+
+`Table<'a>` and `TableEntry<'a>` retain those borrows without cloning the child
+or eagerly formatting it. Table clones share renderable children, and each
+render uses their current data and the active console. Owned table factories
+can return `Table<'static>` for use in Live, Layout, or another thread. Custom
+`ProgressColumn` implementations continue to return `TableEntry<'static>`.
+
 For expanded tables, positive column ratios divide the entire flexible width
 after reserving the other columns. Equal ratios therefore stay balanced even
 when the initial text lengths differ. An explicit table width enables the same

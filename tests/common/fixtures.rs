@@ -272,7 +272,7 @@ pub fn rainbow_text() -> Text {
 /// | Bob   | 25  | London    |
 /// | Carol | 35  | Tokyo     |
 #[must_use]
-pub fn sample_table() -> Table {
+pub fn sample_table() -> Table<'static> {
     Table::new()
         .with_column(Column::new("Name").style(Style::new().bold()))
         .with_column(Column::new("Age").justify(JustifyMethod::Right))
@@ -284,13 +284,13 @@ pub fn sample_table() -> Table {
 
 /// Create an empty table for edge case testing.
 #[must_use]
-pub fn empty_table() -> Table {
+pub fn empty_table() -> Table<'static> {
     Table::new()
 }
 
 /// Create a table with headers only.
 #[must_use]
-pub fn headers_only_table() -> Table {
+pub fn headers_only_table() -> Table<'static> {
     Table::new()
         .with_column(Column::new("Name"))
         .with_column(Column::new("Value"))
@@ -298,7 +298,7 @@ pub fn headers_only_table() -> Table {
 
 /// Create a single-cell table.
 #[must_use]
-pub fn single_cell_table() -> Table {
+pub fn single_cell_table() -> Table<'static> {
     Table::new()
         .with_column(Column::new("Data"))
         .with_row_cells(["Single cell"])
@@ -306,7 +306,7 @@ pub fn single_cell_table() -> Table {
 
 /// Create a wide table for testing horizontal scrolling/truncation.
 #[must_use]
-pub fn wide_table() -> Table {
+pub fn wide_table() -> Table<'static> {
     Table::new()
         .with_column(Column::new("Column 1"))
         .with_column(Column::new("Column 2"))
@@ -319,7 +319,7 @@ pub fn wide_table() -> Table {
 
 /// Create a table with styled cells.
 #[must_use]
-pub fn styled_table() -> Table {
+pub fn styled_table() -> Table<'static> {
     Table::new()
         .title("Styled Table")
         .with_column(

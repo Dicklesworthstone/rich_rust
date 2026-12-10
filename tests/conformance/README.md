@@ -93,6 +93,12 @@ and retained styles/links after theme and width changes. These specify Rust
 natural-width composition without speculative rendering or changes to Python
 fixture expectations.
 
+The borrowed-table cases in `tests/e2e_table.rs` exercise Rust lifetimes and
+composition: borrowed header/body/footer renderers, measurement without rendering,
+non-Clone values, live data across table clones, nested panels, scoped themes,
+width/height allocation, and retained owned Live use. These do not modify or
+extend the Python fixture corpus.
+
 `markdown_table_measurement_accumulates_native_cell_bounds` compares intrinsic
 widths with native Table geometry across available widths, quote gutters and
 ragged rows. The hidden-row regression checks later wide content in a large

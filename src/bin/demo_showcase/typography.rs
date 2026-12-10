@@ -378,7 +378,7 @@ pub fn build_header_block(snapshot: &DemoStateSnapshot) -> TextBlock {
 
 /// Build a services health table.
 #[must_use]
-pub fn build_services_table(services: &[ServiceInfo]) -> Table {
+pub fn build_services_table(services: &[ServiceInfo]) -> Table<'static> {
     let mut table = Table::new().title("Services").box_style(&ROUNDED);
 
     table.add_column(Column::new("Service").style(Style::parse("bold").unwrap_or_default()));
@@ -654,7 +654,7 @@ pub fn build_header_block_narrow(snapshot: &DemoStateSnapshot) -> TextBlock {
 ///
 /// Omits the version column and abbreviates column headers.
 #[must_use]
-pub fn build_services_table_narrow(services: &[ServiceInfo]) -> Table {
+pub fn build_services_table_narrow(services: &[ServiceInfo]) -> Table<'static> {
     let mut table = Table::new().title("Svc").box_style(&ROUNDED);
 
     table.add_column(Column::new("Name").style(Style::parse("bold").unwrap_or_default()));

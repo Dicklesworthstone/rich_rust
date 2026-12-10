@@ -468,7 +468,7 @@ impl RichLogger {
         Some(text)
     }
 
-    fn format_record(&self, record: &Record<'_>) -> (Table, Vec<Traceback>) {
+    fn format_record(&self, record: &Record<'_>) -> (Table<'static>, Vec<Traceback>) {
         let (message, error_reports) = self.format_message(record);
         (
             self.format_record_with_message(record, message),
@@ -476,7 +476,7 @@ impl RichLogger {
         )
     }
 
-    fn format_record_with_message(&self, record: &Record<'_>, message: Text) -> Table {
+    fn format_record_with_message(&self, record: &Record<'_>, message: Text) -> Table<'static> {
         let options = self.console.options();
         let mut row = Vec::new();
         let mut widths = Vec::new();
@@ -555,7 +555,7 @@ impl RichLogger {
     fn print_formatted_record(
         &self,
         record: &Record<'_>,
-        grid: &Table,
+        grid: &Table<'_>,
         error_reports: &[Traceback],
     ) {
         if self.rich_tracebacks && record.level() == Level::Error {

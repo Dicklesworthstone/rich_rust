@@ -335,7 +335,7 @@ fn value_i32(value: &Value, key: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 
-fn build_table(input: &Value) -> Table {
+fn build_table(input: &Value) -> Table<'static> {
     let show_header = value_bool(input, "show_header", true);
     let show_lines = value_bool(input, "show_lines", false);
     let mut table = Table::new().show_header(show_header).show_lines(show_lines);

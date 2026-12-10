@@ -70,7 +70,7 @@ fn test_renderable_types_are_send_sync() {
     assert_send_sync::<Columns>();
     assert_send_sync::<Rule>();
     assert_send_sync::<Panel>();
-    assert_send_sync::<Table>();
+    assert_send_sync::<Table<'static>>();
     assert_send_sync::<Layout>();
     assert_send_sync::<Column>();
     assert_send_sync::<Row>();

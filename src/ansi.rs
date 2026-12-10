@@ -885,7 +885,7 @@ mod tests {
 
         let mut decoder = AnsiDecoder::new();
         assert_eq!(decoder.decode_line("seen\x1b]52;c;hidden").plain(), "seen");
-        assert!(decoder.decode("more\nhidden\x1b").is_empty());
+        assert_eq!(decoder.decode("more\nhidden\x1b"), Vec::<Text>::new());
         assert_eq!(decoder.decode_line("\\again").plain(), "again");
         let aborted = decoder.decode_line("\x1b]0;broken\x1b[31mred");
         assert_eq!(aborted.plain(), "red");
