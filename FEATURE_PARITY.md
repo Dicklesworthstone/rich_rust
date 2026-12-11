@@ -559,6 +559,17 @@ the lock. Public `layout_shared` regressions exercise Live updates, alternate-sc
 pane refresh, resizing, snapshot isolation, concurrent writers, reentrant renderers,
 and content destructors, including rejected updates to missing names.
 
+`Layout<'a>` and `SharedLayout<'a>` carry borrowed pane contents through the
+recursive tree, named updates, split mutations, transactions and snapshots.
+Borrowed Pretty, Table and Panel compositions remain lazy; clones share
+non-Clone child renderers while retaining independent geometry. Snapshots retain
+the application's data lifetime independently of their originating handle.
+Public regressions cover scoped worker updates, live data changes, reflow,
+destructor ownership, themed Unicode pane refreshes and clearing previous
+content. Owned `SharedLayout<'static>` remains usable across unscoped threads
+and in Live. This is a Rust ownership contract; rendering and locking algorithms
+are unchanged.
+
 | Feature | Python Rich Feature | Status | Rust Location / Flags | Evidence / Notes |
 |---|---|---|---|---|
 | Live | Dynamic refresh (`Live`) | Implemented | `src/live.rs`, `src/console.rs` | Clones share public-handle ownership; only the last handle stops its registration. Nested displays can stop out of order while the original driver retains terminal settings until the last display finishes. Render factories run outside the writer lock; static renderables use unlocked Arc snapshots, and replaced content/factory captures are dropped outside their locks. Immediate static updates reject obsolete prepared content; deferred updates preserve in-flight snapshots. Failed startup rolls back its registration while preserving callback-started children or replacements. Explicit stop propagates I/O errors while attempting all cleanup controls under the writer lock. A shared Console serializes initialization, restores stdio before replacement startup, and publishes workers only while registrations remain active. User rendering and thread joins occur outside lifecycle locks; failed obsolete starts reconcile the worker for surviving displays. Process-wide capture has one exclusive owner: conflicting roots receive WouldBlock before terminal changes, while nested displays share capture. Ten real-PTY scenarios cover stream combinations, late-created Consoles, retries, nested retirement, failed setup, and callback stop/restart. Redirection remains interactive-terminal-only. |
@@ -578,6 +589,15 @@ Regressions cover nested owner order, callback-created replacements, panic
 cleanup, export recording, and final write/flush errors without replay. Progress
 also propagates final snapshot failures on files and pipes. Noninteractive
 consoles cannot acquire the process stdio capture lease.
+
+Interactive non-screen Live refreshes propagate an independent prefix budget
+before rendering each child in the active stack. Crop and Ellipsis request the
+remaining rows plus one row to distinguish overflow from an exact fit, accounting
+for separators between displays. Existing dimensions and height allocations are
+preserved. Built-in flowing renderers can skip hidden work; custom renderers that
+ignore the budget are still clipped by Live. Visible refreshes and final output
+remain unrestricted. This bounds participating renderers, not arbitrary callback
+work, parsing, or full-content width measurement.
 
 Live proxies propagate output errors through `write_all` and `flush`, while
 direct `write` preserves accepted-byte accounting and defers delivery errors

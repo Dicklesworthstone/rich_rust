@@ -381,8 +381,14 @@ mod tests {
             let mut text = Text::new(&source);
             JsonHighlighter::new().highlight(&console, &mut text);
             assert_eq!(text.plain(), source);
-            assert_eq!(style_ranges(&text, &console.get_style("json.str")), [(0, 8)]);
-            assert_eq!(style_ranges(&text, &console.get_style("json.key")), [(0, 8)]);
+            assert_eq!(
+                style_ranges(&text, &console.get_style("json.str")),
+                [(0, 8)]
+            );
+            assert_eq!(
+                style_ranges(&text, &console.get_style("json.key")),
+                [(0, 8)]
+            );
         }
 
         for whitespace in ["\u{00a0}", "\u{000b}", "\u{000c}"] {
@@ -407,9 +413,32 @@ mod tests {
             );
         }
         for source in [
-            "01", "-01", "+1", ".5", "1.", "1e", "1e+", "1e-", "0xFF", "1.2.3", "1-2",
-            "item42", "42items", "界42", "42界", "٣3", "true0", "false1", "null0",
-            "false_name", "nullish", "true界", "界false", "NULL", "True", "False",
+            "01",
+            "-01",
+            "+1",
+            ".5",
+            "1.",
+            "1e",
+            "1e+",
+            "1e-",
+            "0xFF",
+            "1.2.3",
+            "1-2",
+            "item42",
+            "42items",
+            "界42",
+            "42界",
+            "٣3",
+            "true0",
+            "false1",
+            "null0",
+            "false_name",
+            "nullish",
+            "true界",
+            "界false",
+            "NULL",
+            "True",
+            "False",
         ] {
             let mut text = Text::new(source);
             highlighter.highlight(&console, &mut text);
@@ -494,7 +523,10 @@ mod tests {
             .build()
             .shared();
         let assert_output = |segments: &[Segment<'_>]| {
-            let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
             assert_eq!(plain.trim_end(), SOURCE);
             for (name, ranges) in [
                 ("json.key", vec![(4, 7), (29, 33), (41, 44)]),
@@ -508,7 +540,11 @@ mod tests {
                 let mut position = 0;
                 for segment in segments {
                     let end = position + segment.text.chars().count();
-                    if segment.style.as_ref().is_some_and(|style| style.color == color) {
+                    if segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.color == color)
+                    {
                         actual.extend(position..end);
                     }
                     position = end;
@@ -639,7 +675,10 @@ mod tests {
         let brace_style = console.get_style("repr.brace");
         let string_style = console.get_style("repr.str");
         let assert_output = |segments: &[Segment<'_>]| {
-            let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
             assert_eq!(plain.trim_end(), SOURCE);
             let mut brace_positions = Vec::new();
             let mut string_positions = Vec::new();

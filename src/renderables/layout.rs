@@ -92,7 +92,11 @@ pub enum LayoutSplitter {
 }
 
 impl LayoutSplitter {
-    fn divide<'a>(self, children: &[&'a Layout], region: Region) -> Vec<(Region, &'a Layout)> {
+    fn divide<'a, 'b>(
+        self,
+        children: &[&'b Layout<'a>],
+        region: Region,
+    ) -> Vec<(Region, &'b Layout<'a>)> {
         match self {
             Self::Row => divide_row(children, region),
             Self::Column => divide_column(children, region),
@@ -105,19 +109,21 @@ impl LayoutSplitter {
 /// Cloning copies the layout tree and shares its renderable contents. Each
 /// copy can change its geometry or replace a pane independently. Use
 /// [`Self::shared`] for handles that update the same live dashboard.
+/// Pane contents may own or borrow application data for `'a`. Owned layouts
+/// can use `Layout<'static>` when retained by a [`Live`](crate::live::Live).
 #[derive(Clone)]
-pub struct Layout {
-    renderable: Option<Arc<dyn Renderable + Send + Sync>>,
+pub struct Layout<'a> {
+    renderable: Option<Arc<dyn Renderable + Send + Sync + 'a>>,
     name: Option<String>,
     size: Option<usize>,
     minimum_size: usize,
     ratio: usize,
     visible: bool,
     splitter: LayoutSplitter,
-    children: Vec<Layout>,
+    children: Vec<Layout<'a>>,
 }
 
-impl Default for Layout {
+impl Default for Layout<'_> {
     fn default() -> Self {
         Self {
             renderable: None,
@@ -132,18 +138,18 @@ impl Default for Layout {
     }
 }
 
-impl Layout {
+impl<'a> Layout<'a> {
     /// Create a new empty Layout.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Create a Layout from a renderable.
+    /// Create a Layout from an owned or borrowed renderable.
     #[must_use]
     pub fn from_renderable<R>(renderable: R) -> Self
     where
-        R: Renderable + Send + Sync + 'static,
+        R: Renderable + Send + Sync + 'a,
     {
         Self {
             renderable: Some(Arc::new(renderable)),
@@ -153,7 +159,7 @@ impl Layout {
 
     /// Share this dashboard between its renderer and application workers.
     #[must_use]
-    pub fn shared(self) -> SharedLayout {
+    pub fn shared(self) -> SharedLayout<'a> {
         SharedLayout::new(self)
     }
 
@@ -241,7 +247,7 @@ impl Layout {
     #[must_use]
     pub fn renderable<R>(mut self, renderable: R) -> Self
     where
-        R: Renderable + Send + Sync + 'static,
+        R: Renderable + Send + Sync + 'a,
     {
         self.renderable = Some(Arc::new(renderable));
         self
@@ -250,29 +256,29 @@ impl Layout {
     /// Update the layout content.
     pub fn update<R>(&mut self, renderable: R)
     where
-        R: Renderable + Send + Sync + 'static,
+        R: Renderable + Send + Sync + 'a,
     {
         self.renderable = Some(Arc::new(renderable));
     }
 
     /// Split into child layouts with explicit splitter.
-    pub fn split(&mut self, layouts: Vec<Layout>, splitter: LayoutSplitter) {
+    pub fn split(&mut self, layouts: Vec<Layout<'a>>, splitter: LayoutSplitter) {
         self.splitter = splitter;
         self.children = layouts;
     }
 
     /// Split horizontally (row).
-    pub fn split_row(&mut self, layouts: Vec<Layout>) {
+    pub fn split_row(&mut self, layouts: Vec<Layout<'a>>) {
         self.split(layouts, LayoutSplitter::Row);
     }
 
     /// Split vertically (column).
-    pub fn split_column(&mut self, layouts: Vec<Layout>) {
+    pub fn split_column(&mut self, layouts: Vec<Layout<'a>>) {
         self.split(layouts, LayoutSplitter::Column);
     }
 
     /// Add children to an existing split.
-    pub fn add_split(&mut self, layouts: Vec<Layout>) {
+    pub fn add_split(&mut self, layouts: Vec<Layout<'a>>) {
         self.children.extend(layouts);
     }
 
@@ -283,7 +289,7 @@ impl Layout {
 
     /// Get a child layout by name.
     #[must_use]
-    pub fn get(&self, name: &str) -> Option<&Layout> {
+    pub fn get(&self, name: &str) -> Option<&Self> {
         if self.name.as_deref() == Some(name) {
             return Some(self);
         }
@@ -296,7 +302,7 @@ impl Layout {
     }
 
     /// Get a mutable child layout by name.
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut Layout> {
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Self> {
         if self.name.as_deref() == Some(name) {
             return Some(self);
         }
@@ -308,11 +314,11 @@ impl Layout {
         None
     }
 
-    fn visible_children(&self) -> Vec<&Layout> {
+    fn visible_children(&self) -> Vec<&Self> {
         self.children.iter().filter(|c| c.visible).collect()
     }
 
-    fn child_regions(&self, region: Region) -> Vec<(Region, &Layout)> {
+    fn child_regions(&self, region: Region) -> Vec<(Region, &Self)> {
         let children = self.visible_children();
         if children.is_empty() {
             return Vec::new();
@@ -557,6 +563,9 @@ impl Layout {
 /// Redraw the full layout after changing size, ratio, visibility or splits.
 /// [`Self::refresh_screen`] repaints the named region from its snapshot and
 /// follows the same geometry rules as [`Layout::refresh_screen`].
+/// Borrowed contents remain valid for `'a`, including across scoped worker
+/// threads. A snapshot retains that data lifetime independently of the handle
+/// that produced it. Use owned `SharedLayout<'static>` contents with Live.
 ///
 /// ```
 /// use rich_rust::prelude::*;
@@ -576,19 +585,19 @@ impl Layout {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 #[derive(Clone)]
-pub struct SharedLayout {
-    state: Arc<Mutex<SharedLayoutState>>,
+pub struct SharedLayout<'a> {
+    state: Arc<Mutex<SharedLayoutState<'a>>>,
 }
 
-struct SharedLayoutState {
-    layout: Layout,
+struct SharedLayoutState<'a> {
+    layout: Layout<'a>,
     revision: u64,
 }
 
-impl SharedLayout {
+impl<'a> SharedLayout<'a> {
     /// Create a shared handle from a configured layout tree.
     #[must_use]
-    pub fn new(layout: Layout) -> Self {
+    pub fn new(layout: Layout<'a>) -> Self {
         Self {
             state: Arc::new(Mutex::new(SharedLayoutState {
                 layout,
@@ -602,7 +611,7 @@ impl SharedLayout {
     /// Editing this snapshot affects the copy. Use this handle's named methods
     /// to update the shared dashboard.
     #[must_use]
-    pub fn snapshot(&self) -> Layout {
+    pub fn snapshot(&self) -> Layout<'a> {
         lock_recover(&self.state).layout.clone()
     }
 
@@ -637,7 +646,10 @@ impl SharedLayout {
     /// })?;
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn try_edit<T>(&self, edit: impl FnOnce(&mut Layout) -> io::Result<T>) -> io::Result<T> {
+    pub fn try_edit<T>(
+        &self,
+        edit: impl FnOnce(&mut Layout<'a>) -> io::Result<T>,
+    ) -> io::Result<T> {
         let (mut draft, revision) = {
             let state = lock_recover(&self.state);
             (state.layout.clone(), state.revision)
@@ -661,7 +673,7 @@ impl SharedLayout {
 
     // Only library-defined closures enter this helper. Returning replaced
     // values lets callers drop arbitrary renderables after the guard is gone.
-    fn edit<T>(&self, name: &str, edit: impl FnOnce(&mut Layout) -> T) -> io::Result<T> {
+    fn edit<T>(&self, name: &str, edit: impl FnOnce(&mut Layout<'a>) -> T) -> io::Result<T> {
         let mut state = lock_recover(&self.state);
         let pane = state.layout.get_mut(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("no layout named {name:?}"))
@@ -674,7 +686,7 @@ impl SharedLayout {
     /// Replace a named pane's contents, retaining its geometry and children.
     pub fn update<R>(&self, name: &str, renderable: R) -> io::Result<()>
     where
-        R: Renderable + Send + Sync + 'static,
+        R: Renderable + Send + Sync + 'a,
     {
         let renderable = Arc::new(renderable);
         self.edit(name, |pane| pane.renderable.replace(renderable))
@@ -705,7 +717,7 @@ impl SharedLayout {
     pub fn split(
         &self,
         name: &str,
-        layouts: Vec<Layout>,
+        layouts: Vec<Layout<'a>>,
         splitter: LayoutSplitter,
     ) -> io::Result<()> {
         self.edit(name, |pane| {
@@ -716,17 +728,17 @@ impl SharedLayout {
     }
 
     /// Replace a named pane's children with a horizontal split.
-    pub fn split_row(&self, name: &str, layouts: Vec<Layout>) -> io::Result<()> {
+    pub fn split_row(&self, name: &str, layouts: Vec<Layout<'a>>) -> io::Result<()> {
         self.split(name, layouts, LayoutSplitter::Row)
     }
 
     /// Replace a named pane's children with a vertical split.
-    pub fn split_column(&self, name: &str, layouts: Vec<Layout>) -> io::Result<()> {
+    pub fn split_column(&self, name: &str, layouts: Vec<Layout<'a>>) -> io::Result<()> {
         self.split(name, layouts, LayoutSplitter::Column)
     }
 
     /// Append children using the named pane's existing splitting direction.
-    pub fn add_split(&self, name: &str, layouts: Vec<Layout>) -> io::Result<()> {
+    pub fn add_split(&self, name: &str, layouts: Vec<Layout<'a>>) -> io::Result<()> {
         self.edit(name, |pane| pane.add_split(layouts))
     }
 
@@ -757,13 +769,13 @@ impl SharedLayout {
     }
 }
 
-impl From<Layout> for SharedLayout {
-    fn from(layout: Layout) -> Self {
+impl<'a> From<Layout<'a>> for SharedLayout<'a> {
+    fn from(layout: Layout<'a>) -> Self {
         Self::new(layout)
     }
 }
 
-impl Renderable for SharedLayout {
+impl Renderable for SharedLayout<'_> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         self.snapshot()
             .render(console, options)
@@ -773,13 +785,13 @@ impl Renderable for SharedLayout {
     }
 }
 
-impl RichMeasure for SharedLayout {
+impl RichMeasure for SharedLayout<'_> {
     fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
         Measurement::exact(options.max_width)
     }
 }
 
-impl Renderable for Layout {
+impl Renderable for Layout<'_> {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = options.max_width;
         let height = options
@@ -801,14 +813,14 @@ impl Renderable for Layout {
     }
 }
 
-impl RichMeasure for Layout {
+impl RichMeasure for Layout<'_> {
     fn rich_measure(&self, _console: &Console, options: &ConsoleOptions) -> Measurement {
         Measurement::exact(options.max_width)
     }
 }
 
-impl Index<&str> for Layout {
-    type Output = Layout;
+impl<'a> Index<&str> for Layout<'a> {
+    type Output = Layout<'a>;
 
     fn index(&self, name: &str) -> &Self::Output {
         self.get(name).unwrap_or_else(|| {
@@ -817,7 +829,7 @@ impl Index<&str> for Layout {
     }
 }
 
-impl IndexMut<&str> for Layout {
+impl IndexMut<&str> for Layout<'_> {
     fn index_mut(&mut self, name: &str) -> &mut Self::Output {
         self.get_mut(name).unwrap_or_else(|| {
             panic!("Layout not found: {name}");
@@ -846,7 +858,10 @@ fn placeholder_segments(name: Option<&str>, width: usize, height: usize) -> Vec<
         .collect()
 }
 
-fn divide_row<'a>(children: &[&'a Layout], region: Region) -> Vec<(Region, &'a Layout)> {
+fn divide_row<'a, 'b>(
+    children: &[&'b Layout<'a>],
+    region: Region,
+) -> Vec<(Region, &'b Layout<'a>)> {
     let widths = ratio_resolve(region.width, children);
     let mut result = Vec::new();
     let mut offset = 0;
@@ -858,7 +873,10 @@ fn divide_row<'a>(children: &[&'a Layout], region: Region) -> Vec<(Region, &'a L
     result
 }
 
-fn divide_column<'a>(children: &[&'a Layout], region: Region) -> Vec<(Region, &'a Layout)> {
+fn divide_column<'a, 'b>(
+    children: &[&'b Layout<'a>],
+    region: Region,
+) -> Vec<(Region, &'b Layout<'a>)> {
     let heights = ratio_resolve(region.height, children);
     let mut result = Vec::new();
     let mut offset = 0;
@@ -870,7 +888,7 @@ fn divide_column<'a>(children: &[&'a Layout], region: Region) -> Vec<(Region, &'
     result
 }
 
-fn ratio_resolve(total: usize, children: &[&Layout]) -> Vec<usize> {
+fn ratio_resolve(total: usize, children: &[&Layout<'_>]) -> Vec<usize> {
     let mins: Vec<usize> = children.iter().map(|child| child.minimum_size).collect();
     let mut sizes: Vec<Option<usize>> = children
         .iter()
@@ -1309,7 +1327,7 @@ mod tests {
             .ratio(2),
         ]);
         let console = Console::builder().width(12).height(1).build();
-        let render = |layout: &Layout| -> String {
+        let render = |layout: &Layout<'_>| -> String {
             layout
                 .render(&console, &console.options())
                 .iter()
@@ -1362,7 +1380,7 @@ mod tests {
             body,
         ]);
         let console = Console::builder().width(8).height(3).build();
-        let render = |layout: &Layout, width: usize, height: usize| -> String {
+        let render = |layout: &Layout<'_>, width: usize, height: usize| -> String {
             layout
                 .render(
                     &console,

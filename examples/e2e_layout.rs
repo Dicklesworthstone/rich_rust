@@ -281,7 +281,7 @@ fn init_logging() {
         .try_init();
 }
 
-fn run_case(name: &str, layout: &Layout, spec: &SpecLayout, widths: &[usize], height: usize) {
+fn run_case(name: &str, layout: &Layout<'_>, spec: &SpecLayout, widths: &[usize], height: usize) {
     info!(case = name, height, "case start");
     spec.log_tree(0);
 
@@ -326,7 +326,7 @@ fn run_case(name: &str, layout: &Layout, spec: &SpecLayout, widths: &[usize], he
     info!(case = name, "case complete");
 }
 
-fn scenario_single_row() -> (Layout, SpecLayout) {
+fn scenario_single_row() -> (Layout<'static>, SpecLayout) {
     let mut layout = Layout::new().name("root");
     let left = Layout::from_renderable(Text::new("Left"))
         .name("left")
@@ -344,7 +344,7 @@ fn scenario_single_row() -> (Layout, SpecLayout) {
     (layout, spec)
 }
 
-fn scenario_single_column_with_update() -> (Layout, SpecLayout) {
+fn scenario_single_column_with_update() -> (Layout<'static>, SpecLayout) {
     let mut layout = Layout::new().name("root");
     let header = Layout::from_renderable(Text::new("Header"))
         .name("header")
@@ -365,7 +365,7 @@ fn scenario_single_column_with_update() -> (Layout, SpecLayout) {
     (layout, spec)
 }
 
-fn scenario_nested_layout() -> (Layout, SpecLayout) {
+fn scenario_nested_layout() -> (Layout<'static>, SpecLayout) {
     let mut root = Layout::new().name("root");
     let header = Layout::from_renderable(Text::new("Header"))
         .name("header")
@@ -419,7 +419,7 @@ fn scenario_nested_layout() -> (Layout, SpecLayout) {
     (root, spec)
 }
 
-fn scenario_minimum_sizes() -> (Layout, SpecLayout) {
+fn scenario_minimum_sizes() -> (Layout<'static>, SpecLayout) {
     let mut layout = Layout::new().name("root");
     let left = Layout::from_renderable(Text::new("A"))
         .name("a")
@@ -444,7 +444,7 @@ fn scenario_minimum_sizes() -> (Layout, SpecLayout) {
     (layout, spec)
 }
 
-fn scenario_visibility(hidden: bool) -> (Layout, SpecLayout) {
+fn scenario_visibility(hidden: bool) -> (Layout<'static>, SpecLayout) {
     let mut layout = Layout::new().name("root");
     let left = Layout::from_renderable(Text::new("Visible")).name("left");
     let right = Layout::from_renderable(Text::new("Hidden"))

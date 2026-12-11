@@ -3427,6 +3427,16 @@ The `Live` class provides auto-updating display of renderables with cursor manip
 and screen refresh. It's the foundation for progress bars, status spinners, and any
 dynamic terminal UI.
 
+For active non-screen frames, Rust Live passes a visible-prefix budget into
+renderers before collecting their segments. Crop and Ellipsis allow one row
+beyond the remaining viewport space to detect overflow without replacing an
+exact-fit final row with an ellipsis. Separators between stacked displays count
+against that space. The independent `height_limit` retains the original terminal
+size and explicit height allocation, so panel borders and layout splits do not
+move. Built-in flowing renderers stop at this prefix; arbitrary custom renderers
+remain subject to final segment clipping. Visible refreshes and final snapshots
+continue to render their full output.
+
 Rust `Live` counts public handles separately from internal hook and worker
 references. Dropping a clone only stops its registration when it is the last
 public handle. Console registrations are removed by identity, so nested lives
@@ -4150,6 +4160,16 @@ distribution for flexible sizing.
 **Implementation note (Rust):** `src/renderables/layout.rs` provides ratio-based
 row/column splitting, named lookup, and placeholder rendering. It does not maintain
 an internal render-map cache or debug tree view.
+
+Rust `Layout<'a>` and `SharedLayout<'a>` retain pane renderables that own or
+borrow application data for `'a`. The lifetime propagates through children,
+named replacement, split operations and transactional edits. Cloning copies
+the geometry and shares renderable objects without formatting or cloning their
+underlying values. A shared snapshot returns `Layout<'a>` and can outlive the
+handle that created it while the borrowed application data remains alive.
+Borrowed shared layouts support scoped workers; owned `'static` layouts remain
+appropriate for Live and unscoped threads. These lifetime bounds do not change
+the rendering, measurement or locking algorithms.
 
 `Layout::shared()` moves a configured tree into a `SharedLayout`. Cloning the
 handle retains the same tree, so application workers can update named panes

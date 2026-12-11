@@ -13,7 +13,7 @@ pub struct LayoutTest {
     pub name: &'static str,
     pub width: usize,
     pub height: usize,
-    pub build_layout: fn() -> Layout,
+    pub build_layout: fn() -> Layout<'static>,
 }
 
 impl TestCase for LayoutTest {
@@ -173,7 +173,7 @@ layout.split_column(
 // Tree Structure Test Builders
 // ============================================================================
 
-fn build_simple_row_split() -> Layout {
+fn build_simple_row_split() -> Layout<'static> {
     let mut layout = Layout::new().name("root");
     layout.split_row(vec![
         Layout::new().name("left"),
@@ -182,7 +182,7 @@ fn build_simple_row_split() -> Layout {
     layout
 }
 
-fn build_simple_column_split() -> Layout {
+fn build_simple_column_split() -> Layout<'static> {
     let mut layout = Layout::new().name("root");
     layout.split_column(vec![
         Layout::new().name("top"),
@@ -191,7 +191,7 @@ fn build_simple_column_split() -> Layout {
     layout
 }
 
-fn build_nested_3_level() -> Layout {
+fn build_nested_3_level() -> Layout<'static> {
     let mut root = Layout::new().name("root");
 
     let mut left = Layout::new().name("left");
@@ -210,7 +210,7 @@ fn build_nested_3_level() -> Layout {
     root
 }
 
-fn build_deep_nested_4_level() -> Layout {
+fn build_deep_nested_4_level() -> Layout<'static> {
     let mut root = Layout::new().name("root");
 
     let mut level1 = Layout::new().name("level1");
@@ -226,7 +226,7 @@ fn build_deep_nested_4_level() -> Layout {
     root
 }
 
-fn build_with_visibility() -> Layout {
+fn build_with_visibility() -> Layout<'static> {
     let mut layout = Layout::new().name("root");
     layout.split_row(vec![
         Layout::new().name("visible"),
@@ -240,7 +240,7 @@ fn build_with_visibility() -> Layout {
 // Sizing Algorithm Test Builders
 // ============================================================================
 
-fn build_ratio_2_1() -> Layout {
+fn build_ratio_2_1() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_row(vec![
         Layout::new().name("wide").ratio(2),
@@ -249,7 +249,7 @@ fn build_ratio_2_1() -> Layout {
     layout
 }
 
-fn build_ratio_1_2_1() -> Layout {
+fn build_ratio_1_2_1() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_row(vec![
         Layout::new().name("left").ratio(1),
@@ -259,7 +259,7 @@ fn build_ratio_1_2_1() -> Layout {
     layout
 }
 
-fn build_fixed_size() -> Layout {
+fn build_fixed_size() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_row(vec![
         Layout::new().name("fixed").size(10),
@@ -268,7 +268,7 @@ fn build_fixed_size() -> Layout {
     layout
 }
 
-fn build_minimum_size() -> Layout {
+fn build_minimum_size() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_row(vec![
         Layout::new().name("min5").minimum_size(5),
@@ -277,7 +277,7 @@ fn build_minimum_size() -> Layout {
     layout
 }
 
-fn build_mixed_fixed_ratio() -> Layout {
+fn build_mixed_fixed_ratio() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_row(vec![
         Layout::new().name("fixed").size(10),
@@ -287,13 +287,13 @@ fn build_mixed_fixed_ratio() -> Layout {
     layout
 }
 
-fn build_single_child() -> Layout {
+fn build_single_child() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_row(vec![Layout::new().name("only")]);
     layout
 }
 
-fn build_all_hidden() -> Layout {
+fn build_all_hidden() -> Layout<'static> {
     let mut layout = Layout::new().name("root");
     layout.split_row(vec![
         Layout::new().name("a").visible(false),
@@ -306,7 +306,7 @@ fn build_all_hidden() -> Layout {
 // Rendering Test Builders
 // ============================================================================
 
-fn build_with_content() -> Layout {
+fn build_with_content() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_row(vec![
         Layout::from_renderable(Text::new("LEFT")).name("left"),
@@ -315,7 +315,7 @@ fn build_with_content() -> Layout {
     layout
 }
 
-fn build_column_with_content() -> Layout {
+fn build_column_with_content() -> Layout<'static> {
     let mut layout = Layout::new();
     layout.split_column(vec![
         Layout::from_renderable(Text::new("TOP")).name("top"),

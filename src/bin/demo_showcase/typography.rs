@@ -301,7 +301,10 @@ impl Renderable for BorderedBlock {
 /// - `quick_facts`: Quick stats panel
 /// - `logs`: Bottom log tail pane
 #[must_use]
-pub fn build_dashboard_layout_wide(snapshot: &DemoStateSnapshot, log_limit: usize) -> Layout {
+pub fn build_dashboard_layout_wide(
+    snapshot: &DemoStateSnapshot,
+    log_limit: usize,
+) -> Layout<'static> {
     // Build individual components
     let header_block = build_header_block(snapshot);
     let services_table = build_services_table(&snapshot.services);
@@ -536,7 +539,7 @@ pub fn build_log_block(logs: &[super::state::LogLine], limit: usize) -> Bordered
 /// This updates only the leaf renderables, preserving the layout structure.
 /// Useful for Live display updates without rebuilding the entire tree.
 pub fn update_dashboard_layout(
-    layout: &mut Layout,
+    layout: &mut Layout<'_>,
     snapshot: &DemoStateSnapshot,
     log_limit: usize,
 ) {
@@ -594,7 +597,10 @@ pub const DASHBOARD_MIN_WIDTH_NARROW: usize = 40;
 /// all panels vertically instead of using a two-column layout. The step_info
 /// panel is omitted to save space.
 #[must_use]
-pub fn build_dashboard_layout_narrow(snapshot: &DemoStateSnapshot, log_limit: usize) -> Layout {
+pub fn build_dashboard_layout_narrow(
+    snapshot: &DemoStateSnapshot,
+    log_limit: usize,
+) -> Layout<'static> {
     // Build individual components
     let header_block = build_header_block_narrow(snapshot);
     let services_table = build_services_table_narrow(&snapshot.services);
@@ -695,7 +701,7 @@ pub fn build_dashboard_layout(
     snapshot: &DemoStateSnapshot,
     log_limit: usize,
     width: usize,
-) -> Layout {
+) -> Layout<'static> {
     if width >= DASHBOARD_MIN_WIDTH_WIDE {
         build_dashboard_layout_wide(snapshot, log_limit)
     } else {
@@ -705,7 +711,7 @@ pub fn build_dashboard_layout(
 
 /// Update an existing narrow dashboard layout with new snapshot data.
 pub fn update_dashboard_layout_narrow(
-    layout: &mut Layout,
+    layout: &mut Layout<'_>,
     snapshot: &DemoStateSnapshot,
     log_limit: usize,
 ) {

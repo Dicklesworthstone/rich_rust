@@ -990,6 +990,14 @@ Transient and alternate-screen displays leave no final snapshot. Noninteractive
 sessions do not start a refresh worker or capture process stdout/stderr. Explicit
 `Live::stop` and `Progress::stop` report final-output write and flush failures.
 
+Interactive refreshes with `VerticalOverflowMethod::Crop` or `Ellipsis` pass
+the remaining visible rows plus one overflow-detection row to child renderers.
+Long groups, tables, and documents can stop rendering hidden content. This
+prefix limit preserves the terminal dimensions and allocated pane geometry;
+panels and layouts keep their border and split positions. `Visible` refreshes
+and final snapshots retain their full output. Custom renderers can use
+`ConsoleOptions::render_height_limit()` to participate in bounded rendering.
+
 Proxy `write_all`, formatted writes, and `flush` now report destination I/O
 errors. Direct `write` reports the source bytes it accepted; an output error
 after acceptance is deferred to the next write or flush, before any new input
@@ -1198,6 +1206,22 @@ console.print_renderable(&layout);
 Hidden panes remain accessible by name. `is_visible()` reports the pane's own
 flag, and showing it again restores its content and children. Ratios and minimum
 sizes clamp zero to one; infeasible minimums are clipped to the available region.
+
+`Layout<'a>` can hold renderables that borrow application data, including
+`Pretty`, Table cells, and Panels. Construction and cloning retain the child
+renderers, so later renders still observe the borrowed data:
+
+```rust
+let jobs = vec!["queued", "running"];
+let borrowed = Layout::from_renderable(Pretty::new(&jobs)).name("jobs");
+console.print_renderable(&borrowed);
+```
+
+`SharedLayout<'a>` retains the same data lifetime through named updates,
+transactional edits, and snapshots. Borrowed dashboards can be shared with
+scoped worker threads; a snapshot can outlive its originating handle while the
+application data remains alive. Owned factories can return `Layout<'static>`
+or `SharedLayout<'static>` for Live displays and ordinary worker threads.
 
 For a running dashboard, turn the configured layout into a `SharedLayout` and
 pass a clone to `Live`. Application threads retain handles to the same panes:

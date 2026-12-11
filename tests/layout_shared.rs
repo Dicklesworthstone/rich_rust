@@ -191,7 +191,9 @@ fn shared_dashboard_updates_live_content_geometry_and_individual_panes() {
         Layout::from_renderable(Text::new("L")).name("left").size(3),
         Layout::from_renderable(Text::new("old")).name("right"),
     ]);
-    let dashboard = root.shared();
+    // Owned layouts still cross an unscoped worker boundary before Live
+    // retains a shared handle for later refreshes.
+    let dashboard: SharedLayout<'static> = thread::spawn(move || root.shared()).join().unwrap();
     let live = Live::with_options(
         console.clone(),
         LiveOptions {
@@ -297,7 +299,7 @@ fn snapshots_retain_content_and_geometry_across_resize_and_structural_updates() 
 #[test]
 fn reentrant_renderers_update_the_next_snapshot_without_holding_the_layout_lock() {
     completes(|| {
-        struct UpdateDuringRender(SharedLayout);
+        struct UpdateDuringRender(SharedLayout<'static>);
         impl Renderable for UpdateDuringRender {
             fn render(&self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'_>> {
                 assert_eq!((options.max_width, options.height), (4, Some(1)));
@@ -325,7 +327,7 @@ fn reentrant_renderers_update_the_next_snapshot_without_holding_the_layout_lock(
 #[test]
 fn related_panes_refresh_from_one_snapshot_and_flush_once() {
     completes(|| {
-        struct UpdatePeer(SharedLayout, Arc<AtomicUsize>);
+        struct UpdatePeer(SharedLayout<'static>, Arc<AtomicUsize>);
         impl Renderable for UpdatePeer {
             fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
                 self.1.fetch_add(1, Ordering::SeqCst);
@@ -421,7 +423,7 @@ fn resize_while_rendering_last_pane_discards_every_prepared_pane() {
 fn retired_renderables_and_rejected_arguments_drop_outside_the_layout_lock() {
     completes(|| {
         struct UpdateOnDrop {
-            layout: SharedLayout,
+            layout: SharedLayout<'static>,
             drops: Arc<AtomicUsize>,
         }
         impl Renderable for UpdateOnDrop {
@@ -563,4 +565,211 @@ fn multi_pane_edit_publishes_one_frame_and_preserves_intervening_updates() {
         assert_eq!(error.to_string(), "input unavailable");
         assert_eq!(frame(), "C  new  ");
     });
+}
+
+#[test]
+fn borrowed_layout_composes_pretty_tables_and_panels_across_clones_and_reflow() {
+    use rich_rust::segment::{line_length, split_lines};
+
+    struct Header<'a> {
+        text: &'a Text,
+        renders: &'a AtomicUsize,
+        drops: &'a AtomicUsize,
+    }
+    impl Renderable for Header<'_> {
+        fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            Renderable::render(self.text, console, options)
+        }
+    }
+    impl Drop for Header<'_> {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // The returned tree borrows only application data. Its Table, Panel,
+    // Pretty and non-Clone header adapters are owned by the tree itself.
+    fn report<'a>(
+        heading: &'a Text,
+        values: &'a Mutex<Vec<String>>,
+        renders: &'a AtomicUsize,
+        drops: &'a AtomicUsize,
+    ) -> Layout<'a> {
+        let table = Table::grid().with_row_cells([TableEntry::measurable(
+            Panel::default()
+                .expand(false)
+                .with_measurable(Pretty::new(values).compact(true).highlight(false)),
+        )]);
+        let mut layout = Layout::new();
+        layout.split_column(vec![
+            Layout::from_renderable(Header {
+                text: heading,
+                renders,
+                drops,
+            })
+            .name("header")
+            .size(1),
+            Layout::from_renderable(table).name("body"),
+        ]);
+        layout
+    }
+
+    let heading = Text::styled("Jobs", Style::new().bold().link("https://example.org/jobs"));
+    let values = Mutex::new(vec![String::from("queued")]);
+    let renders = AtomicUsize::new(0);
+    let drops = AtomicUsize::new(0);
+    let console = Console::builder().width(48).height(8).build();
+    let original = report(&heading, &values, &renders, &drops);
+    let mut copy = original.clone();
+    assert_eq!(console.measure(&original, None), Measurement::exact(48));
+    assert_eq!(renders.load(Ordering::SeqCst), 0);
+    copy["header"].set_visible(false);
+    assert_eq!(
+        original.region_map(48, 8).get("body"),
+        Some(Region::new(0, 1, 48, 7))
+    );
+    assert_eq!(
+        copy.region_map(48, 8).get("body"),
+        Some(Region::new(0, 0, 48, 8))
+    );
+    let first = original.render(&console, &console.options());
+    let header = first.iter().find(|segment| segment.text == "Jobs").unwrap();
+    assert_eq!(header.style.as_ref(), Some(heading.style()));
+    assert!(first.iter().any(|segment| segment.text.contains("queued")));
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    drop(first);
+
+    values.lock().unwrap()[0] = String::from("finished-27");
+    drop(original);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    for width in [48, 24, 48] {
+        let output = copy.render(&console, &console.options().update_width(width));
+        let text: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+        assert!(text.contains("finished-27"), "{text}");
+        assert!(!text.contains("queued"));
+        let rows = split_lines(output.into_iter());
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().all(|row| line_length(row) == width));
+    }
+    drop(copy);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn scoped_workers_edit_borrowed_panes_and_snapshots_outlive_shared_handles() {
+    fn updated_snapshot<'a>(initial: &'a Text, left: &'a Text, right: &'a Text) -> Layout<'a> {
+        let mut root = Layout::new();
+        root.split_row(vec![
+            Layout::from_renderable(initial).name("left").size(4),
+            Layout::from_renderable(initial).name("right"),
+        ]);
+        let dashboard = root.shared();
+        let previous = dashboard.snapshot();
+        thread::scope(|scope| {
+            let worker = dashboard.clone();
+            scope
+                .spawn(move || worker.update("left", left))
+                .join()
+                .unwrap()
+                .unwrap();
+        });
+        dashboard
+            .try_edit(|draft| {
+                draft["left"].set_size(Some(3));
+                draft["right"].update(right);
+                Ok(())
+            })
+            .unwrap();
+        let console = Console::new();
+        assert_eq!(plain(&previous, &console, 8, 1), "old old ");
+        assert_eq!(plain(&dashboard, &console, 8, 1), "newdone ");
+        // Returning this snapshot must not retain a borrow of `dashboard`.
+        dashboard.snapshot()
+    }
+
+    let initial = Text::new("old");
+    let left = Text::styled("new", Style::new().italic().link("https://example.org/new"));
+    let right = Text::new("done");
+    let snapshot = updated_snapshot(&initial, &left, &right);
+    let console = Console::builder().width(8).height(1).build();
+    assert_eq!(plain(&snapshot, &console, 8, 1), "newdone ");
+    let output = snapshot.render(&console, &console.options());
+    assert_eq!(
+        output
+            .iter()
+            .find(|segment| segment.text == "new")
+            .unwrap()
+            .style
+            .as_ref(),
+        Some(left.style())
+    );
+}
+
+#[test]
+fn borrowed_shared_panes_refresh_with_current_theme_and_clear_previous_content() {
+    use rich_rust::theme::Theme;
+
+    struct Label<'a>(&'a str, &'a AtomicUsize);
+    impl Renderable for Label<'_> {
+        fn render(&self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'_>> {
+            assert_eq!((options.max_width, options.height), (6, Some(2)));
+            self.1.fetch_add(1, Ordering::SeqCst);
+            vec![Segment::styled(
+                self.0,
+                console.get_style("layout.borrowed"),
+            )]
+        }
+    }
+
+    let old_text = String::from("before");
+    let new_text = String::from("界e\u{301}");
+    let old_calls = AtomicUsize::new(0);
+    let new_calls = AtomicUsize::new(0);
+    let old = Label(&old_text, &old_calls);
+    let new = Label(&new_text, &new_calls);
+    let left = Text::new("keep");
+    let mut root = Layout::new();
+    root.split_row(vec![
+        Layout::from_renderable(&left).name("left").size(4),
+        Layout::from_renderable(&old).name("right"),
+    ]);
+    let dashboard = root.shared();
+    let buffer = Buffer::default();
+    let console = Console::builder()
+        .width(10)
+        .height(2)
+        .force_terminal(true)
+        .no_color()
+        .file(Box::new(buffer.clone()))
+        .build();
+    console.set_alt_screen(true).unwrap();
+    console.update_screen(&dashboard, None).unwrap();
+    assert!(buffer.take().contains("keepbefore"));
+    dashboard.update("right", &new).unwrap();
+
+    for definition in [
+        "bold red link https://example.org/red",
+        "italic blue link https://example.org/blue",
+    ] {
+        let _theme = console.use_theme(
+            Theme::from_style_definitions([("layout.borrowed", definition)], true).unwrap(),
+            true,
+        );
+        console.begin_capture();
+        assert_eq!(
+            dashboard.refresh_screen(&console, "right").unwrap(),
+            Region::new(4, 0, 6, 2)
+        );
+        assert_eq!(buffer.take(), "\x1b[1;5H界e\u{301}   \x1b[2;5H      ");
+        let recorded = console.end_capture();
+        let label = recorded
+            .iter()
+            .find(|segment| segment.text.as_ref() == new_text)
+            .unwrap();
+        assert_eq!(label.style, Some(console.get_style("layout.borrowed")));
+    }
+    assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(new_calls.load(Ordering::SeqCst), 2);
+    console.set_alt_screen(false).unwrap();
 }
