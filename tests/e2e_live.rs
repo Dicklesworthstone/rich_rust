@@ -1800,6 +1800,300 @@ fn test_live_simultaneous_last_clone_drops_stop_once() {
 }
 
 #[test]
+fn nested_live_start_and_stop_update_the_visible_frame_without_another_tick() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    console.print_plain("preceding log");
+    let root =
+        Live::with_options(console.clone(), lifecycle_options()).renderable(Text::new("ROOT"));
+    let child = Live::with_options(console, lifecycle_options())
+        .renderable(Text::new("CHILD first\nCHILD second"));
+    let assert_rows = |expected: &[&str]| {
+        let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+        terminal.write_str(&buffer.contents());
+        for (row, expected) in expected.iter().enumerate() {
+            assert_eq!(terminal.row_text(row).trim_end(), *expected);
+        }
+    };
+
+    root.start(true).unwrap();
+    let before = buffer.contents();
+    child.start(false).unwrap();
+    assert_eq!(buffer.contents(), before, "deferred starts must stay deferred");
+    child.stop().unwrap();
+    child.start(true).unwrap();
+    assert_rows(&["preceding log", "ROOT", "CHILD first", "CHILD second"]);
+    assert_eq!(buffer.contents().matches("\x1b[?25l").count(), 1);
+
+    child.stop().unwrap();
+    assert_rows(&["preceding log", "ROOT", "", ""]);
+    assert!(!buffer.contents().contains("\x1b[?25h"));
+    root.stop().unwrap();
+    assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
+#[test]
+fn nested_live_initial_redraw_failure_rolls_back_only_the_child_and_can_retry() {
+    use std::sync::atomic::Ordering;
+
+    let writer = FaultyLiveWriter::new();
+    let console = writer.console();
+    let root = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("surviving root"));
+    let child = Live::with_options(console, lifecycle_options())
+        .renderable(Text::new("retryable child"));
+    root.start(true).unwrap();
+    writer.buffer.clear();
+    writer.fail_write.store(true, Ordering::SeqCst);
+
+    assert_eq!(
+        child.start(true).unwrap_err().to_string(),
+        "injected live write failure"
+    );
+    assert!(!child.is_started());
+    assert!(root.is_started());
+    assert!(!writer.buffer.contents().contains("\x1b[?25h"));
+    root.refresh().unwrap();
+    let output = writer.buffer.contents();
+    assert!(output.contains("surviving root"));
+    assert!(!output.contains("retryable child"));
+
+    writer.buffer.clear();
+    child.start(true).unwrap();
+    assert!(child.is_started());
+    let output = writer.buffer.contents();
+    assert!(output.contains("surviving root\nretryable child"));
+    assert!(!output.contains("\x1b[?25l"));
+    child.stop().unwrap();
+    root.stop().unwrap();
+    assert_eq!(writer.buffer.contents().matches("\x1b[?25h").count(), 1);
+}
+
+#[test]
+fn nested_live_stop_reports_redraw_errors_without_restoring_the_registration() {
+    use std::sync::atomic::Ordering;
+
+    let writer = FaultyLiveWriter::new();
+    let console = writer.console();
+    let root = Live::with_options(console.clone(), lifecycle_options())
+        .renderable(Text::new("surviving root"));
+    let child =
+        Live::with_options(console, lifecycle_options()).renderable(Text::new("removed child"));
+    root.start(false).unwrap();
+    child.start(true).unwrap();
+    writer.buffer.clear();
+    writer.fail_write.store(true, Ordering::SeqCst);
+
+    assert_eq!(
+        child.stop().unwrap_err().to_string(),
+        "injected live write failure"
+    );
+    assert!(!child.is_started());
+    assert!(root.is_started());
+    child.stop().unwrap();
+    root.refresh().unwrap();
+    let output = writer.buffer.contents();
+    assert!(output.contains("surviving root"));
+    assert!(!output.contains("removed child"));
+    assert!(!output.contains("\x1b[?25h"));
+    root.stop().unwrap();
+}
+
+#[test]
+fn nested_live_lifecycle_changes_do_not_reenter_locked_parent_renderers() {
+    for start_child in [true, false] {
+        progress_callback_completes(move || {
+            let buffer = SharedBuffer::new();
+            let console = lifecycle_console(&buffer);
+            console.print_plain("preceding log");
+            let child = Live::with_options(console.clone(), lifecycle_options())
+                .renderable(Text::new("CHILD"));
+            let change = Arc::new(Mutex::new(false));
+            let callback_change = Arc::clone(&change);
+            let callback_child = child.clone();
+            let root = Live::with_options(console, lifecycle_options()).get_renderable(move || {
+                let mut change = callback_change.lock().unwrap();
+                if *change {
+                    if start_child {
+                        callback_child.start(true).unwrap();
+                    } else {
+                        callback_child.stop().unwrap();
+                    }
+                    // Keep this real application lock across the lifecycle call.
+                    // Reentering the root factory there would deadlock.
+                    *change = false;
+                }
+                Box::new(Text::new("ROOT"))
+            });
+            root.start(true).unwrap();
+            if !start_child {
+                child.start(true).unwrap();
+            }
+            *change.lock().unwrap() = true;
+            root.refresh().unwrap();
+
+            let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+            terminal.write_str(&buffer.contents());
+            assert_eq!(terminal.row_text(0).trim_end(), "preceding log");
+            assert_eq!(terminal.row_text(1).trim_end(), "ROOT");
+            assert_eq!(
+                terminal.row_text(2).trim_end(),
+                if start_child { "CHILD" } else { "" }
+            );
+            assert_eq!(child.is_started(), start_child);
+            child.stop().unwrap();
+            root.stop().unwrap();
+            assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+        });
+    }
+}
+
+#[test]
+fn live_renderer_can_stop_its_last_display_while_holding_application_state() {
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        console.print_plain("preceding log");
+        let stop = Arc::new(Mutex::new(false));
+        let callback_stop = Arc::clone(&stop);
+        let handle = Arc::new(Mutex::new(None::<Live>));
+        let callback_handle = Arc::clone(&handle);
+        let live =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                let mut stop = callback_stop.lock().unwrap();
+                if *stop {
+                    let live = callback_handle.lock().unwrap().take().unwrap();
+                    live.stop().unwrap();
+                    *stop = false;
+                }
+                Box::new(Text::new("last visible frame"))
+            });
+        *handle.lock().unwrap() = Some(live.clone());
+        live.start(true).unwrap();
+        *stop.lock().unwrap() = true;
+        live.refresh().unwrap();
+        assert!(!live.is_started());
+        console.print_plain("after stop");
+
+        let output = buffer.contents();
+        assert_eq!(output.matches("\x1b[?25h").count(), 1);
+        let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+        terminal.write_str(&output);
+        assert_eq!(terminal.row_text(0).trim_end(), "preceding log");
+        assert_eq!(terminal.row_text(1).trim_end(), "last visible frame");
+        assert_eq!(terminal.row_text(2).trim_end(), "after stop");
+    });
+}
+
+#[test]
+fn final_live_renderer_can_start_a_replacement_sharing_its_application_lock() {
+    progress_callback_completes(|| {
+        let buffer = SharedBuffer::new();
+        let console = lifecycle_console(&buffer);
+        console.print_plain("preceding log");
+        let replace = Arc::new(Mutex::new(false));
+        let replacement_state = Arc::clone(&replace);
+        let replacement =
+            Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
+                let state = replacement_state.lock().unwrap();
+                assert!(!*state, "replacement renderer entered before the old one returned");
+                Box::new(Text::new("replacement frame"))
+            });
+        let callback_replacement = replacement.clone();
+        let callback_replace = Arc::clone(&replace);
+        let root = Live::with_options(console, lifecycle_options()).get_renderable(move || {
+            let mut replace = callback_replace.lock().unwrap();
+            if *replace {
+                callback_replacement.start(true).unwrap();
+                *replace = false;
+            }
+            Box::new(Text::new("retired frame"))
+        });
+        root.start(true).unwrap();
+        *replace.lock().unwrap() = true;
+        root.stop().unwrap();
+        assert!(!root.is_started());
+        assert!(replacement.is_started());
+
+        let output = buffer.contents();
+        assert!(!output.contains("\x1b[?25h"));
+        let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+        terminal.write_str(&output);
+        assert_eq!(terminal.row_text(0).trim_end(), "preceding log");
+        assert_eq!(terminal.row_text(1).trim_end(), "replacement frame");
+        assert_eq!(terminal.row_text(2).trim_end(), "");
+        replacement.stop().unwrap();
+        assert_eq!(buffer.contents().matches("\x1b[?25h").count(), 1);
+    });
+}
+
+#[test]
+fn live_render_callback_can_refresh_an_independent_console_immediately() {
+    progress_callback_completes(|| {
+        let first_buffer = SharedBuffer::new();
+        let second_buffer = SharedBuffer::new();
+        let first_console = lifecycle_console(&first_buffer);
+        let second_console = lifecycle_console(&second_buffer);
+        let second = Live::with_options(second_console, lifecycle_options())
+            .renderable(Text::new("independent frame"));
+        let callback_second = second.clone();
+        let callback_buffer = second_buffer.clone();
+        let first = Live::with_options(first_console, lifecycle_options()).get_renderable(move || {
+            callback_second.start(true).unwrap();
+            assert!(callback_buffer.contents().contains("independent frame"));
+            Box::new(Text::new("first frame"))
+        });
+
+        first.start(true).unwrap();
+        assert!(first_buffer.contents().contains("first frame"));
+        first.stop().unwrap();
+        second.stop().unwrap();
+    });
+}
+
+#[test]
+fn failed_nested_live_start_preserves_a_restart_from_its_renderer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    progress_callback_completes(|| {
+        let writer = FaultyLiveWriter::new();
+        let console = writer.console();
+        let root = Live::with_options(console.clone(), lifecycle_options())
+            .renderable(Text::new("surviving root"));
+        let handle = Arc::new(Mutex::new(None::<Live>));
+        let callback_handle = Arc::clone(&handle);
+        let restart_once = AtomicBool::new(true);
+        let fail_write = Arc::clone(&writer.fail_write);
+        let child = Live::with_options(console, lifecycle_options()).get_renderable(move || {
+            if restart_once.swap(false, Ordering::SeqCst) {
+                let live = callback_handle.lock().unwrap().take().unwrap();
+                live.stop().unwrap();
+                live.start(false).unwrap();
+                fail_write.store(true, Ordering::SeqCst);
+            }
+            Box::new(Text::new("restarted child"))
+        });
+        *handle.lock().unwrap() = Some(child.clone());
+        root.start(false).unwrap();
+
+        assert_eq!(
+            child.start(true).unwrap_err().to_string(),
+            "injected live write failure"
+        );
+        assert!(child.is_started());
+        assert!(root.is_started());
+        writer.buffer.clear();
+        root.refresh().unwrap();
+        let output = writer.buffer.contents();
+        assert!(output.contains("surviving root\nrestarted child"));
+        assert!(!output.contains("\x1b[?25h"));
+        child.stop().unwrap();
+        root.stop().unwrap();
+        assert_eq!(writer.buffer.contents().matches("\x1b[?25h").count(), 1);
+    });
+}
+
+#[test]
 fn test_live_stopping_middle_registration_preserves_root_and_leaf() {
     let buffer = SharedBuffer::new();
     let console = lifecycle_console(&buffer);
@@ -1815,7 +2109,6 @@ fn test_live_stopping_middle_registration_preserves_root_and_leaf() {
 
     buffer.clear();
     middle.stop().unwrap();
-    leaf.refresh().unwrap();
     let output = buffer.contents();
     assert!(output.contains("ROOT"));
     assert!(output.contains("LEAF"));
@@ -1824,7 +2117,6 @@ fn test_live_stopping_middle_registration_preserves_root_and_leaf() {
 
     buffer.clear();
     leaf.stop().unwrap();
-    root.refresh().unwrap();
     let output = buffer.contents();
     assert!(output.contains("ROOT"));
     assert!(!output.contains("LEAF"));
@@ -1844,7 +2136,6 @@ fn test_live_root_can_stop_first_without_losing_children_or_resurrecting_content
 
     buffer.clear();
     root.stop().unwrap();
-    child.refresh().unwrap();
     let output = buffer.contents();
     assert!(output.contains("active child"));
     assert!(!output.contains("retired root"));
@@ -1951,14 +2242,17 @@ fn test_live_retired_root_worker_can_stop_its_final_child() {
     root.start(false).unwrap();
     child.start(false).unwrap();
     root.stop().unwrap();
-    buffer.clear();
+    let before_stop = buffer.contents().len();
     armed.store(true, Ordering::SeqCst);
 
     done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("refresh callback must stop without joining itself or holding the console writer");
-    let output = buffer.contents();
-    assert!(output.contains("final child"));
+    let complete_output = buffer.contents();
+    let output = &complete_output[before_stop..];
+    let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+    terminal.write_str(&complete_output);
+    assert_eq!(terminal.row_text(0).trim_end(), "final child");
     assert!(!output.contains("retired root"));
     assert!(!output.contains("stale callback frame"));
     assert_eq!(output.matches("\x1b[?25h").count(), 1);
@@ -2038,7 +2332,7 @@ fn test_live_callback_can_stop_during_ordinary_console_prints() {
         root.start(false).unwrap();
         child.start(false).unwrap();
         root.stop().unwrap();
-        buffer.clear();
+        let before_stop = buffer.contents().len();
         armed.store(true, Ordering::SeqCst);
 
         let printing_console = Arc::clone(&console);
@@ -2058,9 +2352,13 @@ fn test_live_callback_can_stop_during_ordinary_console_prints() {
             .expect("ordinary console printing must allow its Live callback to stop");
         printer.join().unwrap();
 
-        let output = buffer.contents();
+        let complete_output = buffer.contents();
+        let output = &complete_output[before_stop..];
         assert_eq!(output.matches("ordinary").count(), 1);
-        assert!(output.contains("final child"));
+        let mut terminal = common::fake_terminal::FakeTerminal::new(60, 8);
+        terminal.write_str(&complete_output);
+        assert_eq!(terminal.row_text(0).trim_end(), "final child");
+        assert!(terminal.row_text(1).contains("ordinary"));
         assert!(!output.contains("retired root"));
         assert!(!output.contains("stale callback frame"));
         assert_eq!(output.matches("\x1b[?25h").count(), 1);

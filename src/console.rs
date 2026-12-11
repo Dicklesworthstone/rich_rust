@@ -91,7 +91,7 @@ use time::OffsetDateTime;
 use crate::color::{ColorSystem, DEFAULT_TERMINAL_THEME, SVG_EXPORT_THEME, TerminalTheme};
 use crate::emoji;
 use crate::highlighter::{Highlighter, ReprHighlighter};
-use crate::live::{LiveFinish, LiveInner};
+use crate::live::{LiveFinish, LiveInner, PreparedLiveRender};
 use crate::markup;
 use crate::measure::{Measurement, RichMeasure};
 use crate::protocol::{RichCast, RichCastOutput};
@@ -469,6 +469,41 @@ struct LiveState {
 struct PreparedRenderHooks {
     hooks: Vec<Arc<dyn RenderHook>>,
     driver: Option<(Arc<LiveInner>, usize)>,
+    live_frame: Option<Arc<PreparedLiveRender>>,
+}
+
+/// Keep cursor bookkeeping unchanged when an attempted frame never reaches
+/// the writer. This guard must be dropped before releasing the writer lock,
+/// including when an ordinary render hook panics after the Live hook ran.
+struct LiveFrameWriter<'a, W: Write + ?Sized> {
+    writer: &'a mut W,
+    frame: &'a PreparedLiveRender,
+    may_have_written: bool,
+}
+
+impl<W: Write + ?Sized> Write for LiveFrameWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let previously_written = self.may_have_written;
+        // A custom writer can emit bytes and panic before returning a count.
+        // Only a normal zero-byte result proves this call did not write.
+        self.may_have_written = true;
+        let result = self.writer.write(bytes);
+        self.may_have_written =
+            previously_written || matches!(&result, Ok(written) if *written > 0);
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl<W: Write + ?Sized> Drop for LiveFrameWriter<'_, W> {
+    fn drop(&mut self) {
+        if !self.may_have_written {
+            self.frame.rollback_unwritten();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -509,6 +544,7 @@ struct OutputFrame {
 
 thread_local! {
     static OUTPUT_SCOPES: RefCell<Vec<OutputFrame>> = const { RefCell::new(Vec::new()) };
+    static LIVE_RENDER_SCOPES: RefCell<Vec<*const Console>> = const { RefCell::new(Vec::new()) };
 }
 
 struct OutputScope;
@@ -516,6 +552,28 @@ struct OutputScope;
 impl Drop for OutputScope {
     fn drop(&mut self) {
         OUTPUT_SCOPES.with_borrow_mut(Vec::pop);
+    }
+}
+
+// Live factories can change their display stack while holding application
+// locks. A same-thread refresh must not enter those factories a second time.
+// Other Consoles and background writers keep their independent preparation.
+struct LiveRenderScope;
+
+impl LiveRenderScope {
+    fn enter(console: &Console) -> Self {
+        LIVE_RENDER_SCOPES.with_borrow_mut(|stack| stack.push(std::ptr::from_ref(console)));
+        Self
+    }
+
+    fn contains(console: &Console) -> bool {
+        LIVE_RENDER_SCOPES.with_borrow(|stack| stack.contains(&std::ptr::from_ref(console)))
+    }
+}
+
+impl Drop for LiveRenderScope {
+    fn drop(&mut self) {
+        LIVE_RENDER_SCOPES.with_borrow_mut(Vec::pop);
     }
 }
 
@@ -1512,7 +1570,22 @@ impl Console {
     }
 
     pub(crate) fn refresh_live(&self) -> io::Result<()> {
+        if self.is_preparing_live() {
+            // Registration changes and immediate updates invalidate the frame
+            // being prepared. Its outer output operation retries after the
+            // callback releases any application locks and reports output errors.
+            return Ok(());
+        }
         self.write_display_segments(Vec::new())
+    }
+
+    pub(crate) fn is_preparing_live(&self) -> bool {
+        LiveRenderScope::contains(self)
+    }
+
+    pub(crate) fn with_live_render<T>(&self, render: impl FnOnce() -> T) -> T {
+        let _render_scope = LiveRenderScope::enter(self);
+        render()
     }
 
     /// Print prepared segments to a specific writer.
@@ -2086,15 +2159,20 @@ impl Console {
             return PreparedRenderHooks {
                 hooks,
                 driver: None,
+                live_frame: None,
             };
         };
+        let _render_scope = LiveRenderScope::enter(self);
         let generation = driver.render_generation();
         let live_hook = Arc::clone(&driver) as Arc<dyn RenderHook>;
+        let mut live_frame = None;
         let hooks = hooks
             .into_iter()
             .map(|hook| {
                 if Arc::ptr_eq(&hook, &live_hook) {
-                    driver.prepare_render_hook(self)
+                    let frame = driver.prepare_render_hook(self);
+                    live_frame = Some(Arc::clone(&frame));
+                    frame as Arc<dyn RenderHook>
                 } else {
                     hook
                 }
@@ -2103,6 +2181,7 @@ impl Console {
         PreparedRenderHooks {
             hooks,
             driver: Some((driver, generation)),
+            live_frame,
         }
     }
 
@@ -2177,6 +2256,15 @@ impl Console {
                 // content without holding the writer, keeping this record once.
                 drop(file);
                 continue;
+            }
+            if let Some(frame) = prepared.live_frame.as_deref() {
+                let mut writer = LiveFrameWriter {
+                    writer: &mut *file,
+                    frame,
+                    may_have_written: false,
+                };
+                let segments = self.apply_render_hooks(segments, &prepared.hooks);
+                return self.write_segments_raw(&mut writer, &segments, true);
             }
             let segments = self.apply_render_hooks(segments, &prepared.hooks);
             return self.write_segments_raw(&mut *file, &segments, true);

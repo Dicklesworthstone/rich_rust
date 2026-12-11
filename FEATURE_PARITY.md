@@ -518,6 +518,21 @@ backgrounds, collapsed markers, and fixed guide alphabets.
 
 ## Live / Layout / Logging
 
+Nested Live starts honor an immediate refresh, and nested or out-of-order stops
+redraw surviving displays without waiting for another tick. Recursive refreshes
+from a Live callback join the enclosing frame after application locks are
+released. A renderer stopping its last display cleans up the last written frame;
+replacement displays retain their automatic refresh worker even if their first
+redraw panics. Eight public lifecycle regressions cover visible rows, output
+errors, generation-specific rollback, locked callbacks and independent Consoles.
+
+When a Live frame write accepts no bytes, or a later output hook panics before
+encoding, cursor bookkeeping returns to the previous physical frame while the
+writer remains locked. Four inline regressions cover rejected starts, stops and
+refreshes, WriteZero, flush failures, hook panics and replacement-worker recovery.
+Accepted bytes and writer panics are treated conservatively: arbitrary partial
+ANSI-frame delivery does not claim exact cursor recovery.
+
 Layout panes support runtime `set_size`, `set_minimum_size`, `set_ratio`, and
 `set_visible` updates through named mutable lookup. `set_size(None)` restores
 flexible sizing; `is_visible` reports the pane's own flag. Hidden subtrees retain

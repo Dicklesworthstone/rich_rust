@@ -393,6 +393,11 @@ impl Live {
     /// while another capture is active or completing shutdown, before changing
     /// the display. Reuse the active Console, disable both redirection options,
     /// or retry after its final stop completes.
+    /// With `refresh = true`, a nested display immediately redraws the shared
+    /// frame as well. If that redraw fails, only this startup's registration
+    /// is rolled back; the enclosing display remains active.
+    /// Requests made from a Live render callback join its outer frame instead
+    /// of reentering that callback; the outer output call reports delivery errors.
     pub fn start(&self, refresh: bool) -> io::Result<()> {
         let mut startup = LiveStartup {
             live: self,
@@ -418,13 +423,14 @@ impl Live {
             };
             self.inner.started.store(true, Ordering::SeqCst);
             *generation = generation.wrapping_add(1);
-            if !self.inner.console.set_live(&self.inner) {
-                return Ok(());
-            }
             startup.generation = Some(*generation);
-            // Retain this lease through rollback even if redirect construction
-            // fails or terminal setup returns before it can install a capture.
-            if let Err(error) = self.inner.initialize_root(startup.stdio_lease.clone()) {
+            // Nested registrations share initialization, but still honor the
+            // requested first refresh and its generation-specific rollback.
+            if self.inner.console.set_live(&self.inner)
+                && let Err(error) = self.inner.initialize_root(startup.stdio_lease.clone())
+            {
+                // Retain this lease through rollback even if redirect construction
+                // fails or terminal setup returns before it can install a capture.
                 self.inner.started.store(false, Ordering::SeqCst);
                 *generation = generation.wrapping_add(1);
                 if let Some(driver) = self.inner.console.clear_live(&self.inner) {
@@ -476,6 +482,12 @@ impl Live {
     /// A callback stopping its own worker cannot join it or return that deferred
     /// error. A restarted display starts with a fresh worker. The registration is
     /// removed so that a later start can establish a fresh session.
+    /// If other displays remain, their shared frame is refreshed immediately
+    /// to erase this display's rows, and any redraw error is returned.
+    /// Inside a Live render callback, this redraw joins the outer frame and
+    /// that output call reports delivery errors.
+    /// Stopping the last display from its renderer cleans up the last written
+    /// frame without invoking that renderer recursively.
     /// With panic unwinding enabled, a final renderer's panic resumes after
     /// cleanup has been attempted. An aborting panic cannot run cleanup.
     ///
@@ -624,9 +636,14 @@ impl LiveInner {
         if let Some(driver) = driver {
             return driver.stop_root(self, render_final);
         }
-        // An initial render may have started a child before failing or
-        // unwinding. Preserve the original driver's refresh policy for it.
-        if !render_final {
+        if render_final {
+            // Keep manual-refresh sessions accurate after nested or out-of-order
+            // stops. No lifecycle lock may be held while survivors render.
+            self.refresh_display()?;
+        } else {
+            // An initial render may have started a child before failing or
+            // unwinding. Preserve the original driver's refresh policy for it
+            // without invoking user rendering again during rollback.
             self.start_refresh_thread_if_current()?;
         }
         Ok(())
@@ -655,7 +672,10 @@ impl LiveInner {
         self.session_generation.load(Ordering::Acquire)
     }
 
-    pub(crate) fn prepare_render_hook(self: &Arc<Self>, console: &Console) -> Arc<dyn RenderHook> {
+    pub(crate) fn prepare_render_hook(
+        self: &Arc<Self>,
+        console: &Console,
+    ) -> Arc<PreparedLiveRender> {
         let options = console.options();
         let generation = self.session_generation.load(Ordering::Acquire);
         let screen = self.alt_screen_active.load(Ordering::Acquire);
@@ -689,6 +709,7 @@ impl LiveInner {
             generation,
             screen,
             frame,
+            previous_render: Mutex::new(None),
         })
     }
 
@@ -697,22 +718,26 @@ impl LiveInner {
         let options = self.options();
         let alt_screen = self.alt_screen_active.load(Ordering::SeqCst);
         let console_options = self.console.options();
-        let (raw, render_panic) =
-            if render_final && !alt_screen && (self.console.is_interactive() || !options.transient)
-            {
-                // The session driver may have stopped before its children. Render
-                // the last active display, never the driver's retired content.
-                // No Live locks are held across this user code. Complete teardown
-                // before propagating an unwind, without calling the renderer again.
-                match panic::catch_unwind(AssertUnwindSafe(|| {
+        let (raw, render_panic) = if render_final
+            && !self.console.is_preparing_live()
+            && !alt_screen
+            && (self.console.is_interactive() || !options.transient)
+        {
+            // The session driver may have stopped before its children. Render
+            // the last active display, never the driver's retired content.
+            // No Live locks are held across this user code. Complete teardown
+            // before propagating an unwind, without calling the renderer again.
+            match panic::catch_unwind(AssertUnwindSafe(|| {
+                self.console.with_live_render(|| {
                     final_live.current_renderable(&self.console, &console_options)
-                })) {
-                    Ok(raw) => (Some(raw), None),
-                    Err(payload) => (None, Some(payload)),
-                }
-            } else {
-                (None, None)
-            };
+                })
+            })) {
+                Ok(raw) => (Some(raw), None),
+                Err(payload) => (None, Some(payload)),
+            }
+        } else {
+            (None, None)
+        };
         // A caller can hold StdoutLock/StderrLock while printing through this
         // Console or stopping a handle. Never wait for those standard locks
         // while owning a lifecycle, override, or Console writer lock. Readers
@@ -788,7 +813,18 @@ impl LiveInner {
             Ok(())
         };
         let resumed = if matches!(&finished, Ok(Ok(false))) {
-            self.start_refresh_thread_if_current()
+            // A final renderer may have joined a replacement while its refresh
+            // was deferred to avoid recursive application-lock acquisition.
+            // Render survivors only after that callback has released its locks.
+            // Restore the worker first so a replacement renderer's panic cannot
+            // leave a surviving automatic display permanently without ticks.
+            let resumed = self.start_refresh_thread_if_current();
+            let redrawn = if render_final && render_panic.is_none() {
+                self.refresh_display()
+            } else {
+                Ok(())
+            };
+            redrawn.and(resumed)
         } else {
             Ok(())
         };
@@ -1579,11 +1615,25 @@ impl Renderable for LiveInner {
     }
 }
 
-struct PreparedLiveRender {
+pub(crate) struct PreparedLiveRender {
     driver: Arc<LiveInner>,
     generation: usize,
     screen: bool,
     frame: Option<(Vec<Segment<'static>>, LiveRender)>,
+    previous_render: Mutex<Option<LiveRender>>,
+}
+
+impl PreparedLiveRender {
+    /// Undo only the frame mutation made by this installed hook. Console must
+    /// still hold its writer lock, and no output from the attempt may have
+    /// reached the writer. Registration changes alone do not invalidate the
+    /// checkpoint: they have not changed the physical terminal either.
+    pub(crate) fn rollback_unwritten(&self) {
+        let previous = lock_recover(&self.previous_render).take();
+        if let Some(previous) = previous {
+            *lock_recover(&self.driver.live_render) = previous;
+        }
+    }
 }
 
 impl RenderHook for PreparedLiveRender {
@@ -1612,12 +1662,13 @@ impl RenderHook for PreparedLiveRender {
         }
         output.extend_from_slice(segments);
         output.extend_from_slice(frame);
+        *lock_recover(&self.previous_render) = Some(*render);
         render.shape = next_render.shape;
         output
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct LiveRender {
     shape: Option<(usize, usize)>,
 }
@@ -3754,6 +3805,244 @@ mod tests {
         assert!(!Arc::ptr_eq(&old_stop, &new_stop));
         assert!(old_stop.load(Ordering::Relaxed));
         assert!(!new_stop.load(Ordering::Relaxed));
+        live.stop().unwrap();
+    }
+
+    #[test]
+    fn test_live_final_replacement_panic_preserves_refresh_worker() {
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        let options = LiveOptions {
+            auto_refresh: true,
+            refresh_per_second: 1.0 / 60.0,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        };
+        let panic_once = AtomicBool::new(true);
+        let child = Live::with_options(console.clone(), options.clone()).get_renderable(move || {
+            assert!(
+                !panic_once.swap(false, Ordering::SeqCst),
+                "replacement renderer failed"
+            );
+            Box::new(Text::new("surviving replacement"))
+        });
+        let replacement = child.clone();
+        let root = Live::with_options(console, options).get_renderable(move || {
+            replacement.start(true).unwrap();
+            Box::new(Text::new("retired root"))
+        });
+        root.start(false).unwrap();
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| root.stop()));
+        assert!(payload.is_err());
+        assert!(!root.is_started());
+        assert!(child.is_started());
+        assert!(lock_recover(&root.inner.refresh_thread).is_some());
+        assert!(!buffer.text().contains("\x1b[?25h"));
+
+        child.refresh().unwrap();
+        assert!(buffer.text().contains("surviving replacement"));
+        child.stop().unwrap();
+        assert!(lock_recover(&root.inner.refresh_thread).is_none());
+        assert_eq!(buffer.text().matches("\x1b[?25h").count(), 1);
+    }
+
+    #[test]
+    fn test_unwritten_live_frames_preserve_previous_terminal_geometry() {
+        struct RejectNextWrite {
+            buffer: SharedBuffer,
+            reject: Arc<AtomicBool>,
+            zero: bool,
+        }
+        impl Write for RejectNextWrite {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.reject.swap(false, Ordering::SeqCst) {
+                    return if self.zero {
+                        Ok(0)
+                    } else {
+                        Err(io::Error::other("frame rejected"))
+                    };
+                }
+                self.buffer.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for zero in [false, true] {
+            for operation in ["start", "stop", "refresh"] {
+                let buffer = SharedBuffer::new();
+                let reject = Arc::new(AtomicBool::new(false));
+                let console = Console::builder()
+                    .force_terminal(true)
+                    .highlight(false)
+                    .width(60)
+                    .file(Box::new(RejectNextWrite {
+                        buffer: buffer.clone(),
+                        reject: Arc::clone(&reject),
+                        zero,
+                    }))
+                    .build()
+                    .shared();
+                let options = LiveOptions {
+                    auto_refresh: false,
+                    redirect_stdout: false,
+                    redirect_stderr: false,
+                    ..LiveOptions::default()
+                };
+                console.print_plain("preceding log");
+                let root = Live::with_options(console.clone(), options.clone())
+                    .renderable(Text::new("surviving root"));
+                let child = Live::with_options(console, options)
+                    .renderable(Text::new("child first\nchild second"));
+                root.start(true).unwrap();
+                if operation == "stop" {
+                    child.start(true).unwrap();
+                } else if operation == "refresh" {
+                    root.update(Text::new("new first\nnew second\nnew third"), false);
+                }
+                let before = buffer.text();
+                reject.store(true, Ordering::SeqCst);
+                let error = match operation {
+                    "start" => child.start(true),
+                    "stop" => child.stop(),
+                    _ => root.refresh(),
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    if zero {
+                        io::ErrorKind::WriteZero
+                    } else {
+                        io::ErrorKind::Other
+                    }
+                );
+                assert_eq!(buffer.text(), before, "the writer accepted no frame bytes");
+                assert!(!child.is_started());
+                assert!(root.is_started());
+
+                root.update(Text::new("surviving root"), false);
+                root.refresh().unwrap();
+                let mut terminal = super::fake_terminal::FakeTerminal::new(60, 8);
+                terminal.write_str(&buffer.text());
+                for (row, expected) in ["preceding log", "surviving root", "", ""]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert_eq!(
+                        terminal.row_text(row).trim_end(),
+                        expected,
+                        "{operation}, zero={zero}"
+                    );
+                }
+                root.stop().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_live_flush_failure_keeps_the_delivered_frame_geometry() {
+        struct FailNextFlush {
+            buffer: SharedBuffer,
+            fail: Arc<AtomicBool>,
+        }
+        impl Write for FailNextFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.buffer.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    Err(io::Error::other("frame flush failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let buffer = SharedBuffer::new();
+        let fail = Arc::new(AtomicBool::new(false));
+        let console = Console::builder()
+            .force_terminal(true)
+            .highlight(false)
+            .width(60)
+            .file(Box::new(FailNextFlush {
+                buffer: buffer.clone(),
+                fail: Arc::clone(&fail),
+            }))
+            .build()
+            .shared();
+        console.print_plain("preceding log");
+        let root = Live::with_options(
+            console,
+            LiveOptions {
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .renderable(Text::new("old row"));
+        root.start(true).unwrap();
+        root.update(Text::new("first\nsecond\nthird"), false);
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(root.refresh().unwrap_err().to_string(), "frame flush failed");
+        root.update(Text::new("final row"), false);
+        root.refresh().unwrap();
+
+        let mut terminal = super::fake_terminal::FakeTerminal::new(60, 8);
+        terminal.write_str(&buffer.text());
+        assert_eq!(terminal.row_text(0).trim_end(), "preceding log");
+        assert_eq!(terminal.row_text(1).trim_end(), "final row");
+        assert_eq!(terminal.row_text(2).trim_end(), "");
+        assert_eq!(terminal.row_text(3).trim_end(), "");
+        root.stop().unwrap();
+    }
+
+    #[test]
+    fn test_live_hook_panic_preserves_the_unwritten_frame_geometry() {
+        struct PanicHook;
+        impl RenderHook for PanicHook {
+            fn process(&self, _: &Console, _: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                panic::panic_any(93_u64);
+            }
+        }
+
+        let buffer = SharedBuffer::new();
+        let console = make_test_console(buffer.clone());
+        console.print_plain("preceding log");
+        let live = Live::with_options(
+            console.clone(),
+            LiveOptions {
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            },
+        )
+        .renderable(Text::new("old row"));
+        live.start(true).unwrap();
+        live.update(Text::new("first\nsecond\nthird"), false);
+        let before = buffer.text();
+        let hook: Arc<dyn RenderHook> = Arc::new(PanicHook);
+        console.push_render_hook(Arc::clone(&hook));
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| live.refresh()))
+            .expect_err("the hook panic must propagate");
+        assert_eq!(payload.downcast_ref::<u64>(), Some(&93));
+        assert_eq!(buffer.text(), before);
+        console.remove_render_hook(&hook);
+        live.refresh().unwrap();
+
+        let mut terminal = super::fake_terminal::FakeTerminal::new(80, 8);
+        terminal.write_str(&buffer.text());
+        for (row, expected) in ["preceding log", "first", "second", "third"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(terminal.row_text(row).trim_end(), expected);
+        }
         live.stop().unwrap();
     }
 
