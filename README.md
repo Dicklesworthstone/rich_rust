@@ -927,7 +927,9 @@ additional to the content width; `expand(false)` retains that width when it fits
 and narrower viewports shrink the columns. `column_count` takes precedence over
 automatic packing. Use `push_measurable` with a `RichMeasure` implementation for
 packing based on natural content widths. Packing reevaluates groups as the available
-width changes. The existing `equal_width(true).expand(true)` spacing follows this
+width changes. Fixed grids reserve each column's minimum width when possible,
+so a long paragraph can wrap beside a short label or a wide character.
+The existing `equal_width(true).expand(true)` spacing follows this
 crate's established behavior; complete Python Rich layout parity is not claimed.
 
 ### Render Groups
@@ -2113,7 +2115,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Styled `Text` composition and literal-separator splitting that preserve spans and hyperlinks
 - Tables, panels, rules, trees, columns, padding, alignment
 - Tables preserve whole words, wide glyphs and measured child minimums whenever they fit
-- Owned/borrowed renderable Tree labels and Columns entries, with multiline layout
+- Owned and borrowed Tree labels and Columns entries, with measured fixed grids and multiline layout
 - Terminal control renderable (`Control`) + control-code helpers
 - Progress bars with an animated pulse for unknown totals in `BarColumn`, spinners, shared tasks, custom columns/fields, and iterator/I/O tracking
 - Live updating / dynamic refresh (`Live`)

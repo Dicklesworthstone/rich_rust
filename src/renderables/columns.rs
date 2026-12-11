@@ -20,13 +20,12 @@
 //!     .render(40);
 //! ```
 
-use crate::cells::cell_len;
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
-use crate::text::Text;
+use crate::text::{OverflowMethod, Text};
 use std::fmt;
 use std::sync::Arc;
 
@@ -172,7 +171,9 @@ impl<'a> Columns<'a> {
         self
     }
 
-    /// Set the number of columns.
+    /// Set the number of columns. When the natural minimum widths fit, each
+    /// column keeps room for its widest unbreakable word or measured child.
+    /// If even those widths cannot fit, columns shrink proportionally.
     #[must_use]
     pub fn column_count(mut self, count: usize) -> Self {
         self.column_count = Some(count.max(1));
@@ -280,22 +281,6 @@ impl<'a> Columns<'a> {
         self
     }
 
-    /// Get the widest logical line, allowing style boundaries within a line.
-    fn item_width(item: &[Segment<'_>]) -> usize {
-        let mut maximum = 0;
-        let mut current: usize = 0;
-        for segment in item.iter().filter(|segment| !segment.is_control()) {
-            for (index, part) in segment.text.split('\n').enumerate() {
-                if index > 0 {
-                    maximum = maximum.max(current);
-                    current = 0;
-                }
-                current = current.saturating_add(cell_len(part));
-            }
-        }
-        maximum.max(current)
-    }
-
     fn item_text(segments: &[Segment<'_>], tab_size: usize) -> Text {
         let mut text = Text::new("");
         text.tab_size = tab_size;
@@ -317,21 +302,15 @@ impl<'a> Columns<'a> {
             .min(options.max_width - padding);
         let mut child_options = options.update_width(content_width);
         child_options.min_width = 0;
+        child_options.size.width = content_width;
         self.items
             .iter()
             .map(|item| {
                 let measurement = match item {
+                    // Measure through style boundaries without materializing
+                    // tab stops that may be wider than the whole viewport.
                     ColumnItem::Segments(segments) => {
-                        let text = Self::item_text(segments, console.tab_size())
-                            .expand_tabs(console.tab_size());
-                        let maximum = Self::item_width(&text.render(""));
-                        let minimum = text
-                            .plain()
-                            .split_whitespace()
-                            .map(cell_len)
-                            .max()
-                            .unwrap_or(0);
-                        Measurement::new(minimum, maximum)
+                        Self::item_text(segments, console.tab_size()).natural_measurement()
                     }
                     ColumnItem::Renderable(_) => Measurement::get(console, &child_options, None),
                     ColumnItem::Measurable(child) => {
@@ -373,22 +352,22 @@ impl<'a> Columns<'a> {
         }
     }
 
-    fn desired_column_widths(
+    /// Aggregate both bounds using the same visual ordering as rendering.
+    fn column_measurements(
         &self,
         measurements: &[Measurement],
         num_columns: usize,
-    ) -> Vec<usize> {
-        let mut widths = vec![0; num_columns];
+    ) -> Vec<Measurement> {
+        if self.equal_width {
+            return vec![crate::measure::measure_union(measurements); num_columns];
+        }
+        let mut widths = vec![Measurement::zero(); num_columns];
         for row in 0..self.items.len().div_ceil(num_columns) {
             for (column, width) in widths.iter_mut().enumerate() {
                 if let Some(index) = self.item_index(row, column, num_columns) {
-                    *width = (*width).max(measurements[index].maximum);
+                    *width = width.union(&measurements[index]);
                 }
             }
-        }
-        if self.equal_width {
-            let maximum = widths.iter().copied().max().unwrap_or(0);
-            widths.fill(maximum);
         }
         widths
     }
@@ -405,7 +384,8 @@ impl<'a> Columns<'a> {
         }
         let total_gutter = self.gutter.saturating_mul(num_columns - 1);
         let available_width = total_width.saturating_sub(total_gutter);
-        let mut widths = self.desired_column_widths(measurements, num_columns);
+        let bounds = self.column_measurements(measurements, num_columns);
+        let mut widths: Vec<_> = bounds.iter().map(|m| m.maximum).collect();
 
         if self.equal_width {
             let available_per_column = available_width / num_columns;
@@ -420,15 +400,31 @@ impl<'a> Columns<'a> {
 
         let total: u128 = widths.iter().map(|&width| width as u128).sum();
         if total > available_width as u128 {
-            // Widen the product so extreme public width/padding values cannot
-            // overflow while fitting a small terminal.
-            for width in &mut widths {
-                *width = usize::try_from((*width as u128) * (available_width as u128) / total)
-                    .expect("a column allocation cannot exceed available_width");
+            // A long paragraph must not shrink a two-cell glyph in another
+            // column to one cell when every unbreakable item can still fit.
+            let minimum: u128 = bounds.iter().map(|m| m.minimum as u128).sum();
+            let feasible = minimum <= available_width as u128;
+            let reserved = if feasible { minimum } else { 0 };
+            let free = available_width as u128 - reserved;
+            let capacity = total - reserved;
+            for (width, measurement) in widths.iter_mut().zip(&bounds) {
+                let floor = if feasible { measurement.minimum } else { 0 };
+                // Both factors fit usize, including extreme tab and padding
+                // values, even if the sum of all measurements does not.
+                let share = (*width - floor) as u128 * free / capacity;
+                *width = floor + usize::try_from(share).expect("share fits the available width");
             }
-            let remaining = available_width - widths.iter().sum::<usize>();
-            for width in widths.iter_mut().take(remaining) {
-                *width += 1;
+            let mut remaining = available_width - widths.iter().sum::<usize>();
+            for (width, measurement) in widths.iter_mut().zip(&bounds) {
+                if remaining == 0 {
+                    break;
+                }
+                // Preserve the old left-to-right correction for infeasible
+                // grids. Otherwise skip columns already at their maximum.
+                if !feasible || *width < measurement.maximum {
+                    *width += 1;
+                    remaining -= 1;
+                }
             }
         } else if self.expand {
             let extra = available_width - widths.iter().sum::<usize>();
@@ -511,6 +507,24 @@ impl<'a> Columns<'a> {
         let mut lines = match item {
             ColumnItem::Segments(segments) => {
                 let text = Self::item_text(segments, console.tab_size());
+                let mut bounded;
+                let options = if text.plain().contains('\t') {
+                    // Use Text's lazy tab cursor even when the parent permits
+                    // scrolling. Each prose break consumes at least one source
+                    // character (a folded tab discards its remaining spaces),
+                    // plus a possible trailing empty row.
+                    let rows = text.len().saturating_add(1).min(options.render_height());
+                    bounded = options.update_height_limit(rows);
+                    if options.overflow == Some(OverflowMethod::Ignore) {
+                        // A column always crops to its allocated cells. Avoid
+                        // building discarded spaces beyond the right edge.
+                        bounded.overflow = Some(OverflowMethod::Crop);
+                        bounded.no_wrap = Some(true);
+                    }
+                    &bounded
+                } else {
+                    options
+                };
                 split_lines(
                     Renderable::render(&text, console, options)
                         .into_iter()
@@ -693,10 +707,11 @@ impl RichMeasure for Columns<'_> {
             .column_count
             .unwrap_or_else(|| self.auto_column_count(width, &measurements))
             .min(self.items.len());
-        let natural_widths = self.desired_column_widths(&measurements, count);
+        let bounds = self.column_measurements(&measurements, count);
         let gutters = self.gutter.saturating_mul(count.saturating_sub(1));
-        let maximum = natural_widths
-            .into_iter()
+        let maximum = bounds
+            .iter()
+            .map(|m| m.maximum)
             .fold(gutters, usize::saturating_add)
             .min(width);
 
@@ -704,19 +719,10 @@ impl RichMeasure for Columns<'_> {
             // A fixed grid cannot reduce its count to one column. Take the
             // widest unbreakable child in each visual column (including
             // column-first and mirrored ordering).
-            let mut widths = vec![0usize; count];
-            for row in 0..self.items.len().div_ceil(count) {
-                for (column, column_width) in widths.iter_mut().enumerate() {
-                    if let Some(index) = self.item_index(row, column, count) {
-                        *column_width = (*column_width).max(measurements[index].minimum);
-                    }
-                }
-            }
-            if self.equal_width {
-                let widest = widths.iter().copied().max().unwrap_or(0);
-                widths.fill(widest);
-            }
-            widths.into_iter().fold(gutters, usize::saturating_add)
+            bounds
+                .iter()
+                .map(|m| m.minimum)
+                .fold(gutters, usize::saturating_add)
         } else {
             // Automatic packing can fall back to a single column when the
             // viewport narrows. Do not require the current grid's gutters.
@@ -747,6 +753,7 @@ impl Renderable for Columns<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cells::cell_len;
     use crate::renderables::{Panel, Table};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -971,6 +978,150 @@ mod tests {
         );
         let narrow = console.options().update_width(6);
         assert_eq!(equal.rich_measure(&console, &narrow), Measurement::exact(6));
+    }
+
+    #[test]
+    fn fixed_grid_keeps_linked_wide_glyphs_at_its_measured_minimum() {
+        let style = Style::new().bold().link("https://example.com/item");
+        let columns = Columns::new(vec![
+            vec![Segment::plain("a b c d")],
+            vec![Segment::styled("界", style.clone())],
+        ])
+        .column_count(2)
+        .gutter(1)
+        .expand(false);
+        let console = Console::builder().width(32).build();
+        let minimum = columns.rich_measure(&console, &console.options()).minimum;
+        assert_eq!(minimum, 4);
+        assert_eq!(
+            plain_lines(&columns, minimum),
+            ["a 界", "b   ", "c   ", "d   "]
+        );
+        for width in minimum..=12 {
+            let rows = columns.render(width);
+            assert!(rows.iter().all(|line| line_length(line) <= width));
+            let linked: String = rows
+                .iter()
+                .flatten()
+                .filter(|segment| segment.style.as_ref() == Some(&style))
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(linked, "界", "width {width}");
+        }
+    }
+
+    #[test]
+    fn balanced_mirrored_grid_reserves_padded_floors_and_calls_children_once() {
+        struct Probe {
+            measurements: AtomicUsize,
+            renders: AtomicUsize,
+        }
+        impl RichMeasure for Probe {
+            fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+                assert_eq!(console.tab_size(), 3);
+                assert_eq!(options.size.width, 6);
+                assert_eq!((options.min_width, options.max_width), (0, 6));
+                self.measurements.fetch_add(1, Ordering::Relaxed);
+                Measurement::exact(2)
+            }
+        }
+        impl Renderable for Probe {
+            fn render<'b>(&'b self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'b>> {
+                assert_eq!(options.size.width, 2);
+                assert_eq!((options.min_width, options.max_width), (2, 2));
+                self.renders.fetch_add(1, Ordering::Relaxed);
+                vec![Segment::plain("界")]
+            }
+        }
+        let child = Probe {
+            measurements: AtomicUsize::new(0),
+            renders: AtomicUsize::new(0),
+        };
+        let columns = Columns::from_strings(&["a b c d", "e"])
+            .push_measurable(&child)
+            .column_count(2)
+            .column_first(true)
+            .right_to_left(true)
+            .padding(1)
+            .gutter(1)
+            .max_width(8);
+        let console = Console::builder().width(40).tab_size(3).build();
+        let output = Renderable::render(&columns, &console, &console.options());
+        let plain: String = output.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, " 界   a \n      b \n      c \n      d \n      e ");
+        assert_eq!(child.measurements.load(Ordering::Relaxed), 1);
+        assert_eq!(child.renders.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn fixed_grid_rounding_skips_saturated_cells_and_retains_infeasible_fallback() {
+        let grid = Columns::from_strings(&["界", "a b c", "x y z"])
+            .column_count(3)
+            .gutter(0);
+        assert_eq!(
+            grid.calculate_column_widths(5, 3, &measurements(&grid, 5)),
+            [2, 2, 1]
+        );
+        let grid = Columns::from_strings(&["界", "1234"])
+            .column_count(2)
+            .gutter(0);
+        assert_eq!(
+            grid.calculate_column_widths(3, 2, &measurements(&grid, 10)),
+            [1, 2]
+        );
+        let extreme = [
+            Measurement::exact(usize::MAX),
+            Measurement::new(1, usize::MAX),
+        ];
+        let widths = grid.calculate_column_widths(usize::MAX, 2, &extreme);
+        assert_eq!(widths, [usize::MAX / 2 + 1, usize::MAX / 2]);
+    }
+
+    #[test]
+    fn segment_tabs_are_measured_and_rendered_without_expanding_hidden_spaces() {
+        let style = Style::new().underline().link("https://example.com/tab");
+        let columns = Columns::new(vec![vec![
+            Segment::plain("A"),
+            Segment::styled("\t界", style.clone()),
+            Segment::plain("\nb"),
+        ]])
+        .column_count(1)
+        .expand(false);
+        let console = Console::builder().width(5).tab_size(usize::MAX).build();
+        let options = console.options();
+        assert_eq!(
+            columns.rich_measure(&console, &options),
+            Measurement::new(2, 5)
+        );
+        let rows = Renderable::render(&columns, &console, &options);
+        let plain: String = rows.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, "A    \n界   \nb    ");
+        let styled: String = rows
+            .iter()
+            .filter(|s| s.style.as_ref() == Some(&style))
+            .map(|s| s.text.as_ref())
+            .collect();
+        assert_eq!(styled, "    界");
+        let clipped = Renderable::render(&columns, &console, &options.update_height_limit(1));
+        assert_eq!(
+            clipped.iter().map(|s| s.text.as_ref()).collect::<String>(),
+            "A    "
+        );
+        let mut ignored = options.clone();
+        ignored.overflow = Some(OverflowMethod::Ignore);
+        let cropped = Renderable::render(&columns, &console, &ignored);
+        assert_eq!(
+            cropped.iter().map(|s| s.text.as_ref()).collect::<String>(),
+            "A    \nb    "
+        );
+        let padded = columns.padding(usize::MAX);
+        assert_eq!(
+            padded.rich_measure(&console, &options),
+            Measurement::exact(5)
+        );
+        let rows = Renderable::render(&padded, &console, &options);
+        let plain: String = rows.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, "  A  \n     \n  b  ");
     }
 
     #[test]
@@ -1497,7 +1648,8 @@ mod tests {
             Segment::new(" ", None),
             Segment::new("World", None),
         ];
-        assert_eq!(Columns::item_width(&item), 11);
+        let columns = Columns::new(vec![item]);
+        assert_eq!(measurements(&columns, 20), [Measurement::new(5, 11)]);
     }
 
     #[test]

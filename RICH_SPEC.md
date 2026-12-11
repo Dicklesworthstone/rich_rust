@@ -3070,6 +3070,12 @@ real-PTY cases verify restoration without supplying a response to the failed pro
 
 ### 15.3 Implemented (No Longer Excluded)
 
+Fixed `Columns` grids aggregate each visual column's minimum and maximum
+widths after ordering and padding. When the minima fit, only the remaining
+space is divided proportionally. Otherwise the grid falls back to proportional
+shrinking. Segment cells measure tabs arithmetically and use lazy expansion
+when rendered, including in a scrolling grid.
+
 `Syntax::render_stream` and `rich-syntax --stream` emit complete UTF-8 physical
 lines before EOF. CR, LF and CRLF delimit lines. A final unterminated line gets
 one newline. An explicit line range retains source numbering and lexer context

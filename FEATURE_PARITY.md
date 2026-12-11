@@ -103,6 +103,10 @@ borrowed segments, print options, cycle-break results and Live ownership.
 
 ## Renderables (Structured Output)
 
+Fixed `Columns` grids honor measured minimums when possible. Inline regressions
+cover linked CJK labels, mirrored padded columns, child callback counts,
+rounding and extreme tab stops under bounded and scrolling output.
+
 Automatic table sizing reserves each column's measured minimum when the
 combined minimum fits. The Table tests cover linked wide glyphs, short status
 labels, nested child measurements, headers, footers and hidden Markdown rows.
