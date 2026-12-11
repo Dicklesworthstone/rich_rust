@@ -31,6 +31,12 @@ This document is the source of truth. If code or docs change, update this file, 
 
 ## Core Systems
 
+The default ReprHighlighter treats square brackets as literal delimiters and
+requires quoted strings to start outside a Unicode word or backslash escape.
+Exact character-range regressions cover all six delimiters and 24 quoted-string
+cases; a public-output regression exercises Console, Pretty and RichLogger with
+distinct theme colors. These corrections preserve the existing Python fixtures.
+
 Runtime `Console::set_width`, `set_height`, and `set_size` update shared rendering
 dimensions without replacing the Console. Optional overrides retain zero and
 resume detection when cleared. Size/options reads use coherent pairs; callbacks

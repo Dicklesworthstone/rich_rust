@@ -178,8 +178,24 @@ impl Highlighter for RegexHighlighter {
 const REPR_HIGHLIGHTS: &[&str] = &[
     r"(?P<tag_start><)(?P<tag_name>[-\w.:|]*)(?P<tag_contents>[\w\W]*)(?P<tag_end>>)",
     r#"(?P<attrib_name>[\w_]{1,50})=(?P<attrib_value>"?[\w_]+"?)?"#,
-    r"(?P<brace>[\\[\\]{}()])",
-    r#"(?P<ipv4>[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})|(?P<ipv6>([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})|(?P<eui64>(?:[0-9A-Fa-f]{1,2}-){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){3}[0-9A-Fa-f]{4})|(?P<eui48>(?:[0-9A-Fa-f]{1,2}-){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})|(?P<uuid>[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})|(?P<call>[\w.]*?)\(|\b(?P<bool_true>True)\b|\b(?P<bool_false>False)\b|\b(?P<none>None)\b|(?P<ellipsis>\.\.\.)|(?P<number_complex>(?<!\w)(?:\-?[0-9]+\.?[0-9]*(?:e[-+]?\d+?)?)(?:[-+](?:[0-9]+\.?[0-9]*(?:e[-+]?\d+)?))?j)|(?P<number>(?<!\w)\-?[0-9]+\.?[0-9]*(e[-+]?\d+?)?\b|0x[0-9a-fA-F]*)|(?P<path>\B(/[-\w._+]+)*\/)(?P<filename>[-\w._+]*)?|(?<![\\w])(?P<str>b?'''.*?(?<!\\)'''|b?'.*?(?<!\\)'|b?""".*?(?<!\\)"""|b?".*?(?<!\\)")|(?P<url>(file|https|http|ws|wss)://[-0-9a-zA-Z$_+!`(),.?/;:&=%#~@]*)"#,
+    // Rust regex character classes can nest: escape each literal bracket once.
+    r"(?P<brace>[\[\]{}()])",
+    concat!(
+        r"(?P<ipv4>[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})",
+        r"|(?P<ipv6>([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})",
+        r"|(?P<eui64>(?:[0-9A-Fa-f]{1,2}-){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){3}[0-9A-Fa-f]{4})",
+        r"|(?P<eui48>(?:[0-9A-Fa-f]{1,2}-){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})",
+        r"|(?P<uuid>[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})",
+        r"|(?P<call>[\w.]*?)\(",
+        r"|\b(?P<bool_true>True)\b|\b(?P<bool_false>False)\b|\b(?P<none>None)\b",
+        r"|(?P<ellipsis>\.\.\.)",
+        r"|(?P<number_complex>(?<!\w)(?:\-?[0-9]+\.?[0-9]*(?:e[-+]?\d+?)?)(?:[-+](?:[0-9]+\.?[0-9]*(?:e[-+]?\d+)?))?j)",
+        r"|(?P<number>(?<!\w)\-?[0-9]+\.?[0-9]*(e[-+]?\d+?)?\b|0x[0-9a-fA-F]*)",
+        r"|(?P<path>\B(/[-\w._+]+)*\/)(?P<filename>[-\w._+]*)?",
+        // Exclude both a preceding literal backslash and a Unicode word character.
+        r#"|(?<![\\\w])(?P<str>b?'''.*?(?<!\\)'''|b?'.*?(?<!\\)'|b?""".*?(?<!\\)"""|b?".*?(?<!\\)")"#,
+        r"|(?P<url>(file|https|http|ws|wss)://[-0-9a-zA-Z$_+!`(),.?/;:&=%#~@]*)",
+    ),
 ];
 
 /// Default "repr" highlighter, mirroring Python Rich `ReprHighlighter`.
@@ -242,6 +258,139 @@ mod tests {
         assert!(styles.contains(&repr_str));
         assert!(styles.contains(&repr_brace));
         assert!(styles.contains(&repr_ellipsis));
+    }
+
+    fn style_ranges(text: &Text, style: &Style) -> Vec<(usize, usize)> {
+        text.spans()
+            .iter()
+            .filter(|span| &span.style == style)
+            .map(|span| (span.start, span.end))
+            .collect()
+    }
+
+    #[test]
+    fn test_repr_highlighter_brackets_are_literals_not_nested_classes() {
+        let console = Console::new();
+        let mut text = Text::new("界🙂 \\[α] {β} (γ)");
+        ReprHighlighter::default().highlight(&console, &mut text);
+
+        // Character offsets, independently of UTF-8 bytes. The backslash is
+        // ordinary text; all six delimiters receive the brace style.
+        assert_eq!(
+            style_ranges(&text, &console.get_style("repr.brace")),
+            [(4, 5), (6, 7), (8, 9), (10, 11), (12, 13), (14, 15)]
+        );
+    }
+
+    #[test]
+    fn test_repr_highlighter_string_boundaries_and_unicode_offsets() {
+        let console = Console::new();
+        let highlighter = ReprHighlighter::default();
+        let string_style = console.get_style("repr.str");
+        // These ranges were checked against Python's Rich string expression.
+        // Isolated cases prevent a false opening quote from consuming a later
+        // example's closing quote and hiding the boundary error.
+        let cases: &[(&str, &[(usize, usize)])] = &[
+            ("'hi'", &[(0, 4)]),
+            (r#""hi""#, &[(0, 4)]),
+            ("b'hi'", &[(0, 5)]),
+            (r#"b"hi""#, &[(0, 5)]),
+            ("word'hi'", &[]),
+            (r#"word"hi""#, &[]),
+            ("w'hi'", &[]),
+            ("_2'hi'", &[]),
+            ("7'hi'", &[]),
+            ("界'hi'", &[]),
+            ("é'hi'", &[]),
+            ("α'hi'", &[]),
+            ("٣'hi'", &[]),
+            (r"\'hi'", &[]),
+            ("ab'hi'", &[]),
+            ("界b'hi'", &[]),
+            ("🙂'hi'", &[(1, 5)]),
+            ("界🙂 'café'", &[(3, 9)]),
+            ("='hi'", &[(1, 5)]),
+            (r#""a\"b""#, &[(0, 6)]),
+            ("'''a ' b'''", &[(0, 11)]),
+            ("b'''hi'''", &[(0, 9)]),
+            ("\"unterminated", &[]),
+            ("'one' 'two'", &[(0, 5), (6, 11)]),
+        ];
+        for &(source, expected) in cases {
+            let mut text = Text::new(source);
+            highlighter.highlight(&console, &mut text);
+            assert_eq!(text.plain(), source);
+            assert_eq!(style_ranges(&text, &string_style), expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn test_repr_highlighter_console_pretty_and_logger_use_corrected_styles() {
+        use crate::logging::RichLogger;
+        use crate::renderables::{Pretty, Renderable};
+        use crate::segment::Segment;
+        use crate::theme::Theme;
+
+        const SOURCE: &str = "界🙂 \\[word'not'] 'ok'";
+        struct LiteralDebug;
+        impl std::fmt::Debug for LiteralDebug {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(SOURCE)
+            }
+        }
+
+        let console = Console::builder()
+            .width(40)
+            .markup(false)
+            .highlight(true)
+            .theme(
+                Theme::from_style_definitions(
+                    [("repr.brace", "red"), ("repr.str", "green")],
+                    false,
+                )
+                .unwrap(),
+            )
+            .file(Box::new(std::io::sink()))
+            .build()
+            .shared();
+        let brace_style = console.get_style("repr.brace");
+        let string_style = console.get_style("repr.str");
+        let assert_output = |segments: &[Segment<'_>]| {
+            let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+            assert_eq!(plain.trim_end(), SOURCE);
+            let mut brace_positions = Vec::new();
+            let mut string_positions = Vec::new();
+            let mut position = 0;
+            for segment in segments {
+                let end = position + segment.text.chars().count();
+                if let Some(style) = &segment.style {
+                    if style.color == brace_style.color {
+                        brace_positions.extend(position..end);
+                    } else if style.color == string_style.color {
+                        string_positions.extend(position..end);
+                    }
+                }
+                position = end;
+            }
+            assert_eq!(brace_positions, [4, 14]);
+            assert_eq!(string_positions, [16, 17, 18, 19]);
+        };
+
+        assert_output(&console.capture_segments(|console| console.print(SOURCE)));
+        let value = LiteralDebug;
+        let pretty = Pretty::new(&value).compact(true);
+        assert_output(&pretty.render(&console, &console.options()));
+
+        let logger = RichLogger::new(Arc::clone(&console))
+            .show_time(false)
+            .show_level(false)
+            .show_path(false)
+            .keywords(Vec::new());
+        let record = log::Record::builder()
+            .args(format_args!("界🙂 \\[word'not'] 'ok'"))
+            .level(log::Level::Info)
+            .build();
+        assert_output(&console.capture_segments(|_| log::Log::log(&logger, &record)));
     }
 
     #[test]
