@@ -98,6 +98,27 @@ fn bare_autolinks_are_opt_in_and_follow_printed_or_terminal_link_modes() {
 }
 
 #[test]
+fn embedded_html_is_opt_in_and_composes_with_markdown_links() {
+    let input = b"<div>One<br><b>Two</b><!-- secret --></div>\n\nwww.docs.test";
+    let original = pipe(&["-w", "48", "-"], input);
+    assert!(original.status.success() && original.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(original.stdout).unwrap().trim_end(),
+        "www.docs.test"
+    );
+    let visible = pipe(&["--html", "--autolinks", "-w", "48", "-"], input);
+    assert!(visible.status.success() && visible.stderr.is_empty());
+    let text = String::from_utf8(visible.stdout).unwrap();
+    assert_eq!(
+        text.lines().map(str::trim_end).collect::<Vec<_>>(),
+        ["One", "Two", "", "www.docs.test (http://www.docs.test)"]
+    );
+    assert!(!text.contains('\x1b'));
+    let invalid = viewer().args(["--html=yes", "-"]).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
 fn reports_help_usage_and_input_failures_to_the_correct_streams() {
     let help = viewer().arg("--help").output().unwrap();
     assert!(help.status.success() && help.stderr.is_empty());

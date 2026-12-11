@@ -239,6 +239,11 @@ widths, hidden/printed URLs, images, code/tab feature modes, nested containers,
 zero/extreme settings and styled/link-preserving reflow. This is a Rust
 composition addition; the existing Python fixture corpus is unchanged.
 
+`Markdown::html(true)` and `rich-markdown --html` display text in embedded HTML
+blocks and support line breaks and balanced inline formatting. The Markdown
+`html_` tests exercise raw text, nested lists, tables, malformed input, styles
+and height limits. The feature is a terminal presentation subset.
+
 `Markdown::autolinks(true)` and the viewer's `--autolinks` flag add opt-in
 GFM-style bare HTTP(S), `www.` and ASCII email recognition over parsed text.
 Existing links, image labels, code and HTML nodes are preserved. Escapes/entities

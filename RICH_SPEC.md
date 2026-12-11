@@ -3241,6 +3241,14 @@ labels and heading frame decisions aligned with rendering. Measured Panels,
 Align, Columns and Table cells can therefore allocate natural Markdown widths
 before rendering the document through the active Console.
 
+Embedded HTML remains disabled by default. With `Markdown::html(true)` the
+renderer and measurement use the same view of text from HTML blocks, block
+boundaries, explicit breaks and paired bold, italic and strike tags. Markdown
+syntax in raw blocks remains literal. Formatting pairs stay within one
+Markdown parent. Attributes, comments and recognized script/style bodies are
+ignored. Malformed markup may remain visible. This option does not sanitize
+untrusted documents.
+
 The Rust-only `Markdown::autolinks(true)` extension recognizes bare HTTP(S),
 `www.` and ASCII email addresses inside parsed text runs. It uses GFM-style
 domain, boundary and trailing-punctuation rules, after Markdown escapes and

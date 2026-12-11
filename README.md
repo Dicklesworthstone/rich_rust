@@ -1734,6 +1734,12 @@ let md = Markdown::new("# Header\n\nParagraph with **bold**.");
 console.print_renderable(&md);
 ```
 
+Use `Markdown::html(true)` or `rich-markdown --html` to read embedded HTML
+blocks in Markdown documents. The renderer preserves text, block boundaries,
+`<br>` breaks and paired bold, italic and strike tags. It ignores attributes
+and keeps Markdown inside raw blocks literal. The option is off by default
+and does not sanitize untrusted input.
+
 Enable bare web and email links with `Markdown::autolinks(true)` or the viewer's
 `--autolinks` flag:
 
@@ -2115,7 +2121,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Logging handler integration (`RichLogger`)
 - HTML/SVG export (`Console::export_html` / `Console::export_svg`)
 - Syntax highlighting for documents, source excerpts and streaming input (feature `syntax`)
-- Markdown rendering with active console themes and explicit style overrides (feature `markdown`)
+- Markdown with active console themes, explicit style overrides and optional embedded HTML text (feature `markdown`)
 - JSON pretty-print (feature `json`) (see `FEATURE_PARITY.md` for remaining parity gaps)
 - Traceback rendering (`Traceback`, `Console::print_exception`) (explicit frames for deterministic tests; optional `Traceback::capture` via feature `backtrace`)
 - Unicode width handling + auto color downgrade

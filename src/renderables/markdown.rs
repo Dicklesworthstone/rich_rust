@@ -121,7 +121,7 @@
 //!
 //! - **Images**: Rendered as an emoji and alt text, falling back to the filename.
 //!   A linked image opens its enclosing link; a standalone image opens its source.
-//! - **HTML**: Inline HTML is ignored
+//! - **HTML**: Ignored by default. [`Markdown::html`] enables a text-oriented subset.
 //! - **Footnotes**: References and definitions are numbered in first-reference order, with hanging indents
 //! - **Task lists**: GitHub-style task lists (`- [ ]` / `- [x]`) render as checkboxes
 //! - **Fenced code blocks**: Rendered as styled text unless the `syntax` feature is enabled
@@ -202,6 +202,8 @@ pub struct Markdown {
     hyperlinks: bool,
     /// Whether to recognize bare web addresses and email in parsed text.
     autolinks: bool,
+    /// Whether to render the text and simple formatting of embedded HTML.
+    html: bool,
     /// Justification for paragraphs and prose inside lists and blockquotes.
     justify: JustifyMethod,
 }
@@ -217,6 +219,8 @@ struct MarkdownDocument {
     list_lengths: Vec<u64>,
     /// Optional normalized events share unchanged nodes with the original parse.
     autolink_events: OnceLock<Vec<AutolinkEvent>>,
+    /// Sparse replacements indexed by position in the ordinary or autolinked view.
+    html_events: [OnceLock<HtmlReplacements>; 2],
 }
 
 #[derive(Debug)]
@@ -298,10 +302,11 @@ impl MarkdownDocument {
             footnotes,
             list_lengths,
             autolink_events: OnceLock::new(),
+            html_events: Default::default(),
         }
     }
 
-    fn events(&self, autolinks: bool) -> impl Iterator<Item = &Event<'static>> {
+    fn source_events(&self, autolinks: bool) -> impl Iterator<Item = &Event<'static>> {
         self.events
             .iter()
             .take(if autolinks { 0 } else { self.events.len() })
@@ -317,6 +322,232 @@ impl MarkdownDocument {
                     }),
             )
     }
+
+    fn events(&self, autolinks: bool, html: bool) -> impl Iterator<Item = &Event<'static>> {
+        let replacements = html.then(|| {
+            self.html_events[usize::from(autolinks)]
+                .get_or_init(|| html_replacements(self.source_events(autolinks)))
+        });
+        self.source_events(autolinks)
+            .enumerate()
+            .flat_map(move |(index, event)| {
+                replacements
+                    .and_then(|nodes| nodes.get(&index))
+                    .map_or_else(|| std::slice::from_ref(event), Vec::as_slice)
+            })
+    }
+}
+
+type HtmlReplacements = BTreeMap<usize, Vec<Event<'static>>>;
+
+/// Keep the enclosing Markdown stack balanced even for malformed or crossing
+/// HTML tags. A pair must begin and end in the same Markdown parent.
+fn html_replacements<'a>(events: impl Iterator<Item = &'a Event<'static>>) -> HtmlReplacements {
+    let mut changes = BTreeMap::new();
+    let mut block = String::new();
+    let mut open: Vec<(String, usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut hidden: Option<(String, usize)> = None;
+    for (index, event) in events.enumerate() {
+        if let Some((name, level)) = &hidden {
+            if matches!(event, Event::End(_)) && depth == *level {
+                // An unclosed script ends at the parent's boundary. Never
+                // suppress that parent's end event or a following paragraph.
+                hidden = None;
+            } else {
+                match event {
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => depth -= 1,
+                    Event::InlineHtml(tag)
+                        if depth == *level
+                            && html_tag(tag).is_some_and(|(end, closing)| {
+                                end && closing.eq_ignore_ascii_case(name)
+                            }) =>
+                    {
+                        hidden = None;
+                    }
+                    _ => {}
+                }
+                changes.insert(index, Vec::new());
+                continue;
+            }
+        }
+        match event {
+            Event::Html(line) => block.push_str(line),
+            Event::End(TagEnd::HtmlBlock) => {
+                changes.insert(index, html_block(&block));
+                block.clear();
+                depth -= 1;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                while open.last().is_some_and(|(_, level, _)| *level == depth) {
+                    open.pop();
+                }
+                depth -= 1;
+            }
+            Event::InlineHtml(tag) => {
+                let Some((closing, name)) = html_tag(tag) else {
+                    continue;
+                };
+                let name = name.to_ascii_lowercase();
+                let kind = match name.as_str() {
+                    "br" if !closing => {
+                        changes.insert(index, vec![Event::HardBreak]);
+                        continue;
+                    }
+                    "script" | "style" if !closing => {
+                        hidden = Some((name, depth));
+                        continue;
+                    }
+                    "b" | "strong" => Tag::Strong,
+                    "i" | "em" => Tag::Emphasis,
+                    "s" | "del" | "strike" => Tag::Strikethrough,
+                    _ => continue,
+                };
+                if !closing {
+                    if !tag.ends_with("/>") {
+                        open.push((name, depth, index));
+                    }
+                } else if let Some((last, level, start)) = open.last()
+                    && *level == depth
+                    && *last == name
+                {
+                    changes.insert(index, vec![Event::End(kind.to_end())]);
+                    changes.insert(*start, vec![Event::Start(kind)]);
+                    open.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    changes
+}
+
+/// Pulldown has already recognized the complete tag, including any quoted
+/// attributes. Only the name and direction matter for terminal output.
+fn html_tag(tag: &str) -> Option<(bool, &str)> {
+    if tag.starts_with("<!") || tag.starts_with("<?") {
+        return None;
+    }
+    let closing = tag.starts_with("</");
+    let name = tag[1 + usize::from(closing)..]
+        .split([' ', '\t', '\r', '\n', '\x0c', '/', '>'])
+        .next()
+        .unwrap_or_default();
+    Some((closing, name))
+}
+
+/// Raw blocks arrive one line at a time. Reuse the `CommonMark` inline HTML
+/// tokenizer on a single paragraph so a quoted '>' or a multiline comment
+/// cannot accidentally introduce text. Read ordinary text by its offsets:
+/// links, asterisks and other Markdown inside a raw block stay literal.
+fn html_block(block: &str) -> Vec<Event<'static>> {
+    // A non-markup prefix forces inline parsing. Mask code spans, escape
+    // delimiters and link syntax so they cannot hide an HTML tag from the
+    // tokenizer. Every substitution keeps the source byte offsets intact.
+    let input: String = std::iter::once('.')
+        .chain(block.chars().map(|ch| match ch {
+            '\r' | '\n' => ' ',
+            '`' | '\\' | '[' | ']' => '.',
+            _ => ch,
+        }))
+        .collect();
+    let mut nodes = Vec::new();
+    let mut start = 0;
+    for (event, range) in Parser::new(&input).into_offset_iter() {
+        if range.start == 0 {
+            continue;
+        }
+        let original = range.start - 1..range.end - 1;
+        let node = match event {
+            Event::InlineHtml(tag) => Event::InlineHtml(tag.into_static()),
+            Event::Text(decoded)
+                if block[original.clone()].starts_with('&')
+                    && block[original.clone()].ends_with(';') =>
+            {
+                Event::Text(decoded.into_static())
+            }
+            _ => continue,
+        };
+        if start < original.start {
+            nodes.push(Event::Text(block[start..original.start].to_owned().into()));
+        }
+        start = original.end;
+        nodes.push(node);
+    }
+    if start < block.len() {
+        nodes.push(Event::Text(block[start..].to_owned().into()));
+    }
+
+    let mut changes = html_replacements(nodes.iter());
+    let mut output = vec![Event::Start(Tag::Paragraph)];
+    let mut pending_break = false;
+    let mut has_text = false;
+    for (index, event) in nodes.into_iter().enumerate() {
+        if let Some(replacement) = changes.remove(&index) {
+            output.extend(replacement);
+        } else if let Event::InlineHtml(tag) = event {
+            if let Some((_, name)) = html_tag(&tag)
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "address"
+                        | "article"
+                        | "aside"
+                        | "blockquote"
+                        | "dd"
+                        | "details"
+                        | "div"
+                        | "dl"
+                        | "dt"
+                        | "footer"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "header"
+                        | "hr"
+                        | "li"
+                        | "main"
+                        | "nav"
+                        | "ol"
+                        | "p"
+                        | "pre"
+                        | "section"
+                        | "summary"
+                        | "table"
+                        | "td"
+                        | "th"
+                        | "tr"
+                        | "ul"
+                )
+            {
+                pending_break = has_text;
+            }
+        } else if let Event::Text(text) = event {
+            let text = if pending_break || !has_text {
+                text.trim_start()
+            } else {
+                &text
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if pending_break {
+                output.push(Event::HardBreak);
+                pending_break = false;
+            }
+            has_text = true;
+            output.push(Event::Text(text.replace(['\r', '\n'], " ").into()));
+        }
+    }
+    if !has_text {
+        return Vec::new();
+    }
+    output.push(Event::End(TagEnd::Paragraph));
+    output
 }
 
 /// Linkify text nodes after Markdown has resolved links, code and emphasis.
@@ -690,6 +921,7 @@ impl Markdown {
             list_indent: 2,
             hyperlinks: true,
             autolinks: false,
+            html: false,
             justify: JustifyMethod::Left,
         }
     }
@@ -923,6 +1155,30 @@ impl Markdown {
         self
     }
 
+    /// Show readable text from embedded HTML. Disabled by default.
+    ///
+    /// This recognizes block boundaries, `<br>`, and balanced bold, italic and
+    /// strike tags. Attributes, comments, script and style bodies are ignored.
+    /// Markdown inside raw blocks stays literal. Block boundaries start new lines,
+    /// and ordinary source line endings within a block become spaces. Formatting
+    /// that crosses Markdown parents is discarded. Unclosed script or style tags
+    /// hide the rest of the current Markdown parent or raw block. Malformed tags
+    /// may remain visible. This is a terminal presentation option, not a browser
+    /// HTML parser or a sanitizer for untrusted data.
+    ///
+    /// ```
+    /// use rich_rust::renderables::Markdown;
+    ///
+    /// let md = Markdown::new("<div>Pass<br><strong>42 tests</strong></div>").html(true);
+    /// let text: String = md.render(0).iter().map(|s| s.text.as_ref()).collect();
+    /// assert_eq!(text, "Pass\n42 tests");
+    /// ```
+    #[must_use]
+    pub fn html(mut self, enabled: bool) -> Self {
+        self.html = enabled;
+        self
+    }
+
     /// Set paragraph justification, including prose in lists and blockquotes.
     ///
     /// Full justification expands spaces only on nonfinal wrapped lines.
@@ -1017,7 +1273,7 @@ impl Markdown {
             };
         }
 
-        for event in self.document.events(self.autolinks) {
+        for event in self.document.events(self.autolinks, self.html) {
             let inline = !in_code_block
                 && heading_start.is_none()
                 && table.is_none()
@@ -1541,7 +1797,7 @@ impl Markdown {
                     segments.push(Segment::new(" ", combined_style(&style_stack)));
                 }
                 Event::HardBreak => {
-                    if table.is_some() {
+                    if table.is_some() && !self.html {
                         segments.push(Segment::new(" ", None));
                     } else {
                         segments.push(Segment::new("\n", None));
@@ -1669,7 +1925,7 @@ impl RichMeasure for Markdown {
         let mut table_widths = Vec::new();
         let mut table_column = 0;
 
-        for event in self.document.events(self.autolinks) {
+        for event in self.document.events(self.autolinks, self.html) {
             if !is_prose_event(event)
                 && !matches!(event, Event::HardBreak)
                 && code.is_none()
@@ -1840,9 +2096,11 @@ impl RichMeasure for Markdown {
                     }
                 }
                 Event::SoftBreak => measured.text.append(" "),
-                Event::HardBreak => measured
-                    .text
-                    .append(if table.is_some() { " " } else { "\n" }),
+                Event::HardBreak => measured.text.append(if table.is_some() && !self.html {
+                    " "
+                } else {
+                    "\n"
+                }),
                 Event::FootnoteReference(label) => {
                     measured
                         .text
@@ -2510,6 +2768,181 @@ mod tests {
     fn test_markdown_new() {
         let md = Markdown::new("# Hello");
         assert_eq!(md.source(), "# Hello");
+    }
+
+    #[test]
+    fn html_blocks_preserve_readable_text_and_leave_the_default_parse_intact() {
+        let source = "<details>\n<summary title='a > b'><B>Results &amp; status</B></summary>\n<div>**literal**<br/>[label](link) 界</div>\n</details>";
+        let original = Markdown::new(source);
+        let md = original.clone().html(true);
+        assert_eq!(md.source(), source);
+        assert!(original.render(0).is_empty());
+        assert_eq!(md.clone().html(false).render(0), original.render(0));
+        let rendered = md.render(0);
+        let text: String = rendered.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(text, "Results & status\n**literal**\n[label](link) 界");
+        let bold: String = rendered
+            .iter()
+            .filter(|s| {
+                s.style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+            })
+            .map(|s| s.text.as_ref())
+            .collect();
+        assert_eq!(bold, "Results & status");
+        assert!(
+            rendered
+                .iter()
+                .all(|s| s.style.as_ref().is_none_or(|style| style.link.is_none()))
+        );
+        let console = Console::builder().width(80).build();
+        assert_eq!(md.rich_measure(&console, &console.options()).maximum, 16);
+    }
+
+    #[test]
+    fn html_inline_styles_compose_with_markdown_and_do_not_escape_their_parent() {
+        let md = Markdown::new("[<strong>*bold*</strong><BR />next](page) <del>gone</del> after\n\n*<b>unclosed* still plain\n\nfinal").html(true);
+        let rendered = md.render(0);
+        let text: String = rendered.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(
+            text,
+            "bold\nnext gone after\n\nunclosed still plain\n\nfinal"
+        );
+        let style = |label: &str| {
+            rendered
+                .iter()
+                .find(|s| s.text == label)
+                .unwrap()
+                .style
+                .as_ref()
+        };
+        let bold = style("bold").unwrap();
+        assert!(
+            bold.attributes
+                .contains(Attributes::BOLD | Attributes::ITALIC)
+        );
+        assert_eq!(bold.link.as_deref(), Some("page"));
+        assert_eq!(style("next").unwrap().link.as_deref(), Some("page"));
+        assert!(
+            style("gone")
+                .unwrap()
+                .attributes
+                .contains(Attributes::STRIKE)
+        );
+        assert!(
+            !style("unclosed")
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD)
+        );
+        assert_eq!(
+            style("final"),
+            Markdown::new("final").render(0)[0].style.as_ref()
+        );
+    }
+
+    #[test]
+    fn html_hidden_text_does_not_leak_into_autolinks_or_affect_following_paragraphs() {
+        let source = "<div>yes<!--\n not this --> <style>.off {display: none}</style><script>f('never')</script>works</div>\n\nwww.valid.test <script>www.hidden.test **code**</script>end";
+        let original = Markdown::new(source);
+        for autolinks in [false, true, false] {
+            let md = original.clone().html(true).autolinks(autolinks);
+            let rendered = md.render(0);
+            let text: String = rendered.iter().map(|s| s.text.as_ref()).collect();
+            assert_eq!(text, "yes works\n\nwww.valid.test end");
+            let targets: Vec<_> = rendered
+                .iter()
+                .filter_map(|s| s.style.as_ref()?.link.as_deref())
+                .collect();
+            assert_eq!(
+                targets,
+                if autolinks {
+                    vec!["http://www.valid.test"]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                md.clone().html(false).render(0),
+                original.clone().autolinks(autolinks).render(0)
+            );
+        }
+        for hidden in [
+            "<!-- comment -->",
+            "<script>no</script>",
+            "<style>no</style>",
+        ] {
+            let md = Markdown::new(hidden).html(true);
+            assert!(md.render(12).is_empty());
+        }
+    }
+
+    #[test]
+    fn html_raw_block_markdown_delimiters_cannot_hide_tags_or_linkify_the_body() {
+        let source = "<div>`<script>hidden</script>` [text](<style>hidden</style>) \\<i>ok</i> www.raw.test</div>";
+        let md = Markdown::new(source).autolinks(true).html(true);
+        let output = md.render(0);
+        let text: String = output.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(text, "`` [text]() \\ok www.raw.test");
+        assert!(
+            output
+                .iter()
+                .all(|s| s.style.as_ref().is_none_or(|style| style.link.is_none()))
+        );
+        assert!(output.iter().any(|s| {
+            s.text == "ok"
+                && s.style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::ITALIC))
+        }));
+    }
+
+    #[test]
+    fn html_malformed_tags_stop_at_markdown_parent_boundaries() {
+        for source in [
+            "- <b>one\n- two</b>",
+            "| A | B |\n| - | - |\n| <b>one | two</b> |",
+            "*<b>one* two</b>",
+        ] {
+            let md = Markdown::new(source).html(true);
+            let full = md.render(36);
+            for word in ["one", "two"] {
+                let segment = full.iter().find(|s| s.text.contains(word)).unwrap();
+                assert!(
+                    segment
+                        .style
+                        .as_ref()
+                        .is_none_or(|style| !style.attributes.contains(Attributes::BOLD)),
+                    "{source:?} {word:?}"
+                );
+            }
+        }
+        let md = Markdown::new("visible<script>secret\n\nnext").html(true);
+        let text: String = md.render(0).iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(text, "visible\n\nnext");
+    }
+
+    #[test]
+    fn html_breaks_reflow_inside_gutters_and_table_cells_with_bounded_height() {
+        use crate::renderables::{Renderable, truncate_rendered_height};
+
+        let console = Console::builder().width(20).build();
+        let md = Markdown::new(
+            "> - [one<br>two](link)\n\n| Name | N |\n| --- | --- |\n| 界<br/>next | x |",
+        )
+        .html(true);
+        let full = Renderable::render(&md, &console, &console.options());
+        let text: String = full.iter().map(|s| s.text.as_ref()).collect();
+        let rows: Vec<_> = text.lines().map(str::trim_end).collect();
+        assert_eq!(&rows[..2], ["│   • one", "│     two"]);
+        assert!(rows.contains(&"│ 界   │ x │"), "{text:?}");
+        assert!(rows.contains(&"│ next │   │"), "{text:?}");
+        for height in 1..=rows.len() {
+            let bounded =
+                Renderable::render(&md, &console, &console.options().update_height(height));
+            assert_eq!(bounded, truncate_rendered_height(full.clone(), height));
+        }
     }
 
     #[test]

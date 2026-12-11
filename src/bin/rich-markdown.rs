@@ -23,6 +23,7 @@ Render a UTF-8 Markdown file. Use - to read from standard input.
   -j, --justify                Fully justify paragraphs
   -y, --hyperlinks             Use terminal hyperlinks instead of printing URLs
       --autolinks              Recognize bare web and email addresses in prose
+      --html                   Show text and simple formatting from embedded HTML
   -c, --force-color            Enable terminal styling when output is redirected
   -p, --page                   Open the document in the terminal pager
   -t, --code-theme NAME        Select a fenced-code theme (requires syntax)
@@ -44,6 +45,7 @@ struct Options {
     justify: bool,
     hyperlinks: bool,
     autolinks: bool,
+    html: bool,
     force_color: bool,
     page: bool,
     code_theme: Option<String>,
@@ -100,6 +102,7 @@ impl Options {
                 "-j" | "--justify" if attached.is_none() => options.justify = true,
                 "-y" | "--hyperlinks" if attached.is_none() => options.hyperlinks = true,
                 "--autolinks" if attached.is_none() => options.autolinks = true,
+                "--html" if attached.is_none() => options.html = true,
                 "-c" | "--force-color" if attached.is_none() => options.force_color = true,
                 "-p" | "--page" if attached.is_none() => options.page = true,
                 _ => return Err(format!("unrecognized option {flag}")),
@@ -150,7 +153,8 @@ impl Options {
         };
         let mut document = Markdown::new(source)
             .hyperlinks(self.hyperlinks)
-            .autolinks(self.autolinks);
+            .autolinks(self.autolinks)
+            .html(self.html);
         if self.justify {
             document = document.justify(JustifyMethod::Full);
         }
