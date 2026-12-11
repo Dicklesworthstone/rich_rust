@@ -211,6 +211,15 @@ widths, hidden/printed URLs, images, code/tab feature modes, nested containers,
 zero/extreme settings and styled/link-preserving reflow. This is a Rust
 composition addition; the existing Python fixture corpus is unchanged.
 
+`Markdown::autolinks(true)` and the viewer's `--autolinks` flag add opt-in
+GFM-style bare HTTP(S), `www.` and ASCII email recognition over parsed text.
+Existing links, image labels, code and HTML nodes are preserved. Escapes/entities
+have already been decoded, so this is a Rust extension rather than a claim of
+full GFM inline-parser parity. Shared cached events drive both measurement and
+rendering. Regressions cover punctuation, invalid domains, adversarial repeated
+prefixes, default/toggled behavior, exact explicit-link equivalence through
+reflow, scoped styles, exports, and CLI printed/terminal link modes.
+
 Intrinsic Markdown table measurement retains per-column bounds and one active
 cell while scanning all rows. Shared native Table geometry preserves decoration
 and width constraints. Regressions compare exact native measurements and check

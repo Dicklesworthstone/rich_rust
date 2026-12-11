@@ -137,7 +137,7 @@ use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::{Style, StyleStack};
 use crate::text::{JustifyMethod, Text};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag,
@@ -200,6 +200,8 @@ pub struct Markdown {
     list_indent: usize,
     /// Whether to emit OSC8 hyperlinks for links and images.
     hyperlinks: bool,
+    /// Whether to recognize bare web addresses and email in parsed text.
+    autolinks: bool,
     /// Justification for paragraphs and prose inside lists and blockquotes.
     justify: JustifyMethod,
 }
@@ -213,6 +215,14 @@ struct MarkdownDocument {
     footnotes: BTreeMap<String, usize>,
     /// Immediate item counts in list-opening order, shared across reflows.
     list_lengths: Vec<u64>,
+    /// Optional normalized events share unchanged nodes with the original parse.
+    autolink_events: OnceLock<Vec<AutolinkEvent>>,
+}
+
+#[derive(Debug)]
+enum AutolinkEvent {
+    Original(usize),
+    Generated(Event<'static>),
 }
 
 impl MarkdownDocument {
@@ -287,8 +297,330 @@ impl MarkdownDocument {
             events,
             footnotes,
             list_lengths,
+            autolink_events: OnceLock::new(),
         }
     }
+
+    fn events(&self, autolinks: bool) -> impl Iterator<Item = &Event<'static>> {
+        self.events
+            .iter()
+            .take(if autolinks { 0 } else { self.events.len() })
+            .chain(
+                self.autolink_events
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .take(if autolinks { usize::MAX } else { 0 })
+                    .map(|event| match event {
+                        AutolinkEvent::Original(index) => &self.events[*index],
+                        AutolinkEvent::Generated(event) => event,
+                    }),
+            )
+    }
+}
+
+/// Linkify text nodes after Markdown has resolved links, code and emphasis.
+/// Preserve those structures rather than reparsing their rendered text, and
+/// share large excluded nodes (especially fenced source) with the original.
+fn autolink_events(events: &[Event<'static>]) -> Vec<AutolinkEvent> {
+    let mut linked = Vec::new();
+    let mut input = events.iter().enumerate().peekable();
+    let mut excluded = 0usize;
+    let mut previous = None;
+    while let Some((index, event)) = input.next() {
+        if let Event::Text(text) = event
+            && excluded == 0
+        {
+            // Escapes and entities may split ordinary text into adjacent nodes.
+            // Scan them together so a parser boundary cannot manufacture a URL
+            // boundary or cut a destination in half.
+            let mut text = std::borrow::Cow::Borrowed(text.as_ref());
+            let mut last = index;
+            while let Some((next, Event::Text(part))) = input.peek() {
+                last = *next;
+                text.to_mut().push_str(part);
+                input.next();
+            }
+            let start = linked.len();
+            append_autolink_text(&text, previous, &mut linked);
+            if linked.len() == start {
+                linked.extend((index..=last).map(AutolinkEvent::Original));
+            }
+            previous = text.chars().next_back().or(previous);
+            continue;
+        }
+        match event {
+            Event::Start(
+                Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock,
+            ) => {
+                excluded += 1;
+            }
+            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock | TagEnd::HtmlBlock) => {
+                excluded = excluded.saturating_sub(1);
+                previous = Some(']');
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                previous = Some('*');
+            }
+            Event::Text(text) | Event::Code(text) | Event::InlineHtml(text) | Event::Html(text) => {
+                previous = text.chars().next_back();
+                if matches!(
+                    event,
+                    Event::Code(_) | Event::InlineHtml(_) | Event::Html(_)
+                ) {
+                    previous = Some(']');
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => previous = Some('\n'),
+            _ => previous = None,
+        }
+        linked.push(AutolinkEvent::Original(index));
+    }
+    linked
+}
+
+/// Append generated events only when the run contains at least one link.
+fn append_autolink_text(text: &str, mut previous: Option<char>, output: &mut Vec<AutolinkEvent>) {
+    let mut offset = 0;
+    let mut plain_start = 0;
+    let mut domain = None;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let c = rest.chars().next().expect("nonempty text suffix");
+        let web_boundary = previous.is_none_or(|c| c.is_whitespace() || "*_~(".contains(c));
+        let web = web_boundary
+            .then(|| web_autolink(text, offset, &mut domain))
+            .flatten();
+        let email = || {
+            previous
+                .is_none_or(|c| !email_local_character(c) && c != '@')
+                .then(|| email_autolink(rest))
+                .flatten()
+                .map(|len| (len, LinkType::Email, "mailto:"))
+        };
+        if let Some((len, link_type, prefix)) = web.or_else(email) {
+            if plain_start < offset {
+                output.push(AutolinkEvent::Generated(Event::Text(
+                    text[plain_start..offset].to_owned().into(),
+                )));
+            }
+            let label = &rest[..len];
+            let destination = format!("{prefix}{label}");
+            let destination = encode_link_destination(&destination, false).unwrap_or(destination);
+            output.push(AutolinkEvent::Generated(Event::Start(Tag::Link {
+                link_type,
+                dest_url: destination.into(),
+                title: "".into(),
+                id: "".into(),
+            })));
+            output.push(AutolinkEvent::Generated(Event::Text(
+                label.to_owned().into(),
+            )));
+            output.push(AutolinkEvent::Generated(Event::End(TagEnd::Link)));
+            offset += len;
+            plain_start = offset;
+            previous = label.chars().next_back();
+        } else {
+            previous = Some(c);
+            offset += c.len_utf8();
+        }
+    }
+    if plain_start != 0 && plain_start < text.len() {
+        output.push(AutolinkEvent::Generated(Event::Text(
+            text[plain_start..].to_owned().into(),
+        )));
+    }
+}
+
+fn domain_character(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+fn email_local_character(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')
+}
+
+fn valid_email_domain(domain: &str) -> bool {
+    let mut labels = domain.rsplit('.');
+    if labels.next().is_none_or(str::is_empty) {
+        return false;
+    }
+    if labels.next().is_none_or(str::is_empty) {
+        return false;
+    }
+    labels.all(|label| !label.is_empty())
+}
+
+/// A failed URL may contain another allowed prefix in the same domain run.
+/// Cache its rightmost separators so validating each such suffix is constant
+/// time instead of rescanning inputs such as `_www.` repeated many times.
+#[derive(Clone, Copy)]
+struct AutolinkDomain {
+    start: usize,
+    end: usize,
+    content_end: usize,
+    last_dot: Option<usize>,
+    previous_dot: Option<usize>,
+    last_empty: Option<usize>,
+    last_underscore: Option<usize>,
+    trailing_valid: bool,
+}
+
+impl AutolinkDomain {
+    fn scan(text: &str, start: usize) -> Self {
+        let end = start
+            + text[start..]
+                .char_indices()
+                .find_map(|(index, c)| (!domain_character(c)).then_some(index))
+                .unwrap_or(text.len() - start);
+        let content_end = start + text[start..end].trim_end_matches(['.', '_']).len();
+        let mut domain = Self {
+            start,
+            end,
+            content_end,
+            last_dot: None,
+            previous_dot: None,
+            last_empty: None,
+            last_underscore: None,
+            // A terminal '_' is punctuation only if no real path follows it.
+            // Check this once per shared run, before any path-wide scan.
+            trailing_valid: !text[content_end..end].contains('_')
+                || autolink_punctuation_suffix(&text[end..]),
+        };
+        for (offset, byte) in text.as_bytes()[start..content_end].iter().enumerate() {
+            let index = start + offset;
+            match byte {
+                b'.' => {
+                    if domain.last_dot == index.checked_sub(1) {
+                        domain.last_empty = Some(index);
+                    }
+                    domain.previous_dot = domain.last_dot;
+                    domain.last_dot = Some(index);
+                }
+                b'_' => domain.last_underscore = Some(index),
+                _ => {}
+            }
+        }
+        domain
+    }
+
+    fn valid_from(self, text: &str, start: usize) -> bool {
+        self.trailing_valid
+            && start < self.content_end
+            && text.as_bytes()[start] != b'.'
+            && self.last_dot.is_some_and(|dot| dot > start)
+            && self.last_empty.is_none_or(|empty| empty <= start)
+            && self.last_underscore.is_none_or(|underscore| {
+                underscore < start.max(self.previous_dot.map_or(self.start, |dot| dot + 1))
+            })
+    }
+}
+
+fn autolink_punctuation_suffix(mut suffix: &str) -> bool {
+    while let Some(c) = suffix.chars().next() {
+        if c.is_whitespace() || c.is_control() || c == '<' {
+            return true;
+        }
+        if "?!.,:*_~)".contains(c) {
+            suffix = &suffix[c.len_utf8()..];
+        } else if let Some(entity) = suffix.strip_prefix('&') {
+            let name_end = entity
+                .bytes()
+                .position(|byte| !byte.is_ascii_alphanumeric())
+                .unwrap_or(entity.len());
+            if name_end == 0 || entity.as_bytes().get(name_end) != Some(&b';') {
+                return false;
+            }
+            suffix = &entity[name_end + 1..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn web_autolink(
+    text: &str,
+    offset: usize,
+    cached_domain: &mut Option<AutolinkDomain>,
+) -> Option<(usize, LinkType, &'static str)> {
+    let rest = &text[offset..];
+    let (scheme_len, prefix) = if rest.starts_with("https://") {
+        (8, "")
+    } else if rest.starts_with("http://") {
+        (7, "")
+    } else if rest.starts_with("www.") {
+        (0, "http://")
+    } else {
+        return None;
+    };
+    let host_start = offset + scheme_len;
+    let domain = match *cached_domain {
+        Some(domain) if domain.start <= host_start && host_start < domain.end => domain,
+        _ => {
+            let domain = AutolinkDomain::scan(text, host_start);
+            *cached_domain = Some(domain);
+            domain
+        }
+    };
+    if !domain.valid_from(text, host_start) {
+        return None;
+    }
+    // Invalid domains never scan the path. A successful candidate consumes
+    // the complete path, so later candidates cannot repeatedly rescan it.
+    let end = rest
+        .char_indices()
+        .find_map(|(index, c)| (c.is_whitespace() || c.is_control() || c == '<').then_some(index))
+        .unwrap_or(rest.len());
+    let candidate = trim_autolink_path(&rest[..end]);
+    Some((candidate.len(), LinkType::Autolink, prefix))
+}
+
+fn trim_autolink_path(mut candidate: &str) -> &str {
+    let mut excess_closing = candidate
+        .bytes()
+        .filter(|&b| b == b')')
+        .count()
+        .saturating_sub(candidate.bytes().filter(|&b| b == b'(').count());
+    loop {
+        let shortened = candidate.trim_end_matches(['?', '!', '.', ',', ':', '*', '_', '~']);
+        if shortened.len() != candidate.len() {
+            candidate = shortened;
+        } else if excess_closing > 0 && candidate.ends_with(')') {
+            candidate = &candidate[..candidate.len() - 1];
+            excess_closing -= 1;
+        } else if let Some(entity) = candidate.strip_suffix(';')
+            && let Some((before, name)) = entity.rsplit_once('&')
+            && !name.is_empty()
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            candidate = before;
+        } else {
+            return candidate;
+        }
+    }
+}
+
+fn email_autolink(text: &str) -> Option<usize> {
+    let local_end = text
+        .char_indices()
+        .find_map(|(index, c)| (!email_local_character(c)).then_some(index))?;
+    if local_end == 0 || text.as_bytes()[local_end] != b'@' {
+        return None;
+    }
+    let domain = &text[local_end + 1..];
+    let end = domain
+        .char_indices()
+        .find_map(|(index, c)| {
+            (!(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))).then_some(index)
+        })
+        .unwrap_or(domain.len());
+    let domain = domain[..end].trim_end_matches('.');
+    if domain.ends_with(['-', '_']) || !valid_email_domain(domain) {
+        return None;
+    }
+    Some(local_end + 1 + domain.len())
 }
 
 /// Format Markdown destinations for OSC 8, printed suffixes and recorded exports.
@@ -357,6 +689,7 @@ impl Markdown {
             bullet_char: '•',
             list_indent: 2,
             hyperlinks: true,
+            autolinks: false,
             justify: JustifyMethod::Left,
         }
     }
@@ -567,6 +900,29 @@ impl Markdown {
         self
     }
 
+    /// Recognize bare HTTP(S) URLs, `www.` addresses, and email in parsed text.
+    ///
+    /// Disabled by default to preserve Python Rich's Markdown behavior. The
+    /// GFM-style domain, boundary and trailing-punctuation rules apply within
+    /// text runs; existing Markdown links, image descriptions, code and HTML nodes
+    /// are preserved. Emphasis and other parsed formatting keep their meaning.
+    /// Escapes and entities have already been decoded; this is not a separate
+    /// GFM inline parser. Email addresses use ASCII letters, digits, `.`, `-`,
+    /// `_` and `+` (the plus sign is permitted only before `@`).
+    /// Destinations use the same encoding, themes, measurement and `hyperlinks`
+    /// setting as explicit links. Normalized events are cached on the shared
+    /// document, so cloning, reflow and toggling this option do not reparse it.
+    #[must_use]
+    pub fn autolinks(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.document
+                .autolink_events
+                .get_or_init(|| autolink_events(&self.document.events));
+        }
+        self.autolinks = enabled;
+        self
+    }
+
     /// Set paragraph justification, including prose in lists and blockquotes.
     ///
     /// Full justification expands spaces only on nonfinal wrapped lines.
@@ -661,7 +1017,7 @@ impl Markdown {
             };
         }
 
-        for event in &self.document.events {
+        for event in self.document.events(self.autolinks) {
             let inline = !in_code_block
                 && heading_start.is_none()
                 && table.is_none()
@@ -1312,7 +1668,7 @@ impl RichMeasure for Markdown {
         let mut table_widths = Vec::new();
         let mut table_column = 0;
 
-        for event in &self.document.events {
+        for event in self.document.events(self.autolinks) {
             if !is_prose_event(event)
                 && !matches!(event, Event::HardBreak)
                 && code.is_none()
@@ -2769,6 +3125,268 @@ mod tests {
         assert!(output.iter().any(|s| s.text == "map"
             && s.style.as_ref().and_then(|style| style.link.as_deref())
                 == Some("%E5%9B%BE%201.png")));
+    }
+
+    #[test]
+    fn autolinks_follow_gfm_domains_and_suffix_rules() {
+        // GFM section 6.9, with independent labels and domains. Test emitted
+        // links, not just the matcher's internal offsets.
+        for (source, label, destination) in [
+            ("www.docs.test", "www.docs.test", "http://www.docs.test"),
+            ("www.docs.test_", "www.docs.test", "http://www.docs.test"),
+            (
+                "https://docs.test_?",
+                "https://docs.test",
+                "https://docs.test",
+            ),
+            (
+                "(https://docs.test_)&hl;",
+                "https://docs.test",
+                "https://docs.test",
+            ),
+            (
+                "Visit www.docs.test/manual.",
+                "www.docs.test/manual",
+                "http://www.docs.test/manual",
+            ),
+            (
+                "www.docs.test/a.b?!.,:*_~",
+                "www.docs.test/a.b",
+                "http://www.docs.test/a.b",
+            ),
+            (
+                "(https://docs.test/search?q=Rust+(language)))",
+                "https://docs.test/search?q=Rust+(language)",
+                "https://docs.test/search?q=Rust+(language)",
+            ),
+            (
+                "www.docs.test/search?q=(Rust))+more",
+                "www.docs.test/search?q=(Rust))+more",
+                "http://www.docs.test/search?q=(Rust))+more",
+            ),
+            (
+                "www.docs.test/search?q=Rust&hl;",
+                "www.docs.test/search?q=Rust",
+                "http://www.docs.test/search?q=Rust",
+            ),
+            (
+                "www.docs.test/search?q=Rust&hl=en",
+                "www.docs.test/search?q=Rust&hl=en",
+                "http://www.docs.test/search?q=Rust&hl=en",
+            ),
+            (
+                "www.docs.test/a<tail",
+                "www.docs.test/a",
+                "http://www.docs.test/a",
+            ),
+            (
+                "https://docs.test/界%2F%z",
+                "https://docs.test/界%2F%z",
+                "https://docs.test/%E7%95%8C%2F%25z",
+            ),
+            (
+                "https://sub_domain.docs.test/path",
+                "https://sub_domain.docs.test/path",
+                "https://sub_domain.docs.test/path",
+            ),
+            ("dev@team.test", "dev@team.test", "mailto:dev@team.test"),
+            (
+                "hello+team@mail.test.",
+                "hello+team@mail.test",
+                "mailto:hello+team@mail.test",
+            ),
+            (
+                "a.b-c_d@team.docs.",
+                "a.b-c_d@team.docs",
+                "mailto:a.b-c_d@team.docs",
+            ),
+        ] {
+            let md = Markdown::new(source).autolinks(true);
+            let output = md.render(0);
+            let links: Vec<_> = output
+                .iter()
+                .filter_map(|segment| {
+                    segment
+                        .style
+                        .as_ref()?
+                        .link
+                        .as_deref()
+                        .map(|target| (segment.text.as_ref(), target))
+                })
+                .collect();
+            assert_eq!(links, [(label, destination)], "{source}");
+        }
+
+        for source in [
+            "xhttps://docs.test",
+            "xwww.docs.test",
+            "https://localhost",
+            "http://docs..test/path",
+            "http://bad_host.test/path",
+            "http://docs.bad_host/path",
+            "www.docs.test_/path",
+            "www.docs.test_?query=yes",
+            "www.",
+            "name@localhost",
+            "hello@mail+other.test",
+            "a@docs.test-",
+            "a@docs.test_",
+            "a@docs..test",
+            "ftp://docs.test/path",
+        ] {
+            let md = Markdown::new(source).autolinks(true);
+            assert!(
+                md.render(0).iter().all(|segment| segment
+                    .style
+                    .as_ref()
+                    .is_none_or(|style| style.link.is_none())),
+                "unexpected link in {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn autolinks_preserve_parsed_links_images_code_and_original_source() {
+        let source = "[https://label.test](outer) ![www.photo.test](image.png) `www.code.test`\n\n~~~text\nhttps://fence.test\n~~~\n\n<span title=\"www.attribute.test\"></span>\n\nwww.visible.test";
+        let original = Markdown::new(source);
+        let linked = original.clone().autolinks(true);
+        assert_eq!(original.source(), source);
+        assert_eq!(linked.source(), source);
+        let output = linked.render(0);
+        let links: Vec<_> = output
+            .iter()
+            .filter_map(|segment| {
+                segment
+                    .style
+                    .as_ref()?
+                    .link
+                    .as_deref()
+                    .map(|target| (segment.text.as_ref(), target))
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("https://label.test", "outer"),
+                ("www.photo.test", "image.png"),
+                ("www.visible.test", "http://www.visible.test"),
+            ]
+        );
+        for width in [0, 8, 80] {
+            assert_eq!(
+                linked.clone().autolinks(false).render(width),
+                original.render(width),
+                "disabling must retain the original parse at width {width}"
+            );
+            assert_eq!(
+                linked.clone().autolinks(true).render(width),
+                linked.render(width),
+            );
+        }
+    }
+
+    #[test]
+    fn autolinks_merge_decoded_text_without_losing_boundaries() {
+        let md = Markdown::new(
+            "**www.docs.test/a\\*b**\nhttps://docs.test/?a=1&amp;b=2 dev+team@docs.test",
+        )
+        .autolinks(true);
+        let output = md.render(0);
+        let links: Vec<_> = output
+            .iter()
+            .filter_map(|segment| {
+                segment
+                    .style
+                    .as_ref()?
+                    .link
+                    .as_deref()
+                    .map(|target| (segment.text.as_ref(), target))
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("www.docs.test/a*b", "http://www.docs.test/a*b"),
+                ("https://docs.test/?a=1&b=2", "https://docs.test/?a=1&b=2"),
+                ("dev+team@docs.test", "mailto:dev+team@docs.test"),
+            ]
+        );
+        assert!(output.iter().any(|segment| {
+            segment.text == "www.docs.test/a*b"
+                && segment
+                    .style
+                    .as_ref()
+                    .unwrap()
+                    .attributes
+                    .contains(Attributes::BOLD)
+        }));
+        let invalid = Markdown::new("x&#104;ttps://docs.test").autolinks(true);
+        assert!(invalid.render(0).iter().all(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_none_or(|style| style.link.is_none())
+        }));
+    }
+
+    #[test]
+    fn failed_autolinks_keep_large_text_runs_literal_and_find_valid_suffixes() {
+        // Repeated invalid prefixes share one non-whitespace token. Rejecting
+        // them must not rescan the whole remaining path/domain at every prefix.
+        let source = format!("{} {}", "http://(".repeat(20_000), "_www.".repeat(20_000));
+        let md = Markdown::new(&source).autolinks(true);
+        let output = md.render(0);
+        let text: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+        assert_eq!(text, source);
+        assert!(output.iter().all(|segment| {
+            segment
+                .style
+                .as_ref()
+                .is_none_or(|style| style.link.is_none())
+        }));
+
+        let md = Markdown::new("www.bad_www.example").autolinks(true);
+        let output = md.render(0);
+        let linked: Vec<_> = output
+            .iter()
+            .filter(|segment| {
+                segment
+                    .style
+                    .as_ref()
+                    .and_then(|style| style.link.as_deref())
+                    == Some("http://www.example")
+            })
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(linked, ["www.example"]);
+    }
+
+    #[test]
+    fn autolinks_use_decoded_text_instead_of_reparsing_markdown_source() {
+        // This extension deliberately preserves pulldown-cmark's decisions:
+        // it operates on visible text, including already-decoded entities.
+        let md = Markdown::new("http&colon;//docs.test user&#64;docs.test www.docs.test/&copy;")
+            .autolinks(true);
+        let output = md.render(0);
+        let links: Vec<_> = output
+            .iter()
+            .filter_map(|segment| {
+                segment
+                    .style
+                    .as_ref()?
+                    .link
+                    .as_deref()
+                    .map(|target| (segment.text.as_ref(), target))
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("http://docs.test", "http://docs.test"),
+                ("user@docs.test", "mailto:user@docs.test"),
+                ("www.docs.test/©", "http://www.docs.test/%C2%A9"),
+            ]
+        );
     }
 
     #[test]

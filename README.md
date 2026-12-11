@@ -1594,6 +1594,23 @@ let md = Markdown::new("# Header\n\nParagraph with **bold**.");
 console.print_renderable(&md);
 ```
 
+Enable bare web and email links with `Markdown::autolinks(true)` or the viewer's
+`--autolinks` flag:
+
+```rust
+let md = Markdown::new("Visit www.example.com or email team@example.com.")
+    .autolinks(true);
+console.print_renderable(&md);
+```
+
+This opt-in extension recognizes HTTP(S), `www.` addresses and ASCII email
+addresses using GFM-style boundaries and trailing-punctuation rules. It works on
+parsed text, after Markdown escapes and entities have been decoded, and preserves
+existing links, images, code, and HTML nodes. Link styling, URL encoding, wrapping,
+measurement and `hyperlinks(false)` follow the existing explicit-link behavior.
+The original source stays available through `source()`, and clones share the
+cached link events. The default remains unchanged.
+
 Use `Markdown::justify(JustifyMethod::Full)` for justified paragraphs, or choose
 `Center` or `Right`. Prose inside lists and blockquotes honors the remaining width
 after its indentation. Headings, code blocks, and table cells retain their own

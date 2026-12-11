@@ -93,6 +93,15 @@ and retained styles/links after theme and width changes. These specify Rust
 natural-width composition without speculative rendering or changes to Python
 fixture expectations.
 
+Opt-in bare-autolink regressions in `src/renderables/markdown.rs`,
+`tests/e2e_markdown.rs` and `tests/markdown_cli.rs` cover GFM-style matching over
+decoded parsed text, excluded nodes, malformed domains, long repeated invalid
+prefixes, URL encoding, shared clones and toggling. Public composition cases
+compare exact segments and measurements against equivalent explicit links across
+widths, heights, themes and hyperlink modes. Process tests exercise the viewer's
+default, printed-URL and terminal-hyperlink behavior. This Rust extension keeps
+the original Python fixtures and default Markdown behavior unchanged.
+
 The borrowed-table cases in `tests/e2e_table.rs` exercise Rust lifetimes and
 composition: borrowed header/body/footer renderers, measurement without rendering,
 non-Clone values, live data across table clones, nested panels, scoped themes,

@@ -22,6 +22,7 @@ Render a UTF-8 Markdown file. Use - to read from standard input.
   -w, --width COLUMNS          Set the output width (1 to 65535)
   -j, --justify                Fully justify paragraphs
   -y, --hyperlinks             Use terminal hyperlinks instead of printing URLs
+      --autolinks              Recognize bare web and email addresses in prose
   -c, --force-color            Enable terminal styling when output is redirected
   -p, --page                   Open the document in the terminal pager
   -t, --code-theme NAME        Select a fenced-code theme (requires syntax)
@@ -42,6 +43,7 @@ struct Options {
     width: Option<usize>,
     justify: bool,
     hyperlinks: bool,
+    autolinks: bool,
     force_color: bool,
     page: bool,
     code_theme: Option<String>,
@@ -97,6 +99,7 @@ impl Options {
                 "-h" | "--help" if attached.is_none() => return Ok(Action::Print(HELP.into())),
                 "-j" | "--justify" if attached.is_none() => options.justify = true,
                 "-y" | "--hyperlinks" if attached.is_none() => options.hyperlinks = true,
+                "--autolinks" if attached.is_none() => options.autolinks = true,
                 "-c" | "--force-color" if attached.is_none() => options.force_color = true,
                 "-p" | "--page" if attached.is_none() => options.page = true,
                 _ => return Err(format!("unrecognized option {flag}")),
@@ -145,7 +148,9 @@ impl Options {
                 io::Error::new(error.kind(), format!("{}: {error}", self.path.display()))
             })?
         };
-        let mut document = Markdown::new(source).hyperlinks(self.hyperlinks);
+        let mut document = Markdown::new(source)
+            .hyperlinks(self.hyperlinks)
+            .autolinks(self.autolinks);
         if self.justify {
             document = document.justify(JustifyMethod::Full);
         }

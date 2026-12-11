@@ -3192,6 +3192,16 @@ labels and heading frame decisions aligned with rendering. Measured Panels,
 Align, Columns and Table cells can therefore allocate natural Markdown widths
 before rendering the document through the active Console.
 
+The Rust-only `Markdown::autolinks(true)` extension recognizes bare HTTP(S),
+`www.` and ASCII email addresses inside parsed text runs. It uses GFM-style
+domain, boundary and trailing-punctuation rules, after Markdown escapes and
+entities have been decoded. Existing link/image structures and code/HTML nodes
+are excluded. Generated destinations share the explicit-link encoder, styles,
+printed-URL mode and width/height behavior. Normalized events are initialized
+once on the shared document; toggling off reuses the original events and leaves
+`source()` intact. This option defaults to false and is exposed by the Markdown
+viewer as `--autolinks`; it does not replace the Markdown inline parser.
+
 Markdown's intrinsic table measurement accumulates one minimum/maximum pair per
 column and releases each measured cell. The native Table constraint and
 decoration calculation consumes these accumulated bounds, retaining the same

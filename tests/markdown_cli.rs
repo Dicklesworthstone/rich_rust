@@ -69,6 +69,35 @@ fn redirected_output_and_paging_preserve_link_modes() {
 }
 
 #[test]
+fn bare_autolinks_are_opt_in_and_follow_printed_or_terminal_link_modes() {
+    let input = b"www.docs.test dev@docs.test `www.code.test`";
+    let original = pipe(&["--width", "120", "-"], input);
+    assert!(original.status.success() && original.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(original.stdout).unwrap().trim_end(),
+        "www.docs.test dev@docs.test  www.code.test"
+    );
+
+    let plain = pipe(&["--width", "120", "--autolinks", "-"], input);
+    assert!(plain.status.success() && plain.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(plain.stdout).unwrap().trim_end(),
+        "www.docs.test (http://www.docs.test) dev@docs.test (mailto:dev@docs.test)  www.code.test"
+    );
+
+    let terminal = pipe(&["-w", "120", "--autolinks", "-c", "-y", "-"], input);
+    assert!(terminal.status.success() && terminal.stderr.is_empty());
+    let terminal = String::from_utf8(terminal.stdout).unwrap();
+    assert!(terminal.contains("\x1b]8;") && terminal.contains("http://www.docs.test"));
+    assert!(terminal.contains("mailto:dev@docs.test"));
+    assert!(!terminal.contains("(http://www.docs.test)"));
+    assert!(!terminal.contains("http://www.code.test"));
+
+    let invalid = viewer().args(["--autolinks=true", "-"]).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
 fn reports_help_usage_and_input_failures_to_the_correct_streams() {
     let help = viewer().arg("--help").output().unwrap();
     assert!(help.status.success() && help.stderr.is_empty());

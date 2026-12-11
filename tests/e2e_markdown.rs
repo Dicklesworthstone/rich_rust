@@ -3482,3 +3482,148 @@ fn alert_headings_and_bodies_reflow_at_every_visible_height() {
         }
     }
 }
+
+#[test]
+fn autolinked_markdown_matches_explicit_links_through_measurement_and_reflow() {
+    let source = "> **www.docs.test/界** and team+dev@docs.test\n\n| Resource |\n| --- |\n| https://docs.test/path |";
+    let explicit = "> **[www.docs.test/界](http://www.docs.test/界)** and [team+dev@docs.test](mailto:team+dev@docs.test)\n\n| Resource |\n| --- |\n| [https://docs.test/path](https://docs.test/path) |";
+    let console = Console::builder().width(80).height(100).build();
+    for hyperlinks in [true, false] {
+        let linked = Markdown::new(source).autolinks(true).hyperlinks(hyperlinks);
+        let reference = Markdown::new(explicit).hyperlinks(hyperlinks);
+        assert_eq!(
+            console.measure(&linked, None),
+            console.measure(&reference, None)
+        );
+        for width in [1, 4, 12, 24, 60] {
+            let options = console.options().update_width(width);
+            assert_eq!(
+                Renderable::render(&linked, &console, &options),
+                Renderable::render(&reference, &console, &options),
+                "width {width}, hyperlinks {hyperlinks}"
+            );
+            for height in [0, 1, 2, 5, 12] {
+                let options = options.update_height(height);
+                assert_eq!(
+                    Renderable::render(&linked, &console, &options),
+                    Renderable::render(&reference, &console, &options),
+                    "{width}x{height}, hyperlinks {hyperlinks}"
+                );
+            }
+            let linked_panel = Panel::default()
+                .expand(false)
+                .with_measurable(linked.clone());
+            let reference_panel = Panel::default()
+                .expand(false)
+                .with_measurable(reference.clone());
+            assert_eq!(
+                Renderable::render(&linked_panel, &console, &options),
+                Renderable::render(&reference_panel, &console, &options),
+                "measured panel at width {width}, hyperlinks {hyperlinks}"
+            );
+        }
+    }
+}
+
+#[test]
+fn autolinks_observe_scoped_styles_overrides_and_exports() {
+    use rich_rust::theme::Theme;
+
+    let console = Console::builder()
+        .width(16)
+        .force_terminal(true)
+        .color_system(ColorSystem::TrueColor)
+        .build();
+    let source = "**www.docs.test/界** after";
+    let md = Markdown::new(source).autolinks(true);
+    let original = Renderable::render(&md, &console, &console.options());
+    {
+        let theme = Theme::from_style_definitions(
+            [
+                ("markdown.paragraph", "on blue"),
+                ("markdown.strong", "italic"),
+                ("markdown.link_url", "underline green"),
+            ],
+            true,
+        )
+        .unwrap();
+        let _guard = console.use_theme(theme, true);
+        let output = Renderable::render(&md, &console, &console.options());
+        let mut label = String::new();
+        for segment in &output {
+            if let Some(style) = &segment.style
+                && style.link.as_deref() == Some("http://www.docs.test/%E7%95%8C")
+            {
+                label.push_str(&segment.text);
+                assert_eq!(style.color, Style::parse("green").unwrap().color);
+                assert_eq!(style.bgcolor, Style::parse("on blue").unwrap().bgcolor);
+                assert!(style.attributes.contains(Attributes::ITALIC));
+                assert!(style.attributes.contains(Attributes::UNDERLINE));
+            }
+        }
+        assert_eq!(label, "www.docs.test/界");
+        assert!(output.iter().any(|segment| {
+            segment.text.contains("after")
+                && segment
+                    .style
+                    .as_ref()
+                    .is_none_or(|style| style.link.is_none())
+        }));
+
+        let explicit = md.clone().link_style(Style::new().reverse());
+        let output = Renderable::render(&explicit, &console, &console.options());
+        assert!(output.iter().any(|segment| {
+            segment.style.as_ref().is_some_and(|style| {
+                style.link.is_some()
+                    && style.attributes.contains(Attributes::REVERSE)
+                    && !style.attributes.contains(Attributes::UNDERLINE)
+            })
+        }));
+        console.begin_capture();
+        console.print_renderable(&md);
+        let html = console.export_html(true);
+        assert!(html.contains("http://www.docs.test/%E7%95%8C"));
+    }
+    assert_eq!(
+        Renderable::render(&md, &console, &console.options()),
+        original
+    );
+    assert_eq!(md.source(), source);
+}
+
+#[test]
+fn bare_links_are_opt_in_and_printed_destinations_affect_natural_width() {
+    let console = Console::builder().width(100).build();
+    let source = "www.docs.test";
+    let original = Markdown::new(source);
+    assert!(original.render(0).iter().all(|segment| {
+        segment
+            .style
+            .as_ref()
+            .is_none_or(|style| style.link.is_none())
+    }));
+    let linked = original.clone().autolinks(true);
+    assert_eq!(
+        console.measure(&linked, None),
+        Measurement::exact(source.len())
+    );
+    let printed = linked.clone().hyperlinks(false);
+    let output = printed.render(0);
+    let text: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+    assert_eq!(text, "www.docs.test (http://www.docs.test)");
+    assert!(output.iter().all(|segment| {
+        segment
+            .style
+            .as_ref()
+            .is_none_or(|style| style.link.is_none())
+    }));
+    assert_eq!(
+        console.measure(&printed, None),
+        Measurement::new("(http://www.docs.test)".len(), text.len())
+    );
+    assert_eq!(
+        linked.autolinks(false).render(0),
+        original.render(0),
+        "disabling the extension must keep the original parse"
+    );
+}
