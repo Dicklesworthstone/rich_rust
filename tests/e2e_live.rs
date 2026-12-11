@@ -1819,7 +1819,11 @@ fn nested_live_start_and_stop_update_the_visible_frame_without_another_tick() {
     root.start(true).unwrap();
     let before = buffer.contents();
     child.start(false).unwrap();
-    assert_eq!(buffer.contents(), before, "deferred starts must stay deferred");
+    assert_eq!(
+        buffer.contents(),
+        before,
+        "deferred starts must stay deferred"
+    );
     child.stop().unwrap();
     child.start(true).unwrap();
     assert_rows(&["preceding log", "ROOT", "CHILD first", "CHILD second"]);
@@ -1840,8 +1844,8 @@ fn nested_live_initial_redraw_failure_rolls_back_only_the_child_and_can_retry() 
     let console = writer.console();
     let root = Live::with_options(console.clone(), lifecycle_options())
         .renderable(Text::new("surviving root"));
-    let child = Live::with_options(console, lifecycle_options())
-        .renderable(Text::new("retryable child"));
+    let child =
+        Live::with_options(console, lifecycle_options()).renderable(Text::new("retryable child"));
     root.start(true).unwrap();
     writer.buffer.clear();
     writer.fail_write.store(true, Ordering::SeqCst);
@@ -1996,7 +2000,10 @@ fn final_live_renderer_can_start_a_replacement_sharing_its_application_lock() {
         let replacement =
             Live::with_options(console.clone(), lifecycle_options()).get_renderable(move || {
                 let state = replacement_state.lock().unwrap();
-                assert!(!*state, "replacement renderer entered before the old one returned");
+                assert!(
+                    !*state,
+                    "replacement renderer entered before the old one returned"
+                );
                 Box::new(Text::new("replacement frame"))
             });
         let callback_replacement = replacement.clone();
@@ -2038,11 +2045,12 @@ fn live_render_callback_can_refresh_an_independent_console_immediately() {
             .renderable(Text::new("independent frame"));
         let callback_second = second.clone();
         let callback_buffer = second_buffer.clone();
-        let first = Live::with_options(first_console, lifecycle_options()).get_renderable(move || {
-            callback_second.start(true).unwrap();
-            assert!(callback_buffer.contents().contains("independent frame"));
-            Box::new(Text::new("first frame"))
-        });
+        let first =
+            Live::with_options(first_console, lifecycle_options()).get_renderable(move || {
+                callback_second.start(true).unwrap();
+                assert!(callback_buffer.contents().contains("independent frame"));
+                Box::new(Text::new("first frame"))
+            });
 
         first.start(true).unwrap();
         assert!(first_buffer.contents().contains("first frame"));
@@ -4881,6 +4889,236 @@ fn nested_live_refresh_stops_dispatching_factories_after_viewport_overflow() {
         );
         child.stop().unwrap();
         root.stop().unwrap();
+    }
+}
+
+// Retain the original child-rendering input as an independent transcript
+// reference while Live applies its ordinary cursor and overflow handling.
+struct UnboundedLiveContent<R>(R);
+
+impl<R: rich_rust::renderables::Renderable> rich_rust::renderables::Renderable
+    for UnboundedLiveContent<R>
+{
+    fn render(&self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'_>> {
+        let mut options = options.clone();
+        options.height_limit = None;
+        self.0.render(console, &options)
+    }
+}
+
+#[test]
+fn live_prefix_budget_bounds_group_callbacks_and_preserves_resizes_and_final_output() {
+    use rich_rust::live::VerticalOverflowMethod::{Crop, Ellipsis, Visible};
+    use rich_rust::renderables::{Group, Renderable};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ROWS: usize = 32;
+
+    struct CountedRow {
+        index: usize,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Renderable for CountedRow {
+        fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            vec![Segment::styled(
+                format!("row {} 界", self.index),
+                Style::parse("bold cyan")
+                    .unwrap()
+                    .link("https://example.com/row"),
+            )]
+        }
+    }
+
+    let content = |calls: &Arc<AtomicUsize>| {
+        (0..ROWS).fold(Group::new(), |group, index| {
+            group.push(CountedRow {
+                index,
+                calls: Arc::clone(calls),
+            })
+        })
+    };
+    let make_console = |buffer: &SharedBuffer| {
+        Console::builder()
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .width(12)
+            .height(2)
+            .file(Box::new(buffer.clone()))
+            .build()
+            .shared()
+    };
+
+    for mode in [Crop, Ellipsis, Visible] {
+        let output = SharedBuffer::new();
+        let reference = SharedBuffer::new();
+        let console = make_console(&output);
+        let reference_console = make_console(&reference);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reference_calls = Arc::new(AtomicUsize::new(0));
+        let options = LiveOptions {
+            vertical_overflow: mode,
+            ..lifecycle_options()
+        };
+        let live = Live::with_options(console.clone(), options.clone()).renderable(content(&calls));
+        let unbounded = Live::with_options(reference_console.clone(), options)
+            .renderable(UnboundedLiveContent(content(&reference_calls)));
+        live.start(false).unwrap();
+        unbounded.start(false).unwrap();
+
+        for height in [2usize, 4, 0, ROWS, 3] {
+            console.set_height(Some(height));
+            reference_console.set_height(Some(height));
+            output.clear();
+            reference.clear();
+            calls.store(0, Ordering::Relaxed);
+            reference_calls.store(0, Ordering::Relaxed);
+            live.refresh().unwrap();
+            unbounded.refresh().unwrap();
+            assert_eq!(
+                output.contents(),
+                reference.contents(),
+                "{mode:?}, height {height}"
+            );
+            let expected = if mode == Visible {
+                ROWS
+            } else if height == 0 {
+                0
+            } else {
+                (height + 1).min(ROWS)
+            };
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                expected,
+                "{mode:?}, height {height}"
+            );
+            assert_eq!(
+                reference_calls.load(Ordering::Relaxed),
+                if height == 0 && mode != Visible {
+                    0
+                } else {
+                    ROWS
+                }
+            );
+        }
+
+        output.clear();
+        reference.clear();
+        calls.store(0, Ordering::Relaxed);
+        live.stop().unwrap();
+        unbounded.stop().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), ROWS);
+        assert_eq!(output.contents(), reference.contents(), "final {mode:?}");
+        assert!(output.contents().contains("row 31 界"));
+    }
+}
+
+#[test]
+fn live_prefix_budget_preserves_nested_terminators_controls_and_container_geometry() {
+    use rich_rust::live::VerticalOverflowMethod::{Crop, Ellipsis, Visible};
+    use rich_rust::renderables::{Group, Layout, Panel, Renderable};
+
+    struct Raw(&'static str);
+    impl Renderable for Raw {
+        fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+            vec![
+                Segment::styled(
+                    self.0,
+                    Style::new().italic().link("https://example.com/content"),
+                ),
+                Segment::control(vec![ControlCode::new(ControlType::Bell)]),
+            ]
+        }
+    }
+
+    fn body(case: usize) -> Box<dyn Renderable + Send + Sync> {
+        match case {
+            0 => Box::new(
+                Group::new()
+                    .push(Raw("one"))
+                    .push(Raw(""))
+                    .push(Raw("\n"))
+                    .push(Raw("three\n\n"))
+                    .push(Raw("tail")),
+            ),
+            1 => Box::new(Group::new()),
+            2 => Box::new(Group::new().push(Raw("")).push(Raw(""))),
+            3 => Box::new(Panel::default().height(8).with_renderable(Text::styled(
+                "alpha\nbeta\n\ngamma\ndelta\nomega",
+                Style::new().bold().link("https://example.com/panel"),
+            ))),
+            4 => {
+                let mut layout = Layout::new();
+                layout.split_column(vec![
+                    Layout::from_renderable(Raw("header\nsecond")).size(2),
+                    Layout::from_renderable(Raw("body\n\ntail")).ratio(1),
+                ]);
+                Box::new(layout)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let make_console = |output: &SharedBuffer| {
+        Console::builder()
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .width(14)
+            .height(1)
+            .file(Box::new(output.clone()))
+            .build()
+            .shared()
+    };
+    let output = SharedBuffer::new();
+    let reference = SharedBuffer::new();
+    let console = make_console(&output);
+    let reference_console = make_console(&reference);
+    let frame =
+        |console: &Arc<Console>, output: &SharedBuffer, prefix, case, mode, height, unbounded| {
+            output.clear();
+            console.set_height(Some(height));
+            let options = LiveOptions {
+                vertical_overflow: mode,
+                ..lifecycle_options()
+            };
+            let parent =
+                Live::with_options(Arc::clone(console), options.clone()).renderable(Raw(prefix));
+            let content: Box<dyn Renderable + Send + Sync> = if unbounded {
+                Box::new(UnboundedLiveContent(body(case)))
+            } else {
+                body(case)
+            };
+            let child = Live::with_options(Arc::clone(console), options).renderable(content);
+            parent.start(false).unwrap();
+            child.start(false).unwrap();
+            output.clear();
+            parent.refresh().unwrap();
+            let rendered = output.contents();
+            child.stop().unwrap();
+            parent.stop().unwrap();
+            rendered
+        };
+
+    for mode in [Crop, Ellipsis, Visible] {
+        for prefix in ["", "lead", "lead\n", "lead\n\n"] {
+            for case in 0..5 {
+                for height in [1, 2, 4, 8] {
+                    assert_eq!(
+                        frame(&console, &output, prefix, case, mode, height, false),
+                        frame(
+                            &reference_console,
+                            &reference,
+                            prefix,
+                            case,
+                            mode,
+                            height,
+                            true
+                        ),
+                        "{mode:?}, prefix {prefix:?}, case {case}, height {height}"
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -943,7 +943,17 @@ impl LiveInner {
             return output;
         }
         for live in lives {
-            let segments = live.current_renderable(console, options);
+            // Bound the child's work before it builds its segments. The extra
+            // row distinguishes an exact fit (including a final terminator)
+            // from overflow, without changing a Layout or Panel's allocation.
+            let child_options = remaining.map(|rows| {
+                let budget = rows
+                    .saturating_sub(usize::from(needs_separator))
+                    .saturating_add(1);
+                options.update_height_limit(budget.min(options.render_height()))
+            });
+            let segments =
+                live.current_renderable(console, child_options.as_ref().unwrap_or(options));
             // Like Group, join only unterminated visible children. A control
             // may follow the final newline, or occupy a whole child on its own.
             if let Some(last) = segments
@@ -3820,13 +3830,14 @@ mod tests {
             ..LiveOptions::default()
         };
         let panic_once = AtomicBool::new(true);
-        let child = Live::with_options(console.clone(), options.clone()).get_renderable(move || {
-            assert!(
-                !panic_once.swap(false, Ordering::SeqCst),
-                "replacement renderer failed"
-            );
-            Box::new(Text::new("surviving replacement"))
-        });
+        let child =
+            Live::with_options(console.clone(), options.clone()).get_renderable(move || {
+                assert!(
+                    !panic_once.swap(false, Ordering::SeqCst),
+                    "replacement renderer failed"
+                );
+                Box::new(Text::new("surviving replacement"))
+            });
         let replacement = child.clone();
         let root = Live::with_options(console, options).get_renderable(move || {
             replacement.start(true).unwrap();
@@ -3988,7 +3999,10 @@ mod tests {
         root.start(true).unwrap();
         root.update(Text::new("first\nsecond\nthird"), false);
         fail.store(true, Ordering::SeqCst);
-        assert_eq!(root.refresh().unwrap_err().to_string(), "frame flush failed");
+        assert_eq!(
+            root.refresh().unwrap_err().to_string(),
+            "frame flush failed"
+        );
         root.update(Text::new("final row"), false);
         root.refresh().unwrap();
 
