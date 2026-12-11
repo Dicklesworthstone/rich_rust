@@ -22,6 +22,16 @@ reference cases use [Python Rich 13.9.4, commit `43d3b047`](https://github.com/T
   count for side-by-side placement; `equal_width(true).expand(true)` spacing
   retains the established Rust behavior.
 
+The ReprHighlighter regressions in `src/highlighter.rs` specify literal delimiter
+ranges, Unicode string boundaries, and themed Console/Pretty/RichLogger output.
+JsonHighlighter cases specify complete-string tokenization, escaped key endings,
+JSON whitespace, decimal/exponent tokens, Unicode character spans, inherited
+styles and hyperlinks, and public Console/RichLogger integration. The JSON
+highlighter accepts raw fragments and is available without optional features;
+it does not validate or reformat input. These cases supplement the existing
+`text/highlighter_repr` and parsed-JSON fixtures without replacing them or
+claiming complete upstream highlighter parity.
+
 Text overflow cases in `src/text.rs` and `tests/e2e_text.rs` check wrapping
 around oversized words, trailing whitespace, styled continuations and explicit
 no-wrap printing. The ellipsis uses this crate's existing three-dot spelling.
@@ -302,6 +312,16 @@ of both lifecycle locks before joining a reentrant pump. They do not establish
 real-PTY or cross-Console process-global redirection behavior.
 Two further coordinated unit cases verify retained-driver refresh after an
 obsolete startup fails and prevent worker publication during final retirement.
+
+Nested lifecycle regressions in `tests/e2e_live.rs` check immediate start/stop
+visibility and generation-specific rollback. Bounded callback cases hold real
+application mutexes while starting or stopping displays, including replacement
+creation and independent Consoles. Inline Live cases cover worker retention
+after a replacement-render panic, zero-byte write failures, pre-write hook
+panics, and post-write flush failures. Fake-terminal assertions check prior log
+lines and erased rows as well as the newest text. These specify Rust lifecycle
+and I/O behavior; they do not add Python fixtures or claim arbitrary cross-thread
+callback deadlock prevention.
 
 The `test_live_pipe_*` regressions in `tests/e2e_live.rs` check silent refreshes,
 the latest final snapshot, source line endings, styled recording, nested handle

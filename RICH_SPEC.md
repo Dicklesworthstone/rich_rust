@@ -1029,6 +1029,17 @@ regressions in `tests/e2e_text.rs` exercise these contracts.
 
 > Source: `rich/console.py` (2680 lines)
 
+Rust highlighters add style spans to an existing `Text` using character offsets;
+they preserve its source text and unrelated styles and hyperlinks. The default
+`ReprHighlighter` recognizes literal square brackets, braces and parentheses,
+and quoted-string starts exclude preceding Unicode word characters and
+backslashes. `JsonHighlighter`, available without optional features, consumes
+strings as whole tokens, applies `json.key` over strings followed by JSON
+whitespace and a colon, and recognizes braces, booleans, null, and JSON decimal
+and exponent numbers. It highlights raw snippets without parsing or validating
+them. Console and RichLogger can select it independently; theme lookup occurs
+through the active Console on each highlighting call.
+
 ### 7.1 ConsoleDimensions
 
 Rust exposes runtime width and height overrides through `Console::set_width`,
@@ -3597,6 +3608,24 @@ is nontransient, preserving source newlines and bypassing viewport-height
 clipping. Transient sessions produce no final snapshot. Final writes and flushes
 remain fallible for both Live and Progress, with registration cleanup completed
 before the error is returned and no automatic replay of attempted output.
+
+Nested `start(true)` refreshes the shared frame immediately; a failed initial
+refresh rolls back only that registration's lifecycle generation. Nested and
+out-of-order stops redraw survivors even without an automatic refresh worker,
+and output failure does not resurrect a stopped registration. Same-thread
+refresh requests made during Live preparation on the same Console join the
+outer frame. Registration changes invalidate that preparation, so the outer
+operation retries after callbacks release their application locks. Independent
+Consoles and threads retain their own preparation scopes. Final self-stop skips
+recursive final rendering; a final callback's replacement is rendered after the
+callback returns, with its surviving worker reconciled before that redraw.
+
+The installed Live hook checkpoints the prior physical frame geometry under
+the Console writer lock. An attempt that writes zero bytes, including a later
+hook panic before encoding, restores that checkpoint before releasing the lock.
+Accepted bytes, writer panics with unknown output, and flush failures retain the
+attempted geometry. Exact recovery from partially delivered ANSI sequences is
+not guaranteed. Application callbacks and writers can still block across threads.
 
 ### 16.1 Data Structures
 

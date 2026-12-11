@@ -1011,6 +1011,21 @@ displays may stop in any order. The first display retains responsibility for
 cursor, screen, redirection, and refresh settings until the last nested display
 stops, even if the first display's content has already been removed.
 
+`start(true)` draws a nested display immediately, including when automatic
+refresh is disabled. Stopping a nested display redraws the surviving displays
+to erase its rows. If the initial nested redraw fails, only that new registration
+is rolled back; a failed stop redraw still leaves the stopped registration removed.
+Refresh requests made inside a Live renderer join its enclosing render operation,
+which reports delivery errors after callbacks have released their application
+locks. Stopping the last display from its own renderer cleans up the last written
+frame without calling that renderer again.
+
+If a redraw fails before the writer accepts any bytes, the next redraw retains
+the previous frame's cursor geometry. This prevents a rejected larger frame from
+causing later cursor movement to erase earlier log lines. Bytes already accepted
+by a writer, including a frame whose final flush fails, retain the attempted
+frame's geometry.
+
 Live render factories run outside the console writer lock. A factory can stop
 its display without deadlocking ordinary printing; a frame prepared for an
 obsolete registration is discarded before output. Final rendering and terminal
@@ -1283,6 +1298,28 @@ true default, and `[y/N]` for a false default. The uppercase choice is selected 
 Enter. These hints remain visible on retries while markup in the prompt label
 continues to work; `.markup(false)` also preserves the label literally.
 
+### Highlighting Raw JSON
+
+`JsonHighlighter` adds JSON token styles to existing text, including log messages
+and incomplete snippets. It preserves source spacing and escape sequences and
+does not parse, validate, or reformat the document. It is available with default
+features; the optional `json` feature is needed for the separate `Json` renderer.
+
+```rust
+use rich_rust::prelude::*;
+
+let console = Console::builder()
+    .markup(false)
+    .emoji(false)
+    .highlighter(JsonHighlighter::new())
+    .build();
+console.print(r#"{"ready":true,"count":12,"message":"[literal]"}"#);
+```
+
+Token colors come from the active `json.*` theme styles. Keys receive `json.key`
+over their string style, and existing unrelated styles and hyperlinks survive.
+Use `Highlighter::highlight` on a `Text` to reuse the result in other renderables.
+
 ### Logging
 
 ```rust
@@ -1313,6 +1350,10 @@ Messages use `ReprHighlighter` by default. Configure `.highlighter(custom)` to
 supply a highlighter, or `.highlighter(rich_rust::highlighter::NullHighlighter)`
 to disable representation highlighting. Keyword highlighting remains controlled
 separately by `.keywords(...)`.
+
+For raw JSON messages, `.highlighter(JsonHighlighter::new())` uses the same
+token styles without requiring the optional JSON renderer or changing the
+message's source text.
 
 The standard `log` API can attach structured fields directly:
 

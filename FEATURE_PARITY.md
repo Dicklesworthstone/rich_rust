@@ -37,6 +37,15 @@ Exact character-range regressions cover all six delimiters and 24 quoted-string
 cases; a public-output regression exercises Console, Pretty and RichLogger with
 distinct theme colors. These corrections preserve the existing Python fixtures.
 
+`JsonHighlighter` is a reusable public Highlighter for raw JSON log messages and
+fragments, available with default features. It preserves the source while adding
+active `json.*` theme spans, consumes escaped strings as whole tokens, overlays
+key styles after JSON whitespace, and recognizes decimal/exponent numbers,
+booleans, null and braces. Existing unrelated styles and hyperlinks survive.
+This lexical highlighter neither validates input nor enables the optional Json
+pretty-printer. Exact-span and Console/RichLogger regressions specify this Rust
+API; complete upstream built-in highlighter parity is not claimed.
+
 Runtime `Console::set_width`, `set_height`, and `set_size` update shared rendering
 dimensions without replacing the Console. Optional overrides retain zero and
 resume detection when cleared. Size/options reads use coherent pairs; callbacks
@@ -70,7 +79,7 @@ borrowed segments, print options, cycle-break results and Live ownership.
 | Color | Named/ANSI/8-bit/truecolor | Implemented | `src/color.rs` | Unit tests + property tests |
 | Color | Auto downgrade by terminal | Implemented | `src/color.rs`, `src/terminal.rs` | Regression tests |
 | Markup | Rich markup parsing | Implemented | `src/markup/mod.rs` | E2E + regression tests |
-| Console | Highlighters (`rich.highlighter`) | Implemented | `src/highlighter.rs`, `src/console.rs` | Unit tests cover `NullHighlighter`, `RegexHighlighter`, `ReprHighlighter`, and Console integration; Python fixture conformance includes `text/highlighter_repr`. |
+| Console | Highlighters (`rich.highlighter`) | Partial | `src/highlighter.rs`, `src/console.rs` | `NullHighlighter`, `RegexHighlighter`, `ReprHighlighter`, and `JsonHighlighter` support Console and logger integration with active themes. Exact-span regressions cover literal delimiters, Unicode string boundaries, escaped JSON strings/keys, token precedence, inherited styles and hyperlinks. Python fixture conformance includes `text/highlighter_repr`. ISO8601Highlighter is not yet implemented. |
 | Protocol | Protocol hooks (`rich.protocol` / `rich_cast`) | Implemented | `src/protocol.rs`, `src/console.rs`, `src/renderables/mod.rs` | Conformance fixtures: `protocol/rich_cast` (casts via `__rich__` to a string and highlights it), `protocol/measure` (uses `__rich_measure__` via `Console.measure`, output rendered through standard string pipeline). |
 | ANSI | ANSI decode (`rich.ansi` / `Text.from_ansi`) | Implemented | `src/ansi.rs`, `src/text.rs`, `src/live.rs` | Conformance fixtures: `text/from_ansi_basic`, `text/from_ansi_osc8_link`. The decoder recognizes Python splitlines boundaries and both BEL- and ST-terminated OSC commands. Inline tests cover Unicode recovery, unprinted terminal titles, style carry, and OSC 8 link boundaries. The line-buffered Live proxy keeps last-carriage-return overwrite behavior. |
 | Emoji | Emoji code replacement (`:smile:`) | Implemented | `src/emoji.rs`, `src/console.rs` | Unit tests + Python fixture conformance |

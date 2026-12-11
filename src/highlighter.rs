@@ -3,7 +3,7 @@
 //! In Python Rich, a "highlighter" post-processes a `Text` instance and adds style spans
 //! based on regex matches. This is used by `Console` when `highlight=True`.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::console::Console;
 use crate::style::Style;
@@ -221,6 +221,62 @@ impl Highlighter for ReprHighlighter {
     }
 }
 
+// Consume each complete string in the same expression as all other tokens, so
+// braces and keywords inside strings cannot acquire unrelated styles. The outer
+// string capture precedes the key capture: json.key overlays json.str rather
+// than losing the string style's explicit attribute resets.
+const JSON_HIGHLIGHTS: &[&str] = &[concat!(
+    r#"(?<![\\\w])(?P<str>(?P<key>"(?:\\[^\r\n]|[^"\\\x00-\x1F])*"(?=[ \t\r\n]*:))|"(?:\\[^\r\n]|[^"\\\x00-\x1F])*")"#,
+    r"|(?P<brace>[\[\]{}])",
+    r"|\b(?P<bool_true>true)\b|\b(?P<bool_false>false)\b|\b(?P<null>null)\b",
+    r"|(?P<number>(?<![\w.+-])-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![\w.+-]))",
+)];
+
+static JSON_HIGHLIGHTER: LazyLock<RegexHighlighter> = LazyLock::new(|| {
+    RegexHighlighter::new("json.", JSON_HIGHLIGHTS)
+        .expect("built-in JSON highlighter regex must be valid")
+});
+
+/// Highlight JSON text and log snippets without parsing or rewriting their source.
+///
+/// Strings, object keys, numbers, booleans, null, and object/array delimiters use
+/// the theme's `json.*` styles. Keys are quoted strings followed by a colon,
+/// optionally separated by JSON whitespace (space, tab, carriage return, newline).
+/// Escaped quotes and backslashes remain part of their string, and token spans
+/// use character offsets, including for Unicode text.
+///
+/// This is a lexical highlighter, not a JSON validator. It also works on snippets
+/// and does not require the `json` feature. It preserves the input and existing
+/// styles and links, adding token styles on top. When printing raw JSON through
+/// a [`Console`], disable markup and emoji replacement to preserve its source:
+///
+/// ```rust
+/// use rich_rust::{Console, JsonHighlighter};
+///
+/// let console = Console::builder()
+///     .markup(false)
+///     .emoji(false)
+///     .highlighter(JsonHighlighter::new())
+///     .build();
+/// console.print(r#"{"message": "[info] :warning:", "ok": true, "count": 42}"#);
+/// ```
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JsonHighlighter;
+
+impl JsonHighlighter {
+    /// Create a JSON highlighter. Compiled token expressions are shared.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Highlighter for JsonHighlighter {
+    fn highlight(&self, console: &Console, text: &mut Text) {
+        JSON_HIGHLIGHTER.highlight(console, text);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +322,233 @@ mod tests {
             .filter(|span| &span.style == style)
             .map(|span| (span.start, span.end))
             .collect()
+    }
+
+    #[test]
+    fn test_json_highlighter_patterns_compile() {
+        RegexHighlighter::new("json.", JSON_HIGHLIGHTS).unwrap();
+    }
+
+    #[test]
+    fn test_json_highlighter_exact_token_spans_and_unicode() {
+        let console = Console::new();
+        let source = "界🙂 {\"é\": [true, false, null, -1.25E+3, \"[true] 42\"]}";
+        let mut text = Text::new(source);
+        JsonHighlighter::new().highlight(&console, &mut text);
+
+        assert_eq!(text.plain(), source);
+        for (name, expected) in [
+            ("json.brace", vec![(3, 4), (9, 10), (50, 51), (51, 52)]),
+            ("json.str", vec![(4, 7), (39, 50)]),
+            ("json.key", vec![(4, 7)]),
+            ("json.bool_true", vec![(10, 14)]),
+            ("json.bool_false", vec![(16, 21)]),
+            ("json.null", vec![(23, 27)]),
+            ("json.number", vec![(29, 37)]),
+        ] {
+            assert_eq!(
+                style_ranges(&text, &console.get_style(name)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_json_highlighter_escaped_strings_and_key_whitespace() {
+        let console = Console::new();
+        for source in [
+            "\"\"",
+            r#""a\"b""#,
+            r#""ends\\""#,
+            r#""\\\": true""#,
+            r#""\u0041\n\t\/""#,
+        ] {
+            let mut text = Text::new(source);
+            JsonHighlighter::new().highlight(&console, &mut text);
+            assert_eq!(text.plain(), source);
+            assert_eq!(
+                style_ranges(&text, &console.get_style("json.str")),
+                [(0, source.chars().count())],
+                "{source:?}"
+            );
+            assert!(style_ranges(&text, &console.get_style("json.key")).is_empty());
+            assert!(style_ranges(&text, &console.get_style("json.bool_true")).is_empty());
+        }
+
+        for whitespace in ["", " ", "\t", "\r", "\n", " \t\r\n"] {
+            let source = format!("\"é\\\"key\"{whitespace}: false");
+            let mut text = Text::new(&source);
+            JsonHighlighter::new().highlight(&console, &mut text);
+            assert_eq!(text.plain(), source);
+            assert_eq!(style_ranges(&text, &console.get_style("json.str")), [(0, 8)]);
+            assert_eq!(style_ranges(&text, &console.get_style("json.key")), [(0, 8)]);
+        }
+
+        for whitespace in ["\u{00a0}", "\u{000b}", "\u{000c}"] {
+            let source = format!("\"key\"{whitespace}:");
+            let mut text = Text::new(source);
+            JsonHighlighter::new().highlight(&console, &mut text);
+            assert!(style_ranges(&text, &console.get_style("json.key")).is_empty());
+        }
+    }
+
+    #[test]
+    fn test_json_highlighter_number_and_keyword_boundaries() {
+        let console = Console::new();
+        let highlighter = JsonHighlighter::new();
+        for source in ["0", "-0", "42", "-12.5", "0.125", "1e9", "1E-9", "-2.5e+10"] {
+            let mut text = Text::new(source);
+            highlighter.highlight(&console, &mut text);
+            assert_eq!(
+                style_ranges(&text, &console.get_style("json.number")),
+                [(0, source.len())],
+                "{source:?}"
+            );
+        }
+        for source in [
+            "01", "-01", "+1", ".5", "1.", "1e", "1e+", "1e-", "0xFF", "1.2.3", "1-2",
+            "item42", "42items", "界42", "42界", "٣3", "true0", "false1", "null0",
+            "false_name", "nullish", "true界", "界false", "NULL", "True", "False",
+        ] {
+            let mut text = Text::new(source);
+            highlighter.highlight(&console, &mut text);
+            assert!(text.spans().is_empty(), "{source:?}: {:?}", text.spans());
+        }
+    }
+
+    #[test]
+    fn test_json_highlighter_preserves_existing_styles_and_links() {
+        use crate::style::Attributes;
+
+        let console = Console::new();
+        let source = r#"{"é":"🙂"}"#;
+        let inherited = Style::new()
+            .bold()
+            .italic()
+            .underline()
+            .link("https://example.com/source");
+        let mut text = Text::styled(source, inherited.clone());
+        text.stylize(5, 8, Style::new().dim().link("https://example.com/value"));
+        let original_spans = text.spans().to_vec();
+        JsonHighlighter::new().highlight(&console, &mut text);
+
+        assert_eq!(text.plain(), source);
+        assert_eq!(text.style(), &inherited);
+        assert_eq!(
+            &text.spans()[..original_spans.len()],
+            original_spans.as_slice()
+        );
+        let mut position = 0;
+        for segment in text.render("") {
+            let style = segment.style.as_ref().unwrap();
+            for _ in segment.text.chars() {
+                assert!(style.attributes.contains(Attributes::UNDERLINE));
+                if (5..8).contains(&position) {
+                    assert_eq!(style.link.as_deref(), Some("https://example.com/value"));
+                    assert_eq!(style.color, console.get_style("json.str").color);
+                    assert!(style.attributes.contains(Attributes::DIM));
+                    assert!(!style.attributes.contains(Attributes::BOLD));
+                    assert!(!style.attributes.contains(Attributes::ITALIC));
+                } else {
+                    assert_eq!(style.link.as_deref(), Some("https://example.com/source"));
+                }
+                if (1..4).contains(&position) {
+                    assert_eq!(style.color, console.get_style("json.key").color);
+                    assert!(style.attributes.contains(Attributes::BOLD));
+                    assert!(!style.attributes.contains(Attributes::ITALIC));
+                }
+                position += 1;
+            }
+        }
+        assert_eq!(position, source.chars().count());
+    }
+
+    #[test]
+    fn test_json_highlighter_console_options_and_logger_preserve_raw_source() {
+        use crate::console::PrintOptions;
+        use crate::logging::RichLogger;
+        use crate::segment::Segment;
+        use crate::theme::Theme;
+
+        const SOURCE: &str = r#"界🙂 {"é": "[info] :warning:", "ok": true, "n": -2E3}"#;
+        let console = Console::builder()
+            .width(80)
+            .markup(false)
+            .emoji(false)
+            .highlighter(crate::JsonHighlighter::new())
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("json.key", "blue"),
+                        ("json.str", "green"),
+                        ("json.number", "cyan"),
+                        ("json.bool_true", "yellow"),
+                        ("json.brace", "red"),
+                    ],
+                    false,
+                )
+                .unwrap(),
+            )
+            .file(Box::new(std::io::sink()))
+            .build()
+            .shared();
+        let assert_output = |segments: &[Segment<'_>]| {
+            let plain: String = segments.iter().map(|segment| segment.text.as_ref()).collect();
+            assert_eq!(plain.trim_end(), SOURCE);
+            for (name, ranges) in [
+                ("json.key", vec![(4, 7), (29, 33), (41, 44)]),
+                ("json.str", vec![(9, 27)]),
+                ("json.bool_true", vec![(35, 39)]),
+                ("json.number", vec![(46, 50)]),
+                ("json.brace", vec![(3, 4), (50, 51)]),
+            ] {
+                let color = console.get_style(name).color;
+                let mut actual = Vec::new();
+                let mut position = 0;
+                for segment in segments {
+                    let end = position + segment.text.chars().count();
+                    if segment.style.as_ref().is_some_and(|style| style.color == color) {
+                        actual.extend(position..end);
+                    }
+                    position = end;
+                }
+                let expected: Vec<usize> = ranges
+                    .into_iter()
+                    .flat_map(|(start, end)| start..end)
+                    .collect();
+                assert_eq!(actual, expected, "{name}");
+            }
+        };
+
+        assert_output(&console.capture_segments(|console| console.print(SOURCE)));
+
+        // Per-call highlighting also works on a console using its default repr
+        // highlighter. This exercises the prelude export without the json feature.
+        let override_console = Console::builder().emoji(false).build();
+        let options = PrintOptions::new()
+            .with_markup(false)
+            .with_highlighter(crate::prelude::JsonHighlighter::new());
+        let rendered = override_console.render_str(SOURCE, &options);
+        assert_eq!(rendered.plain(), SOURCE);
+        assert_eq!(
+            style_ranges(&rendered, &override_console.get_style("json.key")),
+            [(4, 7), (29, 33), (41, 44)]
+        );
+
+        let logger = RichLogger::new(Arc::clone(&console))
+            .show_time(false)
+            .show_level(false)
+            .show_path(false)
+            .keywords(Vec::new())
+            .highlighter(JsonHighlighter::new());
+        let record = log::Record::builder()
+            .args(format_args!(
+                "界🙂 {{\"é\": \"[info] :warning:\", \"ok\": true, \"n\": -2E3}}"
+            ))
+            .level(log::Level::Info)
+            .build();
+        assert_output(&console.capture_segments(|_| log::Log::log(&logger, &record)));
     }
 
     #[test]
