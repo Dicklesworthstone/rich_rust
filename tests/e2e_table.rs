@@ -12,6 +12,65 @@ use rich_rust::cells;
 use rich_rust::prelude::*;
 use rich_rust::renderables::Renderable;
 
+#[test]
+fn runtime_table_borders_keep_header_body_footer_and_separator_roles() {
+    fn configured_table() -> Table<'static> {
+        let mut border = rich_rust::r#box::ASCII;
+        border.top = ['[', '=', '+', ']'];
+        border.head = ['!', ' ', '|', '!'];
+        border.head_row = ['{', '~', '+', '}'];
+        border.row = ['<', '-', '+', '>'];
+        border.foot_row = ['(', '.', '+', ')'];
+        border.foot = ['?', ' ', '|', '?'];
+        border.bottom = ['\\', '_', '+', '/'];
+        let table = Table::new()
+            .box_style(&border)
+            .padding(0, 0)
+            .show_footer(true)
+            .show_lines(true)
+            .with_column(Column::new("H").footer("F"))
+            .with_column(Column::new("I").footer("G"))
+            .with_row_cells(["a", "b"])
+            .with_row_cells(["c", "d"]);
+        border.top.fill('#');
+        assert_eq!(border.top, ['#'; 4]);
+        table
+    }
+
+    let table = configured_table();
+    let expected = "[=+=]\n!H|I!\n{~+~}\n?a|b?\n<-+->\n?c|d?\n(.+.)\n?F|G?\n\\_+_/\n";
+    assert_eq!(table.render_plain(20), expected);
+    let clone = table.clone();
+    drop(table);
+    let console = Console::builder().width(20).safe_box(true).build();
+    assert_eq!(console.export_renderable_text(&clone), expected);
+    for width in [0, 1, 2, 3, 5, 20] {
+        let output = Renderable::render(&clone, &console, &console.options().update_width(width));
+        assert!(
+            rich_rust::segment::split_lines(output.into_iter())
+                .iter()
+                .all(|line| rich_rust::segment::line_length(line) <= width)
+        );
+    }
+}
+
+#[test]
+fn owned_table_border_respects_safe_mode_and_explicit_override() {
+    let mut border = rich_rust::r#box::DOUBLE;
+    border.top[0] = '┏';
+    let table = Table::new()
+        .box_style(border)
+        .show_header(false)
+        .padding(0, 0)
+        .with_row_cells(["x"]);
+    let console = Console::builder().width(5).safe_box(true).build();
+    assert_eq!(console.export_renderable_text(&table), "+-+\n|x|\n+-+\n");
+    assert_eq!(
+        console.export_renderable_text(&table.safe_box(false)),
+        "┏═╗\n║x║\n╚═╝\n"
+    );
+}
+
 // =============================================================================
 // Scenario 1: Simple Table
 // =============================================================================
@@ -1949,9 +2008,16 @@ fn owned_tables_still_cross_threads_and_belong_to_live_displays() {
     use rich_rust::live::{Live, LiveOptions};
 
     fn owned_report() -> Table<'static> {
-        Table::grid().with_row_cells([TableEntry::measurable(
-            Panel::from_text("owned report").expand(false),
-        )])
+        let mut border = rich_rust::r#box::SQUARE;
+        border.top[0] = '╭';
+        Table::new()
+            .box_style(&border)
+            .show_header(false)
+            .with_row_cells([TableEntry::measurable(
+                Panel::from_text("owned report")
+                    .box_style(&border)
+                    .expand(false),
+            )])
     }
     let table = std::thread::spawn(owned_report).join().unwrap();
     let console = Console::builder()
@@ -1965,7 +2031,7 @@ fn owned_tables_still_cross_threads_and_belong_to_live_displays() {
             ..LiveOptions::default()
         },
     )
-    .renderable(table);
+    .renderable(Layout::from_renderable(table));
     live.start(false).unwrap();
     live.stop().unwrap();
 }

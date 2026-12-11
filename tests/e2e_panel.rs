@@ -14,6 +14,68 @@ use rich_rust::prelude::*;
 use rich_rust::renderables::Renderable;
 
 #[test]
+fn runtime_panel_borders_outlive_their_configuration_and_reflow() {
+    fn configured_panel() -> Panel<'static> {
+        let mut border = rich_rust::r#box::ASCII;
+        border.top = ['[', '=', '+', ']'];
+        border.head = ['!', ' ', '|', '!'];
+        border.bottom = ['\\', '_', '+', '/'];
+        let panel = Panel::from_text("body")
+            .box_style(&border)
+            .padding(0)
+            .title(Text::styled(
+                "T",
+                Style::new().link("https://example.com/title"),
+            ))
+            .subtitle("S")
+            .border_style(Style::new().bold());
+        // The panel owns a snapshot, even while the source is still alive.
+        border.top.fill('#');
+        assert_eq!(border.top, ['#'; 4]);
+        panel
+    }
+
+    let panel = configured_panel();
+    let console = Console::builder().width(10).build();
+    assert_eq!(
+        console.export_renderable_text(&panel),
+        "[== T ===]\n!body    !\n\\__ S ___/\n"
+    );
+    let segments = Renderable::render(&panel, &console, &console.options());
+    let title = segments.iter().find(|segment| segment.text == "T").unwrap();
+    assert_eq!(
+        title.style.as_ref().and_then(|style| style.link.as_deref()),
+        Some("https://example.com/title")
+    );
+    let clone = panel.clone();
+    drop(panel);
+    for width in [0, 1, 2, 7, 10, 20] {
+        let output = Renderable::render(&clone, &console, &console.options().update_width(width));
+        assert!(
+            rich_rust::segment::split_lines(output.into_iter())
+                .iter()
+                .all(|line| rich_rust::segment::line_length(line) <= width)
+        );
+    }
+}
+
+#[test]
+fn owned_panel_border_respects_safe_mode_and_explicit_override() {
+    let mut border = DOUBLE;
+    border.top[0] = '┏';
+    let panel = Panel::from_text("x").box_style(border).padding(0);
+    let console = Console::builder().width(5).safe_box(true).build();
+    assert_eq!(
+        console.export_renderable_text(&panel),
+        "+---+\n|x  |\n+---+\n"
+    );
+    assert_eq!(
+        console.export_renderable_text(&panel.safe_box(false)),
+        "┏═══╗\n║x  ║\n╚═══╝\n"
+    );
+}
+
+#[test]
 fn text_panel_reflows_on_resize_like_python_rich() {
     // Independently rendered with Python Rich 13.9.4, using literal Text.
     let panel = Panel::from_text("alpha beta gamma");

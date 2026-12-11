@@ -11,6 +11,7 @@ use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
+use std::borrow::Borrow;
 
 use super::padding::PaddingDimensions;
 
@@ -27,7 +28,7 @@ pub struct Panel<'a> {
     /// Keep text available for layout at the enclosing viewport's width.
     content: PanelContent<'a>,
     /// Box drawing style.
-    box_style: &'static BoxChars,
+    box_style: BoxChars,
     /// Use ASCII-safe characters.
     safe_box: Option<bool>,
     /// Expand to fill available width.
@@ -66,7 +67,7 @@ impl Default for Panel<'_> {
     fn default() -> Self {
         Self {
             content: PanelContent::Lines(Vec::new()),
-            box_style: &ROUNDED,
+            box_style: ROUNDED,
             safe_box: None,
             expand: true,
             style: Style::new(),
@@ -160,31 +161,35 @@ impl<'a> Panel<'a> {
         }
     }
 
-    /// Set the box style.
+    /// Set the box style, copying its characters into the panel.
+    ///
+    /// Accepts an owned configuration or a reference, including a locally
+    /// constructed [`BoxChars`]. Later changes to that configuration do not
+    /// affect this panel, and the panel does not borrow it.
     #[must_use]
-    pub fn box_style(mut self, style: &'static BoxChars) -> Self {
-        self.box_style = style;
+    pub fn box_style(mut self, style: impl Borrow<BoxChars>) -> Self {
+        self.box_style = style.borrow().clone();
         self
     }
 
     /// Use rounded box style.
     #[must_use]
     pub fn rounded(mut self) -> Self {
-        self.box_style = &ROUNDED;
+        self.box_style = ROUNDED;
         self
     }
 
     /// Use square box style.
     #[must_use]
     pub fn square(mut self) -> Self {
-        self.box_style = &SQUARE;
+        self.box_style = SQUARE;
         self
     }
 
     /// Use ASCII-safe box style.
     #[must_use]
     pub fn ascii(mut self) -> Self {
-        self.box_style = &ASCII;
+        self.box_style = ASCII;
         self.safe_box = Some(true);
         self
     }
@@ -311,12 +316,12 @@ impl<'a> Panel<'a> {
     }
 
     /// Get the effective box characters.
-    fn effective_box(&self, default_safe: bool) -> &'static BoxChars {
+    fn effective_box(&self, default_safe: bool) -> &BoxChars {
         let safe = self.safe_box.unwrap_or(default_safe);
         if safe && !self.box_style.ascii {
             &ASCII
         } else {
-            self.box_style
+            &self.box_style
         }
     }
 

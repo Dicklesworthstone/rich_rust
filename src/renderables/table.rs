@@ -514,7 +514,7 @@ pub struct Table<'a> {
     /// Minimum width.
     min_width: Option<usize>,
     /// Box style.
-    box_style: Option<&'static BoxChars>,
+    box_style: Option<BoxChars>,
     /// Force ASCII boxes.
     safe_box: Option<bool>,
     /// Cell padding (horizontal, vertical).
@@ -641,7 +641,7 @@ impl Default for Table<'_> {
             caption: None,
             width: None,
             min_width: None,
-            box_style: Some(&HEAVY_HEAD),
+            box_style: Some(HEAVY_HEAD),
             safe_box: None,
             padding: (1, 0),
             collapse_padding: false,
@@ -835,17 +835,21 @@ impl<'a> Table<'a> {
         self
     }
 
-    /// Set the box style.
+    /// Set the box style, copying its characters into the table.
+    ///
+    /// Accepts an owned configuration or a reference, including a locally
+    /// constructed [`BoxChars`]. Later changes to that configuration do not
+    /// affect this table, and the table does not borrow it.
     #[must_use]
-    pub fn box_style(mut self, style: &'static BoxChars) -> Self {
-        self.box_style = Some(style);
+    pub fn box_style(mut self, style: impl Borrow<BoxChars>) -> Self {
+        self.box_style = Some(style.borrow().clone());
         self
     }
 
     /// Use ASCII boxes.
     #[must_use]
     pub fn ascii(mut self) -> Self {
-        self.box_style = Some(&ASCII);
+        self.box_style = Some(ASCII);
         self.safe_box = Some(true);
         self
     }
@@ -991,8 +995,8 @@ impl<'a> Table<'a> {
     }
 
     /// Get the effective box characters.
-    fn effective_box(&self, safe: bool) -> Option<&'static BoxChars> {
-        let style = self.box_style?;
+    fn effective_box(&self, safe: bool) -> Option<&BoxChars> {
+        let style = self.box_style.as_ref()?;
         Some(if safe && !style.ascii { &ASCII } else { style })
     }
 
