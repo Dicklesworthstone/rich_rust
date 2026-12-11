@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use rich_rust::cells::cell_len;
 use rich_rust::measure::{Measurement, RichMeasure};
-use rich_rust::renderables::progress::Progress;
+use rich_rust::renderables::progress::{Progress, SpinnerError};
 use rich_rust::renderables::{
     BarStyle, Panel, ProgressBar, ProgressColumn, Renderable, Spinner, SpinnerColumn, TableEntry,
 };
@@ -37,6 +37,229 @@ fn assert_single_bounded_row(output: &str, width: usize) {
         cell_len(output.trim_end_matches('\n')) <= width,
         "width={width}: {output:?}"
     );
+}
+
+// Independently extracted from Python Rich 13.9.4 rich/_spinners.py, source blob
+// d0bb1fe751677f0ee83fc6bb876ed72443fdcde7. Each row records the upstream interval,
+// frame count, and FNV-1a digest of the UTF-8 frames, each followed by byte 0xff.
+// A non-UTF-8 separator makes frame boundaries part of the reference fingerprint.
+const RICH_SPINNER_REFERENCE: &[(&str, u64, u64, u64)] = &[
+    ("aesthetic", 80, 8, 0xf80d_d630_db59_31d0),
+    ("arc", 100, 6, 0x055a_53a2_c10c_500c),
+    ("arrow", 100, 8, 0x32c8_42bb_e62e_f00d),
+    ("arrow2", 80, 8, 0x27d5_8e8e_cc95_d6fe),
+    ("arrow3", 120, 6, 0x4bf4_315e_444f_3c50),
+    ("balloon", 140, 7, 0x8b55_ca9a_4d5b_df48),
+    ("balloon2", 120, 7, 0xeea4_8252_3aed_b5e2),
+    ("betaWave", 80, 7, 0x8c9d_d0fc_e3eb_a49c),
+    ("bounce", 120, 4, 0x7f47_5e54_3481_4f08),
+    ("bouncingBall", 80, 10, 0xe01f_0f54_1484_9251),
+    ("bouncingBar", 80, 15, 0xff0e_d0b7_d062_8300),
+    ("boxBounce", 120, 4, 0x47e1_c92e_4b82_62e1),
+    ("boxBounce2", 100, 4, 0xfcb4_e3e1_ef4c_3ed5),
+    ("christmas", 400, 2, 0xe642_2817_c3dc_58e9),
+    ("circle", 120, 3, 0xd255_d768_df96_4ec0),
+    ("circleHalves", 50, 4, 0x6178_5388_4ff7_d345),
+    ("circleQuarters", 120, 4, 0x2d9d_72b9_905e_291d),
+    ("clock", 100, 12, 0xdc8e_66e4_e553_e7d9),
+    ("dots", 80, 10, 0x17bc_d37b_c3b5_079b),
+    ("dots10", 80, 7, 0xc73b_2f07_7aa5_01ae),
+    ("dots11", 100, 8, 0xdb31_f091_2220_34ab),
+    ("dots12", 80, 56, 0xda5b_b891_a0e8_ae41),
+    ("dots2", 80, 8, 0xb8ed_3ae4_43a4_35cb),
+    ("dots3", 80, 10, 0x16b4_9039_bbf9_6721),
+    ("dots4", 80, 14, 0x3b02_59c1_f6e3_5f2d),
+    ("dots5", 80, 17, 0x6006_0036_547e_dd24),
+    ("dots6", 80, 24, 0x776c_b6c0_a0e5_772d),
+    ("dots7", 80, 24, 0x9fd8_bfc6_cd93_1b7d),
+    ("dots8", 80, 29, 0x6166_f316_4bd2_ebbf),
+    ("dots8Bit", 80, 256, 0x481b_f337_2a69_db65),
+    ("dots9", 80, 8, 0xbfcc_56f2_d3d8_dd87),
+    ("dqpb", 100, 4, 0xdb97_5211_e487_f9c6),
+    ("earth", 180, 3, 0x2881_80f8_0cab_f955),
+    ("flip", 70, 12, 0x9f10_39ff_df6a_042a),
+    ("grenade", 80, 14, 0xa92e_a24f_40d8_c999),
+    ("growHorizontal", 120, 12, 0xad5f_2f65_6eab_502b),
+    ("growVertical", 120, 10, 0xe7e6_7a49_27b5_a807),
+    ("hamburger", 100, 3, 0x2643_4175_15ad_b7dd),
+    ("hearts", 100, 5, 0xfd37_c438_34d3_7629),
+    ("layer", 150, 3, 0x22d7_0611_ff06_c7f0),
+    ("line", 130, 4, 0x419d_0268_e399_850b),
+    ("line2", 100, 6, 0x2f6c_19e8_dd9d_bb77),
+    ("material", 17, 92, 0xebc7_e3ae_0b02_4cbe),
+    ("monkey", 300, 4, 0x8173_550f_41bd_daf0),
+    ("moon", 80, 8, 0xbba9_04d3_726e_931d),
+    ("noise", 100, 3, 0x8af8_b041_14a8_c6cc),
+    ("pipe", 100, 8, 0x5e85_fc1a_7059_121d),
+    ("point", 125, 5, 0x2849_b166_ad28_0ae0),
+    ("pong", 80, 30, 0x2a93_17c2_19da_c0a0),
+    ("runner", 140, 2, 0xb3a6_ec12_7d81_c7c3),
+    ("shark", 120, 26, 0x0a10_ff75_c0a7_1f70),
+    ("simpleDots", 400, 4, 0x737d_7c6a_b42e_7fd1),
+    ("simpleDotsScrolling", 200, 6, 0x470e_cefe_0d26_1733),
+    ("smiley", 200, 2, 0xf551_f1d3_2b63_9032),
+    ("squareCorners", 180, 4, 0x927a_cd94_5d5c_322d),
+    ("squish", 100, 2, 0x5f63_e659_eb6f_1f38),
+    ("star", 70, 6, 0x34eb_af34_592f_9652),
+    ("star2", 80, 3, 0xac82_8a11_ba0c_9f19),
+    ("toggle", 250, 2, 0x7a25_1cfc_0656_a6c4),
+    ("toggle10", 100, 3, 0xff70_bad8_09e1_fd2a),
+    ("toggle11", 50, 2, 0x318e_b6d6_73fd_b55c),
+    ("toggle12", 120, 2, 0x590a_c3ae_dd37_c5ec),
+    ("toggle13", 80, 3, 0xf6a5_749c_67b0_61da),
+    ("toggle2", 80, 2, 0x322f_634a_3a3e_3628),
+    ("toggle3", 120, 2, 0xe1cf_4aee_b443_ed7c),
+    ("toggle4", 100, 4, 0xca4d_77f6_cf3b_b2f9),
+    ("toggle5", 100, 2, 0xe804_9ef5_8078_098c),
+    ("toggle6", 300, 2, 0x925d_c94d_d15b_669b),
+    ("toggle7", 80, 2, 0x5f14_b0b0_3abe_c76c),
+    ("toggle8", 100, 2, 0x3edf_694d_f49e_2464),
+    ("toggle9", 100, 2, 0x8221_6d1b_2866_6496),
+    ("triangle", 50, 4, 0x3c70_d406_86f4_46e5),
+    ("weather", 100, 23, 0x1e38_b2d3_b22d_e548),
+];
+
+#[test]
+fn named_spinner_catalog_matches_all_upstream_frames_and_intervals() {
+    assert_eq!(Spinner::names().len(), 73);
+    assert_eq!(
+        Spinner::names().collect::<Vec<_>>(),
+        RICH_SPINNER_REFERENCE
+            .iter()
+            .map(|entry| entry.0)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(Spinner::names().next_back(), Some("weather"));
+
+    for &(name, interval, frame_count, expected_digest) in RICH_SPINNER_REFERENCE {
+        let spinner: Spinner = name.parse().unwrap();
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        for index in 0..frame_count {
+            let time = Duration::from_millis(interval * index);
+            let frame = spinner.frame_at(time);
+            for byte in frame.bytes().chain([0xff]) {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(
+                spinner.frame_at(time + Duration::from_millis(interval) - Duration::from_nanos(1)),
+                frame,
+                "{name} changed before its frame boundary {index}"
+            );
+        }
+        assert_eq!(digest, expected_digest, "{name} differs from Rich 13.9.4");
+        assert_eq!(
+            spinner.frame_at(Duration::from_millis(interval * frame_count)),
+            spinner.current_frame(),
+            "{name} must repeat at the reference period"
+        );
+        assert!(matches!(
+            spinner.render().text,
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+}
+
+#[test]
+fn named_spinners_report_invalid_configuration_without_changing_legacy_constructors() {
+    for name in ["", "Dots", "missing", "dots "] {
+        assert_eq!(
+            Spinner::named(name).unwrap_err(),
+            SpinnerError::UnknownName(name.to_owned())
+        );
+    }
+    assert_eq!(
+        Spinner::named("missing").unwrap_err().to_string(),
+        "no spinner called \"missing\""
+    );
+    assert_eq!(Spinner::line().frame_at(Duration::from_millis(80)), "⎻");
+    let line = Spinner::named("line").unwrap();
+    assert_eq!(line.frame_at(Duration::from_millis(129)), "-");
+    assert_eq!(line.frame_at(Duration::from_millis(130)), "\\");
+    assert_eq!(Spinner::clock().current_frame(), "🕐");
+    assert_eq!(Spinner::named("clock").unwrap().current_frame(), "🕛 ");
+    assert_eq!(Spinner::moon().current_frame(), "🌑");
+    assert_eq!(Spinner::named("moon").unwrap().current_frame(), "🌑 ");
+    assert_eq!(Spinner::bounce().frame_at(Duration::from_millis(80)), "⠂");
+    assert_eq!(
+        Spinner::named("bounce")
+            .unwrap()
+            .frame_at(Duration::from_millis(80)),
+        "⠁"
+    );
+}
+
+#[test]
+fn owned_spinner_frames_keep_unicode_and_segments_alive_after_drop() {
+    let console = console(20);
+    let style = Style::new().bold().link("https://example.test/animation");
+    let (mut spinner, saved): (Spinner, Segment<'static>) = {
+        let configured_frames = ["e\u{301}", "👩‍💻", "done  "];
+        let spinner =
+            Spinner::custom_owned(configured_frames.into_iter().map(str::to_owned).collect())
+                .interval(Duration::from_millis(125))
+                .style(style.clone());
+        (
+            spinner.clone(),
+            spinner.render_at(Duration::from_millis(125)),
+        )
+    };
+    assert_eq!(saved.text, "👩‍💻");
+    assert_eq!(saved.style.as_ref(), Some(&style));
+    assert!(matches!(saved.text, std::borrow::Cow::Owned(_)));
+    assert_eq!(spinner.current_frame(), "e\u{301}");
+    assert_eq!(
+        spinner.rich_measure(&console, &console.options()),
+        Measurement::exact(6)
+    );
+    assert_eq!(spinner.next_frame(), "e\u{301}");
+    assert_eq!(spinner.next_frame(), "👩‍💻");
+    assert_eq!(spinner.frame_at(Duration::ZERO), "done  ");
+    let saved = spinner.render();
+    drop(spinner);
+    assert_eq!(saved.text, "done  ");
+    assert_eq!(saved.style, Some(style));
+    assert_eq!(
+        Spinner::custom_owned(Vec::new()).frame_at(Duration::MAX),
+        " "
+    );
+}
+
+#[test]
+fn named_and_owned_spinners_compose_with_progress_columns_and_wide_frames() {
+    let console = console(20);
+    let arrow = Spinner::named("arrow2").unwrap().speed(0.0);
+    assert_eq!(arrow.current_frame(), "⬆️ ");
+    // Cell measurement sums scalar widths: arrow (1), VS16 (0), space (1).
+    assert_eq!(
+        arrow.rich_measure(&console, &console.options()),
+        Measurement::exact(2)
+    );
+    let panel = Panel::default().expand(false).with_measurable(arrow);
+    let output = console.export_renderable_text(&panel);
+    assert!(output.contains("⬆️ "));
+    assert!(output.lines().all(|line| cell_len(line) <= 20));
+
+    let progress = Progress::new(console.shared());
+    let id = progress.add_task("work", None);
+    let mut task = progress.task(id).unwrap();
+    task.elapsed = Some(Duration::from_millis(600));
+    for spinner in [
+        Spinner::named("simpleDotsScrolling").unwrap(),
+        Spinner::custom_owned(vec!["done".to_owned(), " ..".to_owned()])
+            .interval(Duration::from_millis(600)),
+    ] {
+        let column = SpinnerColumn::new(spinner).finished_text("complete");
+        let TableEntry::Text(cell) = column.render(&task) else {
+            panic!("spinner column must contain text");
+        };
+        assert_eq!(cell.content.plain(), " ..");
+        task.finished = true;
+        let TableEntry::Text(cell) = column.render(&task) else {
+            panic!("completed spinner column must contain text");
+        };
+        assert_eq!(cell.content.plain(), "complete");
+        task.finished = false;
+    }
 }
 
 #[test]

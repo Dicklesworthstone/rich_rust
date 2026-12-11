@@ -135,9 +135,9 @@ pub use pretty::{Inspect, InspectOptions, Pretty, PrettyOptions, inspect};
 pub use progress::{
     BarColumn, BarStyle, ConfiguredColumn, DescriptionColumn, DownloadColumn, FileSizeColumn,
     MofNCompleteColumn, Progress, ProgressBar, ProgressColumn, ProgressError, ProgressIter,
-    ProgressIterator, ProgressReader, ProgressWriter, Spinner, SpinnerColumn, TaskFieldColumn,
-    TaskId, TaskOptions, TaskProgressColumn, TaskSnapshot, TaskTotalUpdate, TaskUpdate,
-    TimeElapsedColumn, TimeRemainingColumn, TotalFileSizeColumn, TransferSpeedColumn,
+    ProgressIterator, ProgressReader, ProgressWriter, Spinner, SpinnerColumn, SpinnerError,
+    TaskFieldColumn, TaskId, TaskOptions, TaskProgressColumn, TaskSnapshot, TaskTotalUpdate,
+    TaskUpdate, TimeElapsedColumn, TimeRemainingColumn, TotalFileSizeColumn, TransferSpeedColumn,
 };
 pub use rule::Rule;
 pub use screen::Screen;

@@ -3095,6 +3095,19 @@ RichMeasure reserves the widest animation frame. Progress spinner columns use
 the same frame selection with task active elapsed time, retaining paused and
 finished-task behavior.
 
+`Spinner::named` and FromStr expose all 73 Python Rich 13.9.4 animations,
+retaining all 928 exact frames and source intervals. Discovery is sorted and
+case-sensitive; unknown names return `SpinnerError::UnknownName` without
+silently selecting another animation. Convenience constructors keep their
+existing frames and timing independently of the named catalog.
+`custom_owned(Vec<String>)` accepts runtime-defined frame strings; static and
+owned animations share their storage across clones. Borrowed frame accessors
+are tied to the spinner's lifetime, while segment rendering keeps its existing
+static output lifetime by owning a selected runtime frame. Empty-frame and
+invalid-speed behavior is unchanged. Public tests compare every catalog frame
+and interval with independently extracted upstream fingerprints and exercise
+owned output, Unicode measurement, Progress columns, and threaded Status updates.
+
 `StatusOptions` combines a Spinner with LiveOptions. `Status::new` and
 `with_options` start immediately and accept `Into<StatusContent>`, preserving
 styles, links and literal strings. Defaults retain the simple 100ms spinner,

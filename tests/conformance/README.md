@@ -186,8 +186,12 @@ messages, links, semantic spinner themes, explicit styles, manual refresh,
 stop/restart, concurrent updates and output failures. Spinner regressions in
 `tests/progress_bar_viewport.rs` check deterministic elapsed-time frames,
 intervals/speed, direct measured composition, viewport bounds and progress
-completion markers. These establish the Rust status/clock API without changing
-Python fixtures or claiming the full Python spinner catalog.
+completion markers. Named-spinner tests check all 73 Rich 13.9.4 animations and
+928 frames against independently extracted upstream fingerprints, including
+complete cycles and the instant before each frame boundary. Other regressions
+cover sorted discovery, typed lookup errors, retained convenience constructors,
+runtime-owned frame storage/output, Unicode measurement, Progress columns, and
+Status updates across threads. These retain the existing Python fixture files.
 
 The same Status suite covers owned/shared renderable content, widest-frame
 multiline alignment, measured fitting Panels, active Console themes and

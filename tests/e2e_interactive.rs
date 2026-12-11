@@ -1818,6 +1818,66 @@ mod status_runtime {
     }
 
     #[test]
+    fn named_and_runtime_owned_spinners_work_across_status_updates() {
+        let sink = Sink::default();
+        let console = Arc::new(
+            Console::builder()
+                .force_terminal(false)
+                .width(30)
+                .theme(
+                    Theme::from_style_definitions([("status.spinner", "bold cyan")], true).unwrap(),
+                )
+                .file(Box::new(sink.clone()))
+                .build(),
+        );
+        let status = Arc::new(
+            Status::with_options(
+                &console,
+                "Loading",
+                StatusOptions {
+                    spinner: Spinner::named("earth").unwrap().speed(0.0),
+                    ..options("unused")
+                },
+            )
+            .unwrap(),
+        );
+        let rendered = snapshot(&status, &console);
+        assert_eq!(plain(&rendered), "🌍  Loading");
+        assert_eq!(rendered[0].style, Some(console.get_style("status.spinner")));
+
+        let worker_status = Arc::clone(&status);
+        thread::spawn(move || {
+            let configured_frames = ["👩‍💻 ", "done"];
+            let mut spinner =
+                Spinner::custom_owned(configured_frames.into_iter().map(str::to_owned).collect())
+                    .speed(0.0);
+            assert_eq!(spinner.next_frame(), "👩‍💻 ");
+            worker_status.update_with_spinner("Uploaded", spinner);
+        })
+        .join()
+        .unwrap();
+        let rendered = snapshot(&status, &console);
+        assert_eq!(plain(&rendered), "done Uploaded");
+        assert_eq!(rendered[0].style, Some(console.get_style("status.spinner")));
+        // Inline text can wrap at the separator, so its minimum is the eight
+        // cells in "Uploaded". Maximum width reserves the widest frame: the
+        // library's scalar-width policy gives "👩‍💻 " five cells, then one
+        // separator and the eight-cell message, even while "done" is visible.
+        assert_eq!(
+            status.rich_measure(&console, &console.options()),
+            Measurement::new(8, 14)
+        );
+
+        status.stop().unwrap();
+        assert_eq!(sink.output(), "Loading\n");
+        assert_eq!(
+            plain(&rendered),
+            "done Uploaded",
+            "saved output owns its frame"
+        );
+    }
+
+    #[test]
     fn messages_preserve_styles_links_and_active_spinner_theme() {
         let sink = Sink::default();
         let console = Arc::new(

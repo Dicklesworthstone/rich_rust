@@ -690,6 +690,18 @@ the animation. A Spinner also implements `Renderable` and `RichMeasure` for
 direct use in Live displays and measured containers; measurement reserves its
 widest frame to keep layout stable.
 
+Use `Spinner::named("earth")?` or `"earth".parse::<Spinner>()?` to select any of
+Python Rich 13.9.4's 73 named animations with their original frames and timing.
+`Spinner::names()` lists the catalog in sorted order; unknown or incorrectly
+cased names return `SpinnerError`. Existing convenience constructors keep their
+original behavior, so `Spinner::line()` and `Spinner::named("line")?` are distinct.
+
+`Spinner::custom_owned(Vec<String>)` accepts frames built at runtime or read from
+configuration. Clones share frame storage. Frame accessors return strings
+borrowing the spinner; `render()` and `render_at()` still return owned/static
+segments that remain valid after the spinner is dropped. Named and custom
+spinners work with Status, Progress columns, and measured containers.
+
 ### Multiple Progress Tasks
 
 `Progress` manages independent tasks in one live display. Cloned handles can be

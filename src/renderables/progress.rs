@@ -12,6 +12,7 @@ use crate::segment::Segment;
 use crate::style::Style;
 use crate::sync::lock_recover;
 use crate::text::{OverflowMethod, Text};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -105,7 +106,7 @@ impl BarStyle {
 #[derive(Debug, Clone)]
 pub struct Spinner {
     /// Animation frames.
-    frames: Vec<&'static str>,
+    frames: Arc<[Cow<'static, str>]>,
     /// Current frame index.
     frame_index: usize,
     /// Style for the spinner.
@@ -118,6 +119,23 @@ pub struct Spinner {
     started: Instant,
 }
 
+/// A requested spinner name is not in the built-in catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpinnerError {
+    /// Names are case-sensitive; use [`Spinner::names`] to discover the catalog.
+    UnknownName(String),
+}
+
+impl fmt::Display for SpinnerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownName(name) => write!(formatter, "no spinner called {name:?}"),
+        }
+    }
+}
+
+impl std::error::Error for SpinnerError {}
+
 impl Default for Spinner {
     fn default() -> Self {
         Self::dots()
@@ -125,6 +143,40 @@ impl Default for Spinner {
 }
 
 impl Spinner {
+    /// Create one of the 73 named animations from Python Rich 13.9.4.
+    ///
+    /// Names, complete Unicode frames (including spaces), and frame intervals
+    /// match that catalog. Names are case-sensitive. The existing convenience
+    /// constructors retain their own frames and default timing; for example,
+    /// `named("line")` is the catalog's 130ms ASCII animation, while [`Self::line`]
+    /// is the established 80ms horizontal-line animation.
+    ///
+    /// ```
+    /// use rich_rust::renderables::Spinner;
+    /// use std::time::Duration;
+    ///
+    /// let spinner: Spinner = "earth".parse()?;
+    /// assert_eq!(spinner.frame_at(Duration::ZERO), "🌍 ");
+    /// assert_eq!(spinner.frame_at(Duration::from_millis(180)), "🌎 ");
+    /// # Ok::<(), rich_rust::renderables::progress::SpinnerError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpinnerError::UnknownName`] for an unrecognized name.
+    pub fn named(name: &str) -> Result<Self, SpinnerError> {
+        let index = NAMED_SPINNERS
+            .binary_search_by_key(&name, |entry| entry.0)
+            .map_err(|_| SpinnerError::UnknownName(name.to_owned()))?;
+        let (_, interval, frames) = NAMED_SPINNERS[index];
+        Ok(Self::with_frames(frames.to_frames()).interval(Duration::from_millis(interval)))
+    }
+
+    /// Discover every built-in name in ascending, case-sensitive order.
+    pub fn names() -> impl ExactSizeIterator<Item = &'static str> + DoubleEndedIterator + Clone {
+        NAMED_SPINNERS.iter().map(|entry| entry.0)
+    }
+
     /// Create a dots spinner (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏).
     #[must_use]
     pub fn dots() -> Self {
@@ -170,10 +222,29 @@ impl Spinner {
     }
 
     /// Create a spinner from custom frames.
+    ///
+    /// Static frames are borrowed. Use [`Self::custom_owned`] for strings read
+    /// from configuration or constructed at runtime. An empty list renders one
+    /// space. Custom animations use an 80ms frame interval by default.
     #[must_use]
     pub fn custom(frames: Vec<&'static str>) -> Self {
+        Self::with_frames(frames.into_iter().map(Cow::Borrowed).collect())
+    }
+
+    /// Create a spinner that owns runtime-defined frames without leaking them.
+    ///
+    /// Each string is one complete frame, so combining marks, emoji sequences,
+    /// and padding remain intact. Cloning a spinner shares its frame storage.
+    /// As with [`Self::custom`], an empty list renders one space and the default
+    /// frame interval is 80ms.
+    #[must_use]
+    pub fn custom_owned(frames: Vec<String>) -> Self {
+        Self::with_frames(frames.into_iter().map(Cow::Owned).collect())
+    }
+
+    fn with_frames(frames: Vec<Cow<'static, str>>) -> Self {
         Self {
-            frames,
+            frames: frames.into(),
             frame_index: 0,
             style: None,
             interval: Duration::from_millis(80),
@@ -216,15 +287,23 @@ impl Spinner {
     /// Select a frame from elapsed animation time without mutating the spinner.
     /// Repeated renders at the same time return the same frame. Manually
     /// advancing the spinner changes the starting frame of the animation.
+    /// The returned string borrows this spinner; use [`Self::render_at`] when a
+    /// frame must outlive it.
     #[must_use]
+    pub fn frame_at(&self, elapsed: Duration) -> &str {
+        self.frames
+            .get(self.frame_index_at(elapsed))
+            .map_or(" ", |frame| frame.as_ref())
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    pub fn frame_at(&self, elapsed: Duration) -> &'static str {
+    fn frame_index_at(&self, elapsed: Duration) -> usize {
         if self.frames.is_empty() || self.speed == 0.0 {
-            return self.current_frame();
+            return self.frame_index;
         }
         let offset = if self.speed.to_bits() == 1.0_f64.to_bits() {
             // Keep long-running clocks exact at normal speed, without a float
@@ -246,7 +325,7 @@ impl Spinner {
             };
             frame as usize % self.frames.len()
         };
-        self.frames[(self.frame_index + offset) % self.frames.len()]
+        (self.frame_index + offset) % self.frames.len()
     }
 
     /// Render a frame for caller-controlled elapsed time, retaining its style.
@@ -261,37 +340,54 @@ impl Spinner {
         fallback: Style,
     ) -> Segment<'static> {
         Segment::new(
-            self.frame_at(elapsed),
+            self.frames
+                .get(self.frame_index_at(elapsed))
+                .cloned()
+                .unwrap_or(Cow::Borrowed(" ")),
             Some(self.style.clone().unwrap_or(fallback)),
         )
     }
 
     /// Advance to the next frame and return the current frame.
-    pub fn next_frame(&mut self) -> &'static str {
+    /// The returned string borrows this spinner, including for owned frames.
+    pub fn next_frame(&mut self) -> &str {
         if self.frames.is_empty() {
             return " ";
         }
-        let frame = self.frames[self.frame_index];
+        let index = self.frame_index;
         self.frame_index = (self.frame_index + 1) % self.frames.len();
-        frame
+        self.frames[index].as_ref()
     }
 
     /// Get the current frame without advancing.
+    /// The returned string borrows this spinner; [`Self::render`] returns a
+    /// segment that remains valid after the spinner is dropped.
     #[must_use]
-    pub fn current_frame(&self) -> &'static str {
+    pub fn current_frame(&self) -> &str {
         if self.frames.is_empty() {
             return " ";
         }
-        self.frames[self.frame_index]
+        self.frames[self.frame_index].as_ref()
     }
 
     /// Render the current spinner frame as a segment.
     #[must_use]
     pub fn render(&self) -> Segment<'static> {
         Segment::new(
-            self.current_frame(),
+            self.frames
+                .get(self.frame_index)
+                .cloned()
+                .unwrap_or(Cow::Borrowed(" ")),
             Some(self.style.clone().unwrap_or_default()),
         )
+    }
+}
+
+impl std::str::FromStr for Spinner {
+    type Err = SpinnerError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::named(name)
     }
 }
 
@@ -314,12 +410,406 @@ impl RichMeasure for Spinner {
         let width = self
             .frames
             .iter()
-            .map(|frame| Text::new(*frame).natural_width())
+            .map(|frame| Text::new(frame.as_ref()).natural_width())
             .max()
             .unwrap_or(1);
         Measurement::exact(width).with_maximum(options.max_width)
     }
 }
+
+#[derive(Clone, Copy)]
+enum SpinnerFrameSet {
+    Characters(&'static str),
+    Frames(&'static [&'static str]),
+}
+
+impl SpinnerFrameSet {
+    fn to_frames(self) -> Vec<Cow<'static, str>> {
+        match self {
+            Self::Characters(frames) => frames
+                .char_indices()
+                .map(|(index, character)| {
+                    Cow::Borrowed(&frames[index..index + character.len_utf8()])
+                })
+                .collect(),
+            Self::Frames(frames) => frames.iter().copied().map(Cow::Borrowed).collect(),
+        }
+    }
+}
+
+type NamedSpinner = (&'static str, u64, SpinnerFrameSet);
+
+// Catalog data from Python Rich 13.9.4:
+// https://github.com/Textualize/rich/blob/v13.9.4/rich/_spinners.py
+// Source blob: d0bb1fe751677f0ee83fc6bb876ed72443fdcde7
+// Each entry retains the upstream name, interval in milliseconds, and frames.
+// Character strings are split on Unicode scalar boundaries, as in Python;
+// explicit frame lists retain their complete strings and trailing spaces.
+//
+// Original cli-spinners data is distributed under the MIT License:
+// Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (sindresorhus.com)
+// Copyright (c) 2020 Will McGugan
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+const NAMED_SPINNERS: &[NamedSpinner] = {
+    use SpinnerFrameSet::{Characters, Frames};
+    &[
+        (
+            "aesthetic",
+            80,
+            Frames(&[
+                "▰▱▱▱▱▱▱",
+                "▰▰▱▱▱▱▱",
+                "▰▰▰▱▱▱▱",
+                "▰▰▰▰▱▱▱",
+                "▰▰▰▰▰▱▱",
+                "▰▰▰▰▰▰▱",
+                "▰▰▰▰▰▰▰",
+                "▰▱▱▱▱▱▱",
+            ]),
+        ),
+        ("arc", 100, Characters("◜◠◝◞◡◟")),
+        ("arrow", 100, Characters("←↖↑↗→↘↓↙")),
+        (
+            "arrow2",
+            80,
+            Frames(&["⬆️ ", "↗️ ", "➡️ ", "↘️ ", "⬇️ ", "↙️ ", "⬅️ ", "↖️ "]),
+        ),
+        (
+            "arrow3",
+            120,
+            Frames(&["▹▹▹▹▹", "▸▹▹▹▹", "▹▸▹▹▹", "▹▹▸▹▹", "▹▹▹▸▹", "▹▹▹▹▸"]),
+        ),
+        ("balloon", 140, Characters(" .oO@* ")),
+        ("balloon2", 120, Characters(".oO°Oo.")),
+        (
+            "betaWave",
+            80,
+            Frames(&[
+                "ρββββββ",
+                "βρβββββ",
+                "ββρββββ",
+                "βββρβββ",
+                "ββββρββ",
+                "βββββρβ",
+                "ββββββρ",
+            ]),
+        ),
+        ("bounce", 120, Characters("⠁⠂⠄⠂")),
+        (
+            "bouncingBall",
+            80,
+            Frames(&[
+                "( ●    )",
+                "(  ●   )",
+                "(   ●  )",
+                "(    ● )",
+                "(     ●)",
+                "(    ● )",
+                "(   ●  )",
+                "(  ●   )",
+                "( ●    )",
+                "(●     )",
+            ]),
+        ),
+        (
+            "bouncingBar",
+            80,
+            Frames(&[
+                "[    ]", "[=   ]", "[==  ]", "[=== ]", "[ ===]", "[  ==]", "[   =]", "[    ]",
+                "[   =]", "[  ==]", "[ ===]", "[====]", "[=== ]", "[==  ]", "[=   ]",
+            ]),
+        ),
+        ("boxBounce", 120, Characters("▖▘▝▗")),
+        ("boxBounce2", 100, Characters("▌▀▐▄")),
+        ("christmas", 400, Characters("🌲🎄")),
+        ("circle", 120, Characters("◡⊙◠")),
+        ("circleHalves", 50, Characters("◐◓◑◒")),
+        ("circleQuarters", 120, Characters("◴◷◶◵")),
+        (
+            "clock",
+            100,
+            Frames(&[
+                "🕛 ", "🕐 ", "🕑 ", "🕒 ", "🕓 ", "🕔 ", "🕕 ", "🕖 ", "🕗 ", "🕘 ", "🕙 ", "🕚 ",
+            ]),
+        ),
+        ("dots", 80, Characters("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")),
+        ("dots10", 80, Characters("⢄⢂⢁⡁⡈⡐⡠")),
+        ("dots11", 100, Characters("⠁⠂⠄⡀⢀⠠⠐⠈")),
+        (
+            "dots12",
+            80,
+            Frames(&[
+                "⢀⠀", "⡀⠀", "⠄⠀", "⢂⠀", "⡂⠀", "⠅⠀", "⢃⠀", "⡃⠀", "⠍⠀", "⢋⠀", "⡋⠀", "⠍⠁", "⢋⠁", "⡋⠁",
+                "⠍⠉", "⠋⠉", "⠋⠉", "⠉⠙", "⠉⠙", "⠉⠩", "⠈⢙", "⠈⡙", "⢈⠩", "⡀⢙", "⠄⡙", "⢂⠩", "⡂⢘", "⠅⡘",
+                "⢃⠨", "⡃⢐", "⠍⡐", "⢋⠠", "⡋⢀", "⠍⡁", "⢋⠁", "⡋⠁", "⠍⠉", "⠋⠉", "⠋⠉", "⠉⠙", "⠉⠙", "⠉⠩",
+                "⠈⢙", "⠈⡙", "⠈⠩", "⠀⢙", "⠀⡙", "⠀⠩", "⠀⢘", "⠀⡘", "⠀⠨", "⠀⢐", "⠀⡐", "⠀⠠", "⠀⢀", "⠀⡀",
+            ]),
+        ),
+        ("dots2", 80, Characters("⣾⣽⣻⢿⡿⣟⣯⣷")),
+        ("dots3", 80, Characters("⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓")),
+        ("dots4", 80, Characters("⠄⠆⠇⠋⠙⠸⠰⠠⠰⠸⠙⠋⠇⠆")),
+        ("dots5", 80, Characters("⠋⠙⠚⠒⠂⠂⠒⠲⠴⠦⠖⠒⠐⠐⠒⠓⠋")),
+        ("dots6", 80, Characters("⠁⠉⠙⠚⠒⠂⠂⠒⠲⠴⠤⠄⠄⠤⠴⠲⠒⠂⠂⠒⠚⠙⠉⠁")),
+        ("dots7", 80, Characters("⠈⠉⠋⠓⠒⠐⠐⠒⠖⠦⠤⠠⠠⠤⠦⠖⠒⠐⠐⠒⠓⠋⠉⠈")),
+        ("dots8", 80, Characters("⠁⠁⠉⠙⠚⠒⠂⠂⠒⠲⠴⠤⠄⠄⠤⠠⠠⠤⠦⠖⠒⠐⠐⠒⠓⠋⠉⠈⠈")),
+        (
+            "dots8Bit",
+            80,
+            Characters(concat!(
+                "⠀⠁⠂⠃⠄⠅⠆⠇⡀⡁⡂⡃⡄⡅⡆⡇⠈⠉⠊⠋⠌⠍⠎⠏⡈⡉⡊⡋⡌⡍⡎⡏⠐⠑⠒⠓⠔⠕⠖⠗⡐⡑⡒⡓⡔⡕⡖⡗⠘⠙⠚⠛⠜⠝⠞⠟⡘⡙",
+                "⡚⡛⡜⡝⡞⡟⠠⠡⠢⠣⠤⠥⠦⠧⡠⡡⡢⡣⡤⡥⡦⡧⠨⠩⠪⠫⠬⠭⠮⠯⡨⡩⡪⡫⡬⡭⡮⡯⠰⠱⠲⠳⠴⠵⠶⠷⡰⡱⡲⡳⡴⡵⡶⡷⠸⠹⠺⠻",
+                "⠼⠽⠾⠿⡸⡹⡺⡻⡼⡽⡾⡿⢀⢁⢂⢃⢄⢅⢆⢇⣀⣁⣂⣃⣄⣅⣆⣇⢈⢉⢊⢋⢌⢍⢎⢏⣈⣉⣊⣋⣌⣍⣎⣏⢐⢑⢒⢓⢔⢕⢖⢗⣐⣑⣒⣓⣔⣕",
+                "⣖⣗⢘⢙⢚⢛⢜⢝⢞⢟⣘⣙⣚⣛⣜⣝⣞⣟⢠⢡⢢⢣⢤⢥⢦⢧⣠⣡⣢⣣⣤⣥⣦⣧⢨⢩⢪⢫⢬⢭⢮⢯⣨⣩⣪⣫⣬⣭⣮⣯⢰⢱⢲⢳⢴⢵⢶⢷",
+                "⣰⣱⣲⣳⣴⣵⣶⣷⢸⢹⢺⢻⢼⢽⢾⢿⣸⣹⣺⣻⣼⣽⣾⣿",
+            )),
+        ),
+        ("dots9", 80, Characters("⢹⢺⢼⣸⣇⡧⡗⡏")),
+        ("dqpb", 100, Characters("dqpb")),
+        ("earth", 180, Frames(&["🌍 ", "🌎 ", "🌏 "])),
+        ("flip", 70, Characters("___-``'´-___")),
+        (
+            "grenade",
+            80,
+            Frames(&[
+                "،   ", "′   ", " ´ ", " ‾ ", "  ⸌", "  ⸊", "  |", "  ⁎", "  ⁕", " ෴ ", "  ⁓",
+                "   ", "   ", "   ",
+            ]),
+        ),
+        ("growHorizontal", 120, Characters("▏▎▍▌▋▊▉▊▋▌▍▎")),
+        ("growVertical", 120, Characters("▁▃▄▅▆▇▆▅▄▃")),
+        ("hamburger", 100, Characters("☱☲☴")),
+        ("hearts", 100, Frames(&["💛 ", "💙 ", "💜 ", "💚 ", "❤️ "])),
+        ("layer", 150, Characters("-=≡")),
+        ("line", 130, Frames(&["-", "\\", "|", "/"])),
+        ("line2", 100, Characters("⠂-–—–-")),
+        (
+            "material",
+            17,
+            Frames(&[
+                "█▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "██▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "███▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "████▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "██████▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "██████▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "███████▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "████████▁▁▁▁▁▁▁▁▁▁▁▁",
+                "█████████▁▁▁▁▁▁▁▁▁▁▁",
+                "█████████▁▁▁▁▁▁▁▁▁▁▁",
+                "██████████▁▁▁▁▁▁▁▁▁▁",
+                "███████████▁▁▁▁▁▁▁▁▁",
+                "█████████████▁▁▁▁▁▁▁",
+                "██████████████▁▁▁▁▁▁",
+                "██████████████▁▁▁▁▁▁",
+                "▁██████████████▁▁▁▁▁",
+                "▁██████████████▁▁▁▁▁",
+                "▁██████████████▁▁▁▁▁",
+                "▁▁██████████████▁▁▁▁",
+                "▁▁▁██████████████▁▁▁",
+                "▁▁▁▁█████████████▁▁▁",
+                "▁▁▁▁██████████████▁▁",
+                "▁▁▁▁██████████████▁▁",
+                "▁▁▁▁▁██████████████▁",
+                "▁▁▁▁▁██████████████▁",
+                "▁▁▁▁▁██████████████▁",
+                "▁▁▁▁▁▁██████████████",
+                "▁▁▁▁▁▁██████████████",
+                "▁▁▁▁▁▁▁█████████████",
+                "▁▁▁▁▁▁▁█████████████",
+                "▁▁▁▁▁▁▁▁████████████",
+                "▁▁▁▁▁▁▁▁████████████",
+                "▁▁▁▁▁▁▁▁▁███████████",
+                "▁▁▁▁▁▁▁▁▁███████████",
+                "▁▁▁▁▁▁▁▁▁▁██████████",
+                "▁▁▁▁▁▁▁▁▁▁██████████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁████████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁███████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁██████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█████",
+                "█▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁████",
+                "██▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁███",
+                "██▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁███",
+                "███▁▁▁▁▁▁▁▁▁▁▁▁▁▁███",
+                "████▁▁▁▁▁▁▁▁▁▁▁▁▁▁██",
+                "█████▁▁▁▁▁▁▁▁▁▁▁▁▁▁█",
+                "█████▁▁▁▁▁▁▁▁▁▁▁▁▁▁█",
+                "██████▁▁▁▁▁▁▁▁▁▁▁▁▁█",
+                "████████▁▁▁▁▁▁▁▁▁▁▁▁",
+                "█████████▁▁▁▁▁▁▁▁▁▁▁",
+                "█████████▁▁▁▁▁▁▁▁▁▁▁",
+                "█████████▁▁▁▁▁▁▁▁▁▁▁",
+                "█████████▁▁▁▁▁▁▁▁▁▁▁",
+                "███████████▁▁▁▁▁▁▁▁▁",
+                "████████████▁▁▁▁▁▁▁▁",
+                "████████████▁▁▁▁▁▁▁▁",
+                "██████████████▁▁▁▁▁▁",
+                "██████████████▁▁▁▁▁▁",
+                "▁██████████████▁▁▁▁▁",
+                "▁██████████████▁▁▁▁▁",
+                "▁▁▁█████████████▁▁▁▁",
+                "▁▁▁▁▁████████████▁▁▁",
+                "▁▁▁▁▁████████████▁▁▁",
+                "▁▁▁▁▁▁███████████▁▁▁",
+                "▁▁▁▁▁▁▁▁█████████▁▁▁",
+                "▁▁▁▁▁▁▁▁█████████▁▁▁",
+                "▁▁▁▁▁▁▁▁▁█████████▁▁",
+                "▁▁▁▁▁▁▁▁▁█████████▁▁",
+                "▁▁▁▁▁▁▁▁▁▁█████████▁",
+                "▁▁▁▁▁▁▁▁▁▁▁████████▁",
+                "▁▁▁▁▁▁▁▁▁▁▁████████▁",
+                "▁▁▁▁▁▁▁▁▁▁▁▁███████▁",
+                "▁▁▁▁▁▁▁▁▁▁▁▁███████▁",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁███████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁███████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁████",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁███",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁███",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁██",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁██",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁██",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+                "▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁",
+            ]),
+        ),
+        ("monkey", 300, Frames(&["🙈 ", "🙈 ", "🙉 ", "🙊 "])),
+        (
+            "moon",
+            80,
+            Frames(&["🌑 ", "🌒 ", "🌓 ", "🌔 ", "🌕 ", "🌖 ", "🌗 ", "🌘 "]),
+        ),
+        ("noise", 100, Characters("▓▒░")),
+        ("pipe", 100, Characters("┤┘┴└├┌┬┐")),
+        ("point", 125, Frames(&["∙∙∙", "●∙∙", "∙●∙", "∙∙●", "∙∙∙"])),
+        (
+            "pong",
+            80,
+            Frames(&[
+                "▐⠂       ▌",
+                "▐⠈       ▌",
+                "▐ ⠂      ▌",
+                "▐ ⠠      ▌",
+                "▐  ⡀     ▌",
+                "▐  ⠠     ▌",
+                "▐   ⠂    ▌",
+                "▐   ⠈    ▌",
+                "▐    ⠂   ▌",
+                "▐    ⠠   ▌",
+                "▐     ⡀  ▌",
+                "▐     ⠠  ▌",
+                "▐      ⠂ ▌",
+                "▐      ⠈ ▌",
+                "▐       ⠂▌",
+                "▐       ⠠▌",
+                "▐       ⡀▌",
+                "▐      ⠠ ▌",
+                "▐      ⠂ ▌",
+                "▐     ⠈  ▌",
+                "▐     ⠂  ▌",
+                "▐    ⠠   ▌",
+                "▐    ⡀   ▌",
+                "▐   ⠠    ▌",
+                "▐   ⠂    ▌",
+                "▐  ⠈     ▌",
+                "▐  ⠂     ▌",
+                "▐ ⠠      ▌",
+                "▐ ⡀      ▌",
+                "▐⠠       ▌",
+            ]),
+        ),
+        ("runner", 140, Frames(&["🚶 ", "🏃 "])),
+        (
+            "shark",
+            120,
+            Frames(&[
+                "▐|\\____________▌",
+                "▐_|\\___________▌",
+                "▐__|\\__________▌",
+                "▐___|\\_________▌",
+                "▐____|\\________▌",
+                "▐_____|\\_______▌",
+                "▐______|\\______▌",
+                "▐_______|\\_____▌",
+                "▐________|\\____▌",
+                "▐_________|\\___▌",
+                "▐__________|\\__▌",
+                "▐___________|\\_▌",
+                "▐____________|\\▌",
+                "▐____________/|▌",
+                "▐___________/|_▌",
+                "▐__________/|__▌",
+                "▐_________/|___▌",
+                "▐________/|____▌",
+                "▐_______/|_____▌",
+                "▐______/|______▌",
+                "▐_____/|_______▌",
+                "▐____/|________▌",
+                "▐___/|_________▌",
+                "▐__/|__________▌",
+                "▐_/|___________▌",
+                "▐/|____________▌",
+            ]),
+        ),
+        ("simpleDots", 400, Frames(&[".  ", ".. ", "...", "   "])),
+        (
+            "simpleDotsScrolling",
+            200,
+            Frames(&[".  ", ".. ", "...", " ..", "  .", "   "]),
+        ),
+        ("smiley", 200, Frames(&["😄 ", "😝 "])),
+        ("squareCorners", 180, Characters("◰◳◲◱")),
+        ("squish", 100, Characters("╫╪")),
+        ("star", 70, Characters("✶✸✹✺✹✷")),
+        ("star2", 80, Characters("+x*")),
+        ("toggle", 250, Characters("⊶⊷")),
+        ("toggle10", 100, Characters("㊂㊀㊁")),
+        ("toggle11", 50, Characters("⧇⧆")),
+        ("toggle12", 120, Characters("☗☖")),
+        ("toggle13", 80, Characters("=*-")),
+        ("toggle2", 80, Characters("▫▪")),
+        ("toggle3", 120, Characters("□■")),
+        ("toggle4", 100, Characters("■□▪▫")),
+        ("toggle5", 100, Characters("▮▯")),
+        ("toggle6", 300, Characters("ဝ၀")),
+        ("toggle7", 80, Characters("⦾⦿")),
+        ("toggle8", 100, Characters("◍◌")),
+        ("toggle9", 100, Characters("◉◎")),
+        ("triangle", 50, Characters("◢◣◤◥")),
+        (
+            "weather",
+            100,
+            Frames(&[
+                "☀️ ", "☀️ ", "☀️ ", "🌤 ", "⛅️ ", "🌥 ", "☁️ ", "🌧 ", "🌨 ", "🌧 ", "🌨 ", "🌧 ", "🌨 ",
+                "⛈ ", "🌨 ", "🌧 ", "🌨 ", "☁️ ", "🌥 ", "⛅️ ", "🌤 ", "☀️ ", "☀️ ",
+            ]),
+        ),
+    ]
+};
 
 /// A progress bar with percentage, ETA, and customizable appearance.
 #[derive(Debug, Clone)]
