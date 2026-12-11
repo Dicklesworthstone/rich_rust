@@ -372,8 +372,11 @@ mod tests {
                 [(0, source.chars().count())],
                 "{source:?}"
             );
-            assert!(style_ranges(&text, &console.get_style("json.key")).is_empty());
-            assert!(style_ranges(&text, &console.get_style("json.bool_true")).is_empty());
+            assert_eq!(style_ranges(&text, &console.get_style("json.key")), []);
+            assert_eq!(
+                style_ranges(&text, &console.get_style("json.bool_true")),
+                []
+            );
         }
 
         for whitespace in ["", " ", "\t", "\r", "\n", " \t\r\n"] {
@@ -395,7 +398,7 @@ mod tests {
             let source = format!("\"key\"{whitespace}:");
             let mut text = Text::new(source);
             JsonHighlighter::new().highlight(&console, &mut text);
-            assert!(style_ranges(&text, &console.get_style("json.key")).is_empty());
+            assert_eq!(style_ranges(&text, &console.get_style("json.key")), []);
         }
     }
 
