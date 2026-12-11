@@ -66,6 +66,130 @@ fn has_bold_ansi(output: &str) -> bool {
     })
 }
 
+mod rule_composition {
+    use super::*;
+    use rich_rust::cells::cell_len;
+
+    #[test]
+    fn measured_rules_size_fitting_panels_columns_and_table_cells() {
+        let console = Console::builder()
+            .width(20)
+            .safe_box(false)
+            .file(Box::new(std::io::sink()))
+            .build();
+        let rule = Rule::new().character("=-");
+        let panel = Panel::default().expand(false).with_measurable(&rule);
+        assert_eq!(console.measure(&panel, None), Measurement::exact(5));
+        assert_eq!(
+            console.export_renderable_text(&panel),
+            "╭───╮\n│ = │\n╰───╯\n",
+        );
+
+        let columns = Columns::default()
+            .push_measurable(&rule)
+            .push_measurable(Text::new("wide"))
+            .column_count(2)
+            .gutter(1)
+            .expand(false);
+        assert_eq!(console.measure(&columns, None), Measurement::exact(6));
+        assert_eq!(console.export_renderable_text(&columns), "= wide");
+
+        let mut table = Table::grid();
+        table.add_row_cells([TableEntry::measurable(&rule)]);
+        assert_eq!(console.measure(&table, None), Measurement::exact(1));
+        assert_eq!(console.export_renderable_text(&table), "=\n");
+    }
+
+    #[test]
+    fn themed_rules_reflow_inside_layouts_without_losing_title_styles() {
+        let console = Console::builder()
+            .width(21)
+            .height(3)
+            .safe_box(false)
+            .theme(
+                Theme::from_style_definitions(
+                    [("rule.line", "red"), ("rule.text", "bold blue")],
+                    true,
+                )
+                .unwrap(),
+            )
+            .file(Box::new(std::io::sink()))
+            .build();
+        let mut title = Text::new("界\tready\nnow");
+        title.tab_size = 4;
+        title.stylize(
+            0,
+            1,
+            Style::parse("not bold underline yellow link https://example.test/report").unwrap(),
+        );
+        let rule = Rule::with_title(title).character("=-");
+        let layout =
+            Layout::from_renderable(Panel::default().square().padding(0).with_renderable(&rule));
+        let check = |line_style: &str, title_style: &str, linked_style: &str| {
+            for (width, body) in [
+                (9, "│界  rea│"),
+                (17, "│ 界  ready now │"),
+                (21, "│=- 界  ready now =-│"),
+                (9, "│界  rea│"),
+            ] {
+                let options = console.options().update_dimensions(width, 3);
+                let output = layout.render(&console, &options);
+                let plain: String = output.iter().map(|segment| segment.text.as_ref()).collect();
+                let rows = plain.lines().collect::<Vec<_>>();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0], format!("┌{}┐", "─".repeat(width - 2)));
+                assert_eq!(rows[1], body);
+                assert_eq!(rows[2], format!("└{}┘", "─".repeat(width - 2)));
+                assert!(rows.iter().all(|row| cell_len(row) == width));
+                let linked = output
+                    .iter()
+                    .find(|segment| segment.text.contains('界'))
+                    .unwrap();
+                assert_eq!(linked.style, Some(Style::parse(linked_style).unwrap()));
+                let title = output
+                    .iter()
+                    .find(|segment| segment.text.contains("rea"))
+                    .unwrap();
+                assert_eq!(title.style, Some(Style::parse(title_style).unwrap()));
+                if width == 21 {
+                    let line = output.iter().find(|segment| segment.text == "=-").unwrap();
+                    assert_eq!(line.style, Some(Style::parse(line_style).unwrap()));
+                }
+            }
+        };
+        check(
+            "red",
+            "bold blue",
+            "not bold underline yellow link https://example.test/report",
+        );
+        {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions(
+                    [("rule.line", "green"), ("rule.text", "italic cyan")],
+                    true,
+                )
+                .unwrap(),
+                true,
+            );
+            check(
+                "green",
+                "italic cyan",
+                "not bold italic underline yellow link https://example.test/report",
+            );
+        }
+        check(
+            "red",
+            "bold blue",
+            "not bold underline yellow link https://example.test/report",
+        );
+        assert!(
+            layout
+                .render(&console, &console.options().update_dimensions(21, 0))
+                .is_empty()
+        );
+    }
+}
+
 mod owned_debug_values {
     use super::*;
     use rich_rust::measure::RichMeasure;
