@@ -783,6 +783,28 @@ returns; the current operation applies the latest request before it finishes.
 Redundant refresh calls coalesce, and `is_started()` reports the requested state.
 Fields retain styles and hyperlinks, remain literal text, and survive task reset.
 
+`TextColumn` combines several snapshot values without a custom callback:
+
+```rust
+use rich_rust::prelude::*;
+
+let column = TextColumn::with_markup(
+    "[progress.description]{task.description}[/] \
+     {task.completed:>4d}/{task.total} {task.percentage:5.1f}% \
+     {task.fields[filename]}",
+).expect("valid progress template");
+```
+
+`TextColumn::new` keeps template text literal; `with_markup` enables template
+markup and resolves its styles against the rendering Console. Task descriptions
+and fields are inserted afterward, preserving their spans and hyperlinks even
+when their text contains brackets or braces. Formatting supports alignment,
+cell widths, text precision, exact integer counts, and fractional percentages,
+rates, and durations in seconds. Use `{{` and `}}` for literal braces.
+Unknown metrics and missing fields show `?`, customizable with `.missing(...)`.
+Invalid fields or format specifications return `TextColumnError` at construction.
+The documented format grammar is a useful subset of Python's formatting syntax.
+
 ### Iterator and I/O Tracking
 
 ```rust

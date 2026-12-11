@@ -228,6 +228,16 @@ snapshots, unlocked callbacks, styled fields, and shared column allocations;
 `tests/e2e_live.rs` covers custom-column reconfiguration and final pipe output.
 Other Progress tests cover clock behavior and concurrent updates.
 
+`src/renderables/progress/text_column.rs` exercises declarative snapshot
+formatting with exact large integer counts, fractional metrics, elapsed/remaining
+seconds, flags, escaped braces, missing styled values, and malformed templates.
+Composition cases retain literal task data, metadata, links, scoped themes,
+component style overrides, and Unicode cell padding/cropping. Repeated and empty
+fields, internal marker collisions, optional highlighters, multiple live task
+updates, narrow widths, and final noninteractive output are also covered.
+These tests specify the documented Rust format subset without claiming a
+complete implementation of Python's format language.
+
 Semantic-style regressions in `src/renderables/progress.rs` and `column.rs`
 specify active and scoped Console themes, explicit empty style overrides,
 standalone palettes, metadata retention, the custom `render_with_console` hook,

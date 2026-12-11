@@ -420,6 +420,8 @@ mod tests {
     fn test_iso8601_exact_component_spans_match_python_rich_13_9_4() {
         use crate::theme::Theme;
 
+        type ExpectedSpans = &'static [(&'static str, usize, usize)];
+
         const NAMES: &[&str] = &[
             "date", "time", "timezone", "year", "month", "week", "day", "hour", "minute", "second",
             "frac", "ms", "hyphen",
@@ -442,7 +444,7 @@ mod tests {
         // Independently extracted with Python re from the official Rich 13.9.4
         // ISO8601Highlighter patterns. Named captures are kept in group order,
         // including nested component captures and the first extended hyphen.
-        let cases: &[(&str, &[(&str, usize, usize)])] = &[
+        let cases: &[(&str, ExpectedSpans)] = &[
             ("2008-08", &[("year", 0, 4), ("month", 5, 7)]),
             (
                 "20080830",
@@ -661,7 +663,7 @@ mod tests {
         // Upstream exposes only optional component styles for year/month.
         let mut month = Text::new("2024-12");
         ISO8601Highlighter::new().highlight(&console, &mut month);
-        assert!(month.spans().is_empty());
+        assert_eq!(month.spans(), []);
     }
 
     #[test]
@@ -872,7 +874,7 @@ mod tests {
         );
         let disabled = override_console.render_str(SOURCE, &options.with_highlight(false));
         assert_eq!(disabled.plain(), SOURCE);
-        assert!(disabled.spans().is_empty());
+        assert_eq!(disabled.spans(), []);
 
         let logger = RichLogger::new(Arc::clone(&console))
             .show_time(false)

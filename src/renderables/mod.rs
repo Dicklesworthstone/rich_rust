@@ -137,7 +137,8 @@ pub use progress::{
     MofNCompleteColumn, Progress, ProgressBar, ProgressColumn, ProgressError, ProgressIter,
     ProgressIterator, ProgressReader, ProgressWriter, Spinner, SpinnerColumn, SpinnerError,
     TaskFieldColumn, TaskId, TaskOptions, TaskProgressColumn, TaskSnapshot, TaskTotalUpdate,
-    TaskUpdate, TimeElapsedColumn, TimeRemainingColumn, TotalFileSizeColumn, TransferSpeedColumn,
+    TaskUpdate, TextColumn, TextColumnError, TimeElapsedColumn, TimeRemainingColumn,
+    TotalFileSizeColumn, TransferSpeedColumn,
 };
 pub use rule::Rule;
 pub use screen::Screen;

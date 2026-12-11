@@ -227,10 +227,10 @@ pub mod prelude {
         ProgressIter, ProgressIterator, ProgressReader, ProgressWriter, Region, RenderableAlign,
         RenderablePadding, Row, Rule, Screen, SharedLayout, Spinner, SpinnerColumn, SpinnerError,
         Styled, Table, TableEntry, TaskFieldColumn, TaskId, TaskOptions, TaskProgressColumn,
-        TaskSnapshot, TaskTotalUpdate, TaskUpdate, TimeElapsedColumn, TimeRemainingColumn,
-        TotalFileSizeColumn, Traceback, TracebackFrame, TransferSpeedColumn, Tree, TreeGuides,
-        TreeNode, VerticalAlign, VerticalAlignMethod, align_text, inspect, install_panic_hook,
-        print_exception,
+        TaskSnapshot, TaskTotalUpdate, TaskUpdate, TextColumn, TextColumnError, TimeElapsedColumn,
+        TimeRemainingColumn, TotalFileSizeColumn, Traceback, TracebackFrame, TransferSpeedColumn,
+        Tree, TreeGuides, TreeNode, VerticalAlign, VerticalAlignMethod, align_text, inspect,
+        install_panic_hook, print_exception,
     };
     pub use crate::segment::{
         ControlCode, ControlType, Segment, escape_control_codes, strip_control_codes,

@@ -21,11 +21,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod column;
+mod text_column;
 mod tracking;
 pub use column::{
     BarColumn, ConfiguredColumn, DescriptionColumn, MofNCompleteColumn, ProgressColumn,
     SpinnerColumn, TaskFieldColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn,
 };
+pub use text_column::{TextColumn, TextColumnError};
 pub use tracking::{ProgressIter, ProgressIterator, ProgressReader, ProgressWriter};
 
 /// Resolve semantic defaults only at rendering time. An explicitly supplied

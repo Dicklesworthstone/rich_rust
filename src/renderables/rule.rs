@@ -708,8 +708,9 @@ mod tests {
             console.measure(&rule, Some(console.options().update_height(0))),
             Measurement::exact(1),
         );
-        assert!(
-            Renderable::render(&rule, &console, &console.options().update_height(0)).is_empty()
+        assert_eq!(
+            Renderable::render(&rule, &console, &console.options().update_height(0)),
+            []
         );
         for (width, expected) in [
             (0, "\n"),

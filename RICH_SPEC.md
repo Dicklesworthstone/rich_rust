@@ -3347,6 +3347,25 @@ hyperlinks, and task resets retain fields. Built-in columns provide descriptions
 bars, spinners, percentages, counts, elapsed/remaining time, file sizes, and
 transfer rates. These are Rust interfaces, not a claim of full Python API parity.
 
+`TextColumn` compiles declarative templates from snapshot descriptions, custom
+fields, identifiers, counts, percentages, rates, elapsed/remaining seconds, and
+task flags. `new` keeps literal template text; `with_markup` validates markup at
+construction and resolves its styles against the active Console on every render.
+Replacement values are inserted after markup parsing, retaining source text,
+base/span styles, hyperlink IDs, and metadata. Dynamic markup tag attributes
+are rejected; a styled field can supply a dynamic hyperlink directly.
+The supported format grammar is `:[align][width][.precision][type]` with
+`<`, `>`, or `^` alignment, terminal-cell text width/precision, optional `s`,
+exact `u64` decimal counts with optional `d`, and decimal floating values with
+optional `f`. An explicit `f` defaults to six fractional digits. Numeric zero
+padding retains a leading minus sign. Width is bounded at 4096 and precision
+at 64. Nested fields, unsupported conversions, and invalid specifications fail
+with a typed error before rendering. Unavailable metrics and absent keys use
+a styled configurable fallback (`?` by default); unknown totals also make the
+percentage unavailable. Zero totals remain 100 percent. The column supports
+base styling, alignment, optional highlighters, and standard table-column
+configuration without reading a new clock or holding the task mutex.
+
 `Progress::track` creates an iterator task, deriving its total only from an exact
 size hint. Counts advance for consumed items, including yielded errors and items
 skipped by iterator methods, before application processing. `ProgressIterator`
