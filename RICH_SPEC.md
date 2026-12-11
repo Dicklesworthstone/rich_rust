@@ -4638,6 +4638,13 @@ The alternate screen must be active on this console. A screen switch or resize
 during preparation invalidates the update. After a change to split geometry or
 terminal dimensions, repaint the full layout so all panes move together.
 
+`Console::screen(hide_cursor)` opens a scoped interactive screen and returns
+a `ScreenGuard`. A Live session or a second screen on the same Console returns
+`WouldBlock`. Pipes and scoped captures return `Unsupported`. Guard updates
+accept a new viewport between frames and reject a replaced screen. Cleanup
+attempts each owned control independently and preserves subsequent explicit
+cursor or screen changes. `finish()` reports the first delivery error.
+
 ### 17.12 Update Content and Pane Constraints
 
 The Rust API supports changing existing named panes without replacing their

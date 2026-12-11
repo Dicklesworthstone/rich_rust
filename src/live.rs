@@ -393,6 +393,8 @@ impl Live {
     /// while another capture is active or completing shutdown, before changing
     /// the display. Reuse the active Console, disable both redirection options,
     /// or retry after its final stop completes.
+    /// A [`Console::screen`] guard on this console also returns
+    /// [`io::ErrorKind::WouldBlock`] until the guard is released.
     /// With `refresh = true`, a nested display immediately redraws the shared
     /// frame as well. If that redraw fails, only this startup's registration
     /// is rolled back; the enclosing display remains active.
@@ -413,6 +415,7 @@ impl Live {
             if self.inner.started.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            self.inner.console.check_screen_guard()?;
             // An existing driver retains its original capture policy. New
             // roots reserve process stdio before registration or terminal
             // writes, so refusal cannot undo another Console's cursor state.

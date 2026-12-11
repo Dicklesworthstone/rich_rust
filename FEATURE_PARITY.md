@@ -550,6 +550,11 @@ backgrounds, collapsed markers, and fixed guide alphabets.
 
 ## Live / Layout / Logging
 
+`Console::screen` provides manual full-screen rendering with automatic
+cleanup. The `screen_guard_` cases in `tests/e2e_live.rs` exercise clipped
+repaints, resizing, Live exclusion, replacement screens, captures and pipes,
+failed writes, and panic unwinding.
+
 Nested Live starts honor an immediate refresh, and nested or out-of-order stops
 redraw surviving displays without waiting for another tick. Recursive refreshes
 from a Live callback join the enclosing frame after application locks are

@@ -1305,6 +1305,161 @@ fn failing_live_console(
 }
 
 #[test]
+fn screen_guard_repaints_resized_frames_and_restores_on_unwind() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    console.set_size(Some(rich_rust::console::ConsoleDimensions {
+        width: 4,
+        height: 2,
+    }));
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let screen = console.screen(true).unwrap();
+        assert_eq!(
+            screen.update(&Text::new("界"), None).unwrap(),
+            Region::new(0, 0, 4, 2)
+        );
+        console.set_width(Some(3));
+        let region = Region::new(1, 1, 9, 4);
+        assert_eq!(
+            screen.update(&Text::new("x"), Some(region)).unwrap(),
+            Region::new(1, 1, 2, 1)
+        );
+        panic!("dashboard interrupted");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(
+        buffer.contents(),
+        "\x1b[?1049h\x1b[?25l\x1b[1;1H界  \x1b[2;1H    \x1b[2;2Hx \x1b[?25h\x1b[?1049l"
+    );
+    assert_eq!(
+        console
+            .update_screen(&Text::new("late"), None)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn screen_guard_excludes_live_and_other_screen_owners_until_finish() {
+    use std::io::ErrorKind::WouldBlock;
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let live = Live::with_options(console.clone(), lifecycle_options());
+    let screen = console.screen(false).unwrap();
+    assert_eq!(console.screen(true).unwrap_err().kind(), WouldBlock);
+    thread::scope(|scope| {
+        let blocked = scope.spawn(|| live.start(false)).join().unwrap();
+        assert_eq!(blocked.unwrap_err().kind(), WouldBlock);
+    });
+    assert!(!live.is_started());
+    assert_eq!(buffer.contents(), "\x1b[?1049h");
+    // A capture cannot intercept cleanup of an already active screen.
+    assert!(console.capture(|_| screen.finish().unwrap()).is_empty());
+    assert_eq!(buffer.contents(), "\x1b[?1049h\x1b[?1049l");
+    live.start(false).unwrap();
+    assert_eq!(console.screen(false).unwrap_err().kind(), WouldBlock);
+    live.stop().unwrap();
+    console.set_alt_screen(true).unwrap();
+    assert_eq!(console.screen(false).unwrap_err().kind(), WouldBlock);
+    console.set_alt_screen(false).unwrap();
+    console.screen(true).unwrap().finish().unwrap();
+}
+
+#[test]
+fn screen_guard_preserves_explicit_cursor_and_screen_replacements() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    console.show_cursor(false).unwrap();
+    buffer.clear();
+    console.screen(true).unwrap().finish().unwrap();
+    assert_eq!(buffer.contents(), "\x1b[?1049h\x1b[?1049l");
+    console.show_cursor(true).unwrap();
+    let screen = console.screen(true).unwrap();
+    console.set_alt_screen(false).unwrap();
+    console.set_alt_screen(true).unwrap();
+    console.show_cursor(false).unwrap();
+    buffer.clear();
+    assert_eq!(
+        screen.update(&Text::new("stale"), None).unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    drop(screen);
+    assert!(buffer.contents().is_empty());
+    console.show_cursor(true).unwrap();
+    console.set_alt_screen(false).unwrap();
+}
+
+#[test]
+fn screen_guard_rejects_pipes_and_captures_without_control_output() {
+    let buffer = SharedBuffer::new();
+    let console = lifecycle_console(&buffer);
+    let pipe = pipe_console(buffer.clone());
+    assert_eq!(
+        pipe.screen(true).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    let captured = console.capture(|c| {
+        assert_eq!(
+            c.screen(true).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    });
+    assert!(captured.is_empty());
+    assert!(buffer.contents().is_empty());
+}
+
+#[test]
+fn screen_guard_rolls_back_failed_entry_and_attempts_both_exit_commands() {
+    use std::io::ErrorKind::BrokenPipe;
+    let buffer = SharedBuffer::new();
+    let failure = Arc::new(Mutex::new(Some(LiveWriteFailure::Flush)));
+    let console = failing_live_console(&buffer, &failure);
+    assert_eq!(console.screen(true).unwrap_err().kind(), BrokenPipe);
+    assert_eq!(
+        buffer.contents(),
+        "\x1b[?1049h\x1b[?25l\x1b[?25h\x1b[?1049l"
+    );
+    buffer.clear();
+    let screen = console.screen(true).unwrap();
+    *failure.lock().unwrap() = Some(LiveWriteFailure::Text("\x1b[?25h"));
+    assert_eq!(screen.finish().unwrap_err().kind(), BrokenPipe);
+    assert_eq!(buffer.contents(), "\x1b[?1049h\x1b[?25l\x1b[?1049l");
+    console.show_cursor(true).unwrap();
+    console.screen(true).unwrap().finish().unwrap();
+}
+
+#[test]
+fn screen_guard_attempts_exit_after_panicking_cursor_writer() {
+    struct PanicOnShow(SharedBuffer);
+    impl Write for PanicOnShow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert_ne!(bytes, b"\x1b[?25h", "cursor writer panicked");
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(true)
+        .file(Box::new(PanicOnShow(buffer.clone())))
+        .build();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _screen = console.screen(true).unwrap();
+        panic!("original panic");
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"original panic")
+    );
+    assert!(buffer.contents().ends_with("\x1b[?1049l"));
+    console.screen(false).unwrap().finish().unwrap();
+}
+
+#[test]
 fn test_live_failed_cursor_start_rolls_back_and_same_handle_retries() {
     let buffer = SharedBuffer::new();
     let failure = Arc::new(Mutex::new(Some(LiveWriteFailure::Text("\x1b[?25l"))));

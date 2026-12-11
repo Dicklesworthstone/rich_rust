@@ -197,7 +197,7 @@ pub mod prelude {
     };
     pub use crate::console::{
         CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT, Console, ConsoleOptions, ExportHtmlOptions,
-        ExportSvgOptions, LogLevel, LogOptions, PrintItem, PrintOptions,
+        ExportSvgOptions, LogLevel, LogOptions, PrintItem, PrintOptions, ScreenGuard,
     };
     pub use crate::emoji::EmojiVariant;
     pub use crate::filesize::{
@@ -254,8 +254,8 @@ pub use color::{
     Color, ColorSystem, ColorTriplet, ColorType, DEFAULT_TERMINAL_THEME, DIMMED_MONOKAI, MONOKAI,
     NIGHT_OWLISH, SVG_EXPORT_THEME, TerminalTheme,
 };
-pub use console::Console;
 pub use console::{CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT, ExportHtmlOptions, ExportSvgOptions};
+pub use console::{Console, ScreenGuard};
 pub use highlighter::{ISO8601Highlighter, JsonHighlighter};
 pub use live::{Live, LiveOptions, VerticalOverflowMethod};
 pub use logging::RichLogger;

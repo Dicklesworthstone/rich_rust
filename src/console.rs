@@ -135,6 +135,62 @@ pub(crate) struct ScreenSession {
     dimensions: usize,
 }
 
+/// An alternate screen opened by [`Console::screen`].
+///
+/// Dropping the guard restores the terminal, including during unwinding.
+/// Use [`finish`](Self::finish) to receive cleanup errors.
+#[derive(Debug)]
+#[must_use = "dropping the guard restores the primary screen"]
+pub struct ScreenGuard<'a> {
+    console: &'a Console,
+    screen: Option<usize>,
+    hidden_cursor: Option<usize>,
+}
+
+impl ScreenGuard<'_> {
+    /// Repaint the current viewport or a clipped region of it. A resize
+    /// between calls is allowed, but a replacement screen is never painted.
+    pub fn update(
+        &self,
+        renderable: &dyn Renderable,
+        region: Option<Region>,
+    ) -> io::Result<Region> {
+        let session = self.console.screen_session()?;
+        if self.screen != Some(session.screen) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "screen replaced",
+            ));
+        }
+        self.console.update_screen_in(session, renderable, region)
+    }
+
+    /// Restore the cursor and primary screen, reporting the first I/O error.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.restore()
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        let Some(screen) = self.screen.take() else {
+            return Ok(());
+        };
+        let console = self.console;
+        let _transition = console.live_transition();
+        let mut file = lock_recover(&console.file);
+        lock_recover(&console.live_state).screen_guard = false;
+        // Explicit controls may have superseded either setting independently.
+        let show = self.hidden_cursor == Some(console.cursor_generation.load(Ordering::Relaxed));
+        let leave = console.screen_generation.load(Ordering::Relaxed) == screen;
+        console.restore_screen(&mut *file, show, leave)
+    }
+}
+
+impl Drop for ScreenGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
 /// Options for rendering.
 #[derive(Debug, Clone)]
 pub struct ConsoleOptions {
@@ -464,6 +520,7 @@ pub trait RenderHook: Send + Sync {
 struct LiveState {
     entries: Vec<Weak<LiveInner>>,
     driver: Option<Weak<LiveInner>>,
+    screen_guard: bool,
 }
 
 struct PreparedRenderHooks {
@@ -649,6 +706,9 @@ pub struct Console {
     // Odd while the console's own writer is on the alternate screen. Changes
     // under the writer lock so prepared region updates cannot cross sessions.
     screen_generation: AtomicUsize,
+    // Odd when hidden. Track explicit cursor changes separately from screen
+    // switches so a guard restores only the cursor it hid.
+    cursor_generation: AtomicUsize,
     /// Recording buffer.
     buffer: Mutex<RecordingBuffer>,
     /// Cached terminal detection.
@@ -744,6 +804,7 @@ impl Console {
             },
             file: Mutex::new(file),
             screen_generation: AtomicUsize::new(0),
+            cursor_generation: AtomicUsize::new(0),
             buffer: Mutex::new(RecordingBuffer::default()),
             is_terminal,
             detected_color_system,
@@ -1114,6 +1175,16 @@ impl Console {
         lock_recover(&self.live_transition)
     }
 
+    pub(crate) fn check_screen_guard(&self) -> io::Result<()> {
+        if lock_recover(&self.live_state).screen_guard {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "an alternate screen guard owns this console",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_live(&self, live: &Arc<LiveInner>) -> bool {
         let mut state = lock_recover(&self.live_state);
         state.entries.retain(|entry| entry.strong_count() > 0);
@@ -1256,6 +1327,101 @@ impl Console {
         }
     }
 
+    /// Enter a full-screen session without running a Live refresh loop.
+    ///
+    /// The returned guard restores the primary screen on return or unwind.
+    /// If requested, it hides a visible cursor for the duration of the session.
+    /// A Live display or another active screen on this console returns
+    /// [`io::ErrorKind::WouldBlock`]. Noninteractive output and scoped captures
+    /// return [`io::ErrorKind::Unsupported`] without issuing terminal commands.
+    ///
+    /// ```no_run
+    /// use rich_rust::prelude::*;
+    /// let console = Console::new();
+    /// let screen = console.screen(true)?;
+    /// screen.update(&Text::new("Building"), None)?;
+    /// screen.update(&Text::new("Done"), Some(Region::new(0, 0, 12, 1)))?;
+    /// screen.finish()?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn screen(&self, hide_cursor: bool) -> io::Result<ScreenGuard<'_>> {
+        let capturing = OUTPUT_SCOPES.with_borrow(|stack| {
+            stack.iter().any(|frame| {
+                std::ptr::eq(frame.console, self) && frame.kind == OutputScopeKind::Capture
+            })
+        });
+        if !self.is_interactive() || capturing {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "screen requires an interactive output outside scoped capture",
+            ));
+        }
+        let _transition = self.live_transition();
+        self.check_screen_guard()?;
+        let mut file = lock_recover(&self.file);
+        if self.live_driver().is_some() || self.screen_generation.load(Ordering::Relaxed) % 2 == 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a display already owns this console",
+            ));
+        }
+        let hide = hide_cursor
+            && self
+                .cursor_generation
+                .load(Ordering::Relaxed)
+                .is_multiple_of(2);
+        let mut controls = vec![ControlCode::new(ControlType::EnableAltScreen)];
+        if hide {
+            controls.push(ControlCode::new(ControlType::HideCursor));
+        }
+        // A custom writer can fail after accepting part of a command, or
+        // during flush. Roll back before another display can take ownership.
+        let entered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.write_segments_raw(&mut *file, &[Segment::control(controls)], true)
+        }));
+        if !matches!(entered, Ok(Ok(()))) {
+            let _ = self.restore_screen(&mut *file, hide, true);
+            match entered {
+                Ok(result) => result?,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        lock_recover(&self.live_state).screen_guard = true;
+        Ok(ScreenGuard {
+            console: self,
+            screen: Some(self.screen_generation.load(Ordering::Relaxed)),
+            hidden_cursor: hide.then(|| self.cursor_generation.load(Ordering::Relaxed)),
+        })
+    }
+
+    fn restore_screen(&self, file: &mut impl Write, show: bool, leave: bool) -> io::Result<()> {
+        let mut result = Ok(());
+        let mut panic = None;
+        for kind in [
+            show.then_some(ControlType::ShowCursor),
+            leave.then_some(ControlType::DisableAltScreen),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // A panicking cursor writer must not skip leaving the screen.
+            let command = Segment::control(vec![ControlCode::new(kind)]);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.write_segments_raw(file, &[command], true)
+            })) {
+                Ok(written) => result = result.and(written),
+                Err(payload) if panic.is_none() => panic = Some(payload),
+                Err(_) => {}
+            }
+        }
+        if let Some(payload) = panic
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(payload);
+        }
+        result
+    }
+
     /// Repaint an arbitrary renderable on the active alternate screen.
     ///
     /// Pass `None` to replace the whole screen, or a zero-based cell rectangle
@@ -1273,7 +1439,15 @@ impl Console {
         renderable: &dyn Renderable,
         region: Option<Region>,
     ) -> io::Result<Region> {
-        let session = self.screen_session()?;
+        self.update_screen_in(self.screen_session()?, renderable, region)
+    }
+
+    fn update_screen_in(
+        &self,
+        session: ScreenSession,
+        renderable: &dyn Renderable,
+        region: Option<Region>,
+    ) -> io::Result<Region> {
         let options = self.options();
         let size = options.size;
         let requested = region.unwrap_or(Region::new(0, 0, size.width, size.height));
@@ -2386,9 +2560,17 @@ impl Console {
                 }
                 crate::segment::ControlType::ShowCursor => {
                     write!(writer, "\x1b[?25h")?;
+                    if console_output {
+                        self.cursor_generation.fetch_and(!1, Ordering::Relaxed);
+                    }
                 }
                 crate::segment::ControlType::HideCursor => {
                     write!(writer, "\x1b[?25l")?;
+                    if console_output {
+                        let previous = self.cursor_generation.load(Ordering::Relaxed);
+                        self.cursor_generation
+                            .store(previous.wrapping_add(2) | 1, Ordering::Relaxed);
+                    }
                 }
                 crate::segment::ControlType::EnableAltScreen => {
                     write!(writer, "\x1b[?1049h")?;

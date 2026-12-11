@@ -1277,6 +1277,18 @@ and disposal of replaced content outside the layout lock. Updates made during a
 render appear in later snapshots. `snapshot()` returns an independently editable
 layout that shares the pane renderables.
 
+For a dashboard you repaint manually, keep the alternate screen open with
+a guard. Dropping it restores the terminal on an early return or unwind.
+Call `finish()` to check for cleanup errors.
+
+```rust
+let screen = console.screen(true)?;
+screen.update(&layout, None)?;
+layout["right"].update(Text::new("Download complete"));
+layout.refresh_screen(&console, "right")?;
+screen.finish()?;
+```
+
 On the alternate screen, `layout.refresh_screen(&console, "right")?` redraws
 the named pane after a content update. Redraw the full layout when the terminal
 size, visibility, or split constraints change. To repaint another renderable,
@@ -2093,7 +2105,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Terminal control renderable (`Control`) + control-code helpers
 - Progress bars with an animated pulse for unknown totals in `BarColumn`, spinners, shared tasks, custom columns/fields, and iterator/I/O tracking
 - Live updating / dynamic refresh (`Live`)
-- Layout engine (`Layout`) with bounded integer allocation and named alternate-screen refresh
+- Layout engine (`Layout`), scoped alternate screens (`Console::screen`) and named pane refresh
 - Logging handler integration (`RichLogger`)
 - HTML/SVG export (`Console::export_html` / `Console::export_svg`)
 - Syntax highlighting (feature `syntax`) (see `FEATURE_PARITY.md` for remaining parity gaps)
