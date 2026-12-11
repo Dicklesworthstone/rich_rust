@@ -1835,6 +1835,12 @@ struct Table {
 
 ### 9.2 Column Width Calculation (CRITICAL ALGORITHM)
 
+When automatic columns shrink, the renderer first reserves their natural
+minimum widths if all fit. Text contributes its longest word, unwrapped text
+its longest line, and measured children their stated minimum. Hidden rows of a
+height-limited Markdown table contribute the same bounds as visible rows.
+In tighter viewports the existing fixed-width and no-wrap priorities apply.
+
 This is the most complex algorithm in Rich. It determines how to distribute available width among columns.
 
 The Rust implementation allocates positive-ratio columns before content-driven

@@ -2088,7 +2088,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Markup (`[bold red]text[/]`), styles, colors, hyperlinks, and ANSI decoding
 - Styled `Text` composition and literal-separator splitting that preserve spans and hyperlinks
 - Tables, panels, rules, trees, columns, padding, alignment
-- Natural Table measurement and measured nested cells for composed layouts
+- Tables preserve whole words, wide glyphs and measured child minimums whenever they fit
 - Owned/borrowed renderable Tree labels and Columns entries, with multiline layout
 - Terminal control renderable (`Control`) + control-code helpers
 - Progress bars with an animated pulse for unknown totals in `BarColumn`, spinners, shared tasks, custom columns/fields, and iterator/I/O tracking

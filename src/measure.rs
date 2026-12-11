@@ -238,10 +238,9 @@ impl Text {
             .max()
             .unwrap_or(0)
     }
-}
 
-impl RichMeasure for Text {
-    fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+    /// Width bounds also used by standalone tables without an active console.
+    pub(crate) fn natural_measurement(&self) -> Measurement {
         let maximum = self.natural_width();
         let minimum = self
             .plain()
@@ -250,6 +249,12 @@ impl RichMeasure for Text {
             .max()
             .unwrap_or(maximum);
         Measurement::new(minimum, maximum)
+    }
+}
+
+impl RichMeasure for Text {
+    fn rich_measure(&self, _console: &Console, _options: &ConsoleOptions) -> Measurement {
+        self.natural_measurement()
     }
 }
 

@@ -3,7 +3,7 @@
 //! A [`Table`] renders data in a grid with configurable columns,
 //! optional headers/footers, and flexible styling. Tables support:
 //!
-//! - Automatic column width calculation
+//! - Automatic sizing that keeps words and measured children intact when they fit
 //! - Fixed, minimum, and maximum column widths
 //! - Text wrapping and overflow handling
 //! - Header and footer rows
@@ -561,7 +561,7 @@ struct TableRenderOptions<'a> {
     max_width: usize,
     safe_box: bool,
     height: Option<usize>,
-    omitted_row_widths: &'a [usize],
+    omitted_row_widths: &'a [Measurement],
 }
 
 /// Resolve semantic defaults once per render without cloning the table's rows.
@@ -1035,7 +1035,6 @@ impl<'a> Table<'a> {
         index: usize,
         available: usize,
         accumulated: Measurement,
-        text_size: &impl Fn(&Text) -> Measurement,
         child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
     ) -> (Measurement, bool) {
         let column = &self.columns[index];
@@ -1053,7 +1052,10 @@ impl<'a> Table<'a> {
             .chain(self.show_footer.then_some(&column.footer));
         for entry in entries {
             let cell = match entry {
-                TableEntry::Text(cell) => text_size(&cell.content),
+                TableEntry::Text(cell) if cell.content.no_wrap || column.no_wrap => {
+                    Measurement::exact(cell.content.natural_width())
+                }
+                TableEntry::Text(cell) => cell.content.natural_measurement(),
                 TableEntry::Measurable(child) => child_size(child.as_ref(), budget),
                 TableEntry::Renderable(_) => {
                     flexible = true;
@@ -1083,7 +1085,7 @@ impl<'a> Table<'a> {
     fn calculate_widths_with(
         &self,
         max_width: usize,
-        omitted_row_widths: &[usize],
+        omitted_row_widths: &[Measurement],
         child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
     ) -> Vec<usize> {
         if self.columns.is_empty() {
@@ -1099,23 +1101,19 @@ impl<'a> Table<'a> {
         // Unknown children share leftover space. Measured children contribute
         // natural widths without being rendered during allocation.
         let mut flexible_cells = Vec::new();
+        let mut natural_minimums = Vec::with_capacity(num_cols);
         let mut widths: Vec<usize> = self
             .columns
             .iter()
             .enumerate()
             .map(|(index, column)| {
-                // Only allocation needs the natural maximum; the parent-facing
-                // measurement also scans words to report a useful minimum.
                 let (measurement, unmeasured) = self.measure_column(
                     index,
                     available,
-                    Measurement::new(
-                        0,
-                        omitted_row_widths.get(index).copied().unwrap_or_default(),
-                    ),
-                    &|text| Measurement::exact(text.natural_width()),
+                    omitted_row_widths.get(index).copied().unwrap_or_default(),
                     child_size,
                 );
+                natural_minimums.push(measurement.minimum);
                 let width = measurement.maximum;
                 let maximum = column.max_width.unwrap_or(usize::MAX);
                 if unmeasured && width < maximum {
@@ -1134,7 +1132,7 @@ impl<'a> Table<'a> {
         // its dimensions; cropping the completed row is too late.
         let requested: u128 = widths.iter().map(|&width| width as u128).sum();
         if requested > available as u128 {
-            widths = self.collapse_widths(&widths, available);
+            widths = self.collapse_widths(&widths, natural_minimums, available);
         }
         let mut total: usize = widths.iter().sum();
         if !self.expand && self.width.is_none() && total < available && !flexible_cells.is_empty() {
@@ -1169,7 +1167,12 @@ impl<'a> Table<'a> {
     }
 
     /// Collapse column widths to fit available space.
-    fn collapse_widths(&self, widths: &[usize], available: usize) -> Vec<usize> {
+    fn collapse_widths(
+        &self,
+        widths: &[usize],
+        mut natural_minimums: Vec<usize>,
+        available: usize,
+    ) -> Vec<usize> {
         let mut total: u128 = widths.iter().map(|&width| width as u128).sum();
         if total <= available as u128 {
             return widths.to_vec();
@@ -1207,6 +1210,22 @@ impl<'a> Table<'a> {
                 widths = Cow::Owned(preferred);
                 total = preferred_total;
             }
+        }
+        // Use the same floors reported to fitting parents. Shrinking every
+        // column toward a single cell can otherwise split a short identifier
+        // or erase a wide glyph beside text that can wrap at spaces. Explicit
+        // constraints and no-wrap priority still apply when the words or
+        // measured children cannot all fit.
+        for (floor, &width) in natural_minimums.iter_mut().zip(widths.iter()) {
+            *floor = (*floor).min(width);
+        }
+        if natural_minimums
+            .iter()
+            .map(|&width| width as u128)
+            .sum::<u128>()
+            <= available as u128
+        {
+            minimums = natural_minimums;
         }
         let minimum_total: u128 = minimums.iter().map(|&width| width as u128).sum();
 
@@ -1380,14 +1399,14 @@ impl<'a> Table<'a> {
         self.render_prefix(None, max_width, None, &[])
     }
 
-    /// Render a visible prefix using the natural widths of any omitted text
+    /// Render a visible prefix using the natural width bounds of omitted text
     /// rows. Markdown measures the hidden suffix while consuming its events.
     pub(super) fn render_prefix(
         &self,
         active_console: Option<&Console>,
         max_width: usize,
         height: Option<usize>,
-        omitted_row_widths: &[usize],
+        omitted_row_widths: &[Measurement],
     ) -> Vec<Segment<'static>> {
         let fallback = OnceCell::new();
         let resolve_console =
@@ -2196,7 +2215,6 @@ impl Table<'_> {
                 index,
                 available,
                 column_widths.get(index).copied().unwrap_or_default(),
-                &|text| text.rich_measure(console, options),
                 &|child, width| Self::measure_child(child, console, options, width),
             );
             if flexible {
@@ -3940,7 +3958,7 @@ mod tests {
         }
 
         let flexible = Table::grid().with_columns(vec![Column::default(); 4]);
-        let widths = flexible.collapse_widths(&[usize::MAX; 4], usize::MAX);
+        let widths = flexible.collapse_widths(&[usize::MAX; 4], vec![1; 4], usize::MAX);
         assert_eq!(widths.iter().sum::<usize>(), usize::MAX);
         assert!(widths.iter().all(|&width| width >= 1));
     }
@@ -4068,6 +4086,108 @@ mod tests {
             .with_column(Column::default().vertical(VerticalAlign::Bottom))
             .with_row_cells(["M", "1\n2\n3\n4", "B"]);
         assert_eq!(grid.render_plain(40), "  1  \nM 2  \n  3  \n  4 B\n");
+    }
+
+    #[test]
+    fn automatic_collapse_keeps_short_labels_and_styled_wide_glyphs_visible() {
+        let description = "a b c d e f g h";
+        let style = Style::new().bold().link("https://example.com/label");
+        let table = Table::grid()
+            .with_row_cells([Text::new(description), Text::styled("界", style.clone())]);
+        // Python Rich Table.grid assigns these widths. A one-cell second
+        // column would replace the linked character with a blank.
+        for (width, first) in [(4, 2), (6, 4), (10, 8), (12, 10), (17, 15)] {
+            assert_eq!(table.calculate_widths(width), [first, 2]);
+            let output = table.render(width);
+            let label = output.iter().find(|segment| segment.text == "界").unwrap();
+            assert_eq!(label.style.as_ref(), Some(&style));
+            let plain: String = output.iter().map(|s| s.text.as_ref()).collect();
+            assert_eq!(plain.matches('界').count(), 1);
+            assert!(plain.lines().all(|line| cell_len(line) == width));
+        }
+        for (cells, expected) in [
+            ([description, "ready"], [5, 5]),
+            (["ready", description], [5, 5]),
+        ] {
+            let table = Table::grid().with_row_cells(cells);
+            assert_eq!(table.calculate_widths(10), expected);
+            assert!(
+                table
+                    .render_plain(10)
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains("ready")
+            );
+        }
+    }
+
+    #[test]
+    fn measured_minimum_is_usable_by_nested_children_without_repeating_callbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Child<'a>(&'a AtomicUsize);
+
+        impl RichMeasure for Child<'_> {
+            fn rich_measure(&self, _: &Console, _: &ConsoleOptions) -> Measurement {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Measurement::new(5, 8)
+            }
+        }
+
+        impl Renderable for Child<'_> {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                assert_eq!(options.max_width, 5);
+                vec![Segment::new("READY", None)]
+            }
+        }
+
+        let calls = AtomicUsize::new(0);
+        let table = Table::grid().padding(1, 0).with_row_cells([
+            TableEntry::from("one two six ten one two six ten"),
+            TableEntry::measurable(Child(&calls)),
+        ]);
+        let console = Console::builder().width(40).build();
+        let measured = table.rich_measure(&console, &console.options());
+        assert_eq!(measured.minimum, 9);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(
+            table
+                .render_plain(measured.minimum)
+                .starts_with("one READY\n")
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn column_floors_include_header_footer_and_individual_nonwrapping_cells() {
+        let table = Table::grid()
+            .show_header(true)
+            .with_columns([Column::new("A"), Column::new("HTTP").footer("READY")])
+            .with_row_cells(["a b c d e f g h", "ok"]);
+        assert_eq!(table.calculate_widths(8), [4, 4]);
+        let table = table.show_footer(true);
+        assert_eq!(table.calculate_widths(8), [3, 5]);
+        assert!(table.render_plain(8).ends_with("   READY\n"));
+
+        let mut status = Text::new("on air");
+        status.no_wrap = true;
+        let table = Table::grid().with_row_cells([Text::new("a b c d e f g h"), status]);
+        assert_eq!(table.calculate_widths(8), [2, 6]);
+        assert!(table.render_plain(8).starts_with("a on air\n"));
+    }
+
+    #[test]
+    fn hidden_rows_affect_prefix_collapse_through_both_width_bounds() {
+        let visible = Table::grid().padding(1, 0).with_row_cells(["a", "b"]);
+        let complete = visible.clone().with_row_cells(["a b c d e f g h", "ready"]);
+        let hidden = [Measurement::new(1, 15), Measurement::exact(5)];
+        for width in [7, 9, 11, 18, 21] {
+            let prefix = visible.render_prefix(None, width, Some(1), &hidden);
+            assert_eq!(prefix, complete.render_prefix(None, width, Some(1), &[]));
+            let plain: String = prefix.iter().map(|s| s.text.as_ref()).collect();
+            assert_eq!(plain, format!("a{}b    \n", " ".repeat(width - 6)));
+        }
     }
 
     #[test]

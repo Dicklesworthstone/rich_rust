@@ -103,6 +103,10 @@ borrowed segments, print options, cycle-break results and Live ownership.
 
 ## Renderables (Structured Output)
 
+Automatic table sizing reserves each column's measured minimum when the
+combined minimum fits. The Table tests cover linked wide glyphs, short status
+labels, nested child measurements, headers, footers and hidden Markdown rows.
+
 `Table<'a>` and `TableEntry<'a>` support borrowed children in body cells,
 headers, and footers, including `Pretty::new(&value)` and borrowed nested panels.
 Clones share renderables without eager formatting; natural measurement and the

@@ -1000,7 +1000,7 @@ impl Markdown {
         // Table state
         let mut table: Option<Table<'static>> = None;
         let mut table_rows_left = 0;
-        let mut omitted_row_widths: Vec<usize> = Vec::new();
+        let mut omitted_row_widths: Vec<Measurement> = Vec::new();
         let mut table_alignments: &[Alignment] = &[];
         let mut current_row: Vec<Text> = Vec::new();
         let mut cell_start = 0;
@@ -1488,11 +1488,12 @@ impl Markdown {
                         TagEnd::TableRow => {
                             if let Some(table) = &mut table {
                                 if table_rows_left == 0 {
-                                    omitted_row_widths.resize(table_alignments.len(), 0);
+                                    omitted_row_widths
+                                        .resize(table_alignments.len(), Measurement::zero());
                                     for (width, cell) in
                                         omitted_row_widths.iter_mut().zip(current_row.drain(..))
                                     {
-                                        *width = (*width).max(cell.natural_width());
+                                        *width = width.union(&cell.natural_measurement());
                                     }
                                 } else {
                                     table.add_row_cells(current_row.drain(..));
