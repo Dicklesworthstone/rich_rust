@@ -1040,6 +1040,17 @@ and exponent numbers. It highlights raw snippets without parsing or validating
 them. Console and RichLogger can select it independently; theme lookup occurs
 through the active Console on each highlighting call.
 
+`ISO8601Highlighter` also works without optional features. Its shared expressions
+match the complete input against Python Rich 13.9.4's supported date, time,
+zone, and timestamp forms, including an optional final LF. It preserves
+`iso8601.date`, `time`, and `timezone` captures followed by more specific
+component styles. Basic/extended separator rules, ordinal/week dates, expanded
+years, fractions, and upstream component names (`frac`, `ms`, `hyphen`) are
+retained. Numeric ranges are lexical checks: invalid calendar dates can still
+highlight. Embedded timestamps, leap seconds, `24:00`, comma fractions, and
+basic T-separated timestamps are not supported. Existing styles and links
+survive; scoped Console themes are resolved on each call.
+
 ### 7.1 ConsoleDimensions
 
 Rust exposes runtime width and height overrides through `Console::set_width`,

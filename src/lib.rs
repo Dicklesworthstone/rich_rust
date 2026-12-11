@@ -205,7 +205,8 @@ pub mod prelude {
         decimal_with_precision, format_size, format_speed,
     };
     pub use crate::highlighter::{
-        Highlighter, JsonHighlighter, NullHighlighter, RegexHighlighter, ReprHighlighter,
+        Highlighter, ISO8601Highlighter, JsonHighlighter, NullHighlighter, RegexHighlighter,
+        ReprHighlighter,
     };
     pub use crate::interactive::{
         Choice, Confirm, FloatPrompt, IntPrompt, Pager, Prompt, PromptError, Select, Status,
@@ -254,7 +255,7 @@ pub use color::{
 };
 pub use console::Console;
 pub use console::{CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT, ExportHtmlOptions, ExportSvgOptions};
-pub use highlighter::JsonHighlighter;
+pub use highlighter::{ISO8601Highlighter, JsonHighlighter};
 pub use live::{Live, LiveOptions, VerticalOverflowMethod};
 pub use logging::RichLogger;
 #[cfg(feature = "tracing")]

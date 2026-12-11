@@ -1344,6 +1344,29 @@ Token colors come from the active `json.*` theme styles. Keys receive `json.key`
 over their string style, and existing unrelated styles and hyperlinks survive.
 Use `Highlighter::highlight` on a `Text` to reuse the result in other renderables.
 
+### Highlighting Dates and Timestamps
+
+`ISO8601Highlighter` highlights a complete date, time, or timestamp with the
+active theme's `iso8601.date`, `iso8601.time`, and `iso8601.timezone` styles.
+It is available with default features and works with Console, per-print
+options, and RichLogger:
+
+```rust
+use rich_rust::{Console, ISO8601Highlighter};
+
+let console = Console::builder()
+    .highlighter(ISO8601Highlighter::new())
+    .build();
+console.print("2026-12-11T09:30:00.125-05:00");
+```
+
+The supported forms match Python Rich 13.9.4, including basic, ordinal, and
+week dates and extended timestamps. Matching covers the entire input, with
+an optional final line feed; it does not extract timestamps embedded in a
+larger message. This is lexical highlighting, not calendar validation.
+Component styles such as `iso8601.year` and `iso8601.second` can override the
+date/time colors while existing text styles and hyperlinks survive.
+
 ### Logging
 
 ```rust

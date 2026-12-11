@@ -32,6 +32,14 @@ it does not validate or reformat input. These cases supplement the existing
 `text/highlighter_repr` and parsed-JSON fixtures without replacing them or
 claiming complete upstream highlighter parity.
 
+ISO8601Highlighter regressions compare exact ordered named spans against
+independently extracted Python Rich 13.9.4 expectations for 24 supported forms,
+both with and without the optional final LF. Additional cases cover numeric
+range boundaries, lexical/calendar differences, Unicode and whole-input
+rejection, scoped themes, component precedence, inherited links, and public
+Console/PrintOptions/RichLogger integration. These are default-feature Rust
+tests, not additional serialized conformance fixtures.
+
 Text overflow cases in `src/text.rs` and `tests/e2e_text.rs` check wrapping
 around oversized words, trailing whitespace, styled continuations and explicit
 no-wrap printing. The ellipsis uses this crate's existing three-dot spelling.

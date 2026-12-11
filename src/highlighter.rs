@@ -277,6 +277,98 @@ impl Highlighter for JsonHighlighter {
     }
 }
 
+// Python Rich 13.9.4 rich/highlighter.py, ISO8601Highlighter. Keep the
+// component captures in source order: date/time styles are applied before
+// their more specific components. Python's `$` also accepts a final LF;
+// consume that optional terminator outside every capture to preserve its
+// behavior with Rust regex end anchors. The conditional separator expression
+// is split into its two equivalent alternatives to avoid conditional groups.
+const ISO8601_HIGHLIGHTS: &[&str] = &[
+    // Calendar month, basic calendar date, and ordinal date.
+    r"\A(?P<year>[0-9]{4})-(?P<month>1[0-2]|0[1-9])\n?\z",
+    r"\A(?P<date>(?P<year>[0-9]{4})(?P<month>1[0-2]|0[1-9])(?P<day>3[01]|0[1-9]|[12][0-9]))\n?\z",
+    r"\A(?P<date>(?P<year>[0-9]{4})-?(?P<day>36[0-6]|3[0-5][0-9]|[12][0-9]{2}|0[1-9][0-9]|00[1-9]))\n?\z",
+    // Week and week-day dates retain upstream's independently optional hyphens.
+    r"\A(?P<date>(?P<year>[0-9]{4})-?W(?P<week>5[0-3]|[1-4][0-9]|0[1-9]))\n?\z",
+    r"\A(?P<date>(?P<year>[0-9]{4})-?W(?P<week>5[0-3]|[1-4][0-9]|0[1-9])-?(?P<day>[1-7]))\n?\z",
+    // Hours/minutes, basic hours/minutes/seconds, and time-zone designators.
+    r"\A(?P<time>(?P<hour>2[0-3]|[01][0-9]):?(?P<minute>[0-5][0-9]))\n?\z",
+    r"\A(?P<time>(?P<hour>2[0-3]|[01][0-9])(?P<minute>[0-5][0-9])(?P<second>[0-5][0-9]))\n?\z",
+    r"\A(?P<timezone>Z|[+-](?:2[0-3]|[01][0-9])(?::?[0-5][0-9])?)\n?\z",
+    r"\A(?P<time>(?P<hour>2[0-3]|[01][0-9])(?P<minute>[0-5][0-9])(?P<second>[0-5][0-9]))(?P<timezone>Z|[+-](?:2[0-3]|[01][0-9])(?::?[0-5][0-9])?)\n?\z",
+    // A space-separated date/time is either entirely basic or entirely extended.
+    r"\A(?P<date>(?P<year>[0-9]{4})(?P<month>1[0-2]|0[1-9])(?P<day>3[01]|0[1-9]|[12][0-9])) (?P<time>(?P<hour>2[0-3]|[01][0-9])(?P<minute>[0-5][0-9])(?P<second>[0-5][0-9]))\n?\z",
+    r"\A(?P<date>(?P<year>[0-9]{4})(?P<hyphen>-)(?P<month>1[0-2]|0[1-9])-(?P<day>3[01]|0[1-9]|[12][0-9])) (?P<time>(?P<hour>2[0-3]|[01][0-9]):(?P<minute>[0-5][0-9]):(?P<second>[0-5][0-9]))\n?\z",
+    // XML Schema date, time, and dateTime forms. Fractions intentionally use
+    // upstream's distinct `frac` (time) and `ms` (dateTime) theme names.
+    r"\A(?P<date>(?P<year>-?(?:[1-9][0-9]*)?[0-9]{4})-(?P<month>1[0-2]|0[1-9])-(?P<day>3[01]|0[1-9]|[12][0-9]))(?P<timezone>Z|[+-](?:2[0-3]|[01][0-9]):[0-5][0-9])?\n?\z",
+    r"\A(?P<time>(?P<hour>2[0-3]|[01][0-9]):(?P<minute>[0-5][0-9]):(?P<second>[0-5][0-9])(?P<frac>\.[0-9]+)?)(?P<timezone>Z|[+-](?:2[0-3]|[01][0-9]):[0-5][0-9])?\n?\z",
+    r"\A(?P<date>(?P<year>-?(?:[1-9][0-9]*)?[0-9]{4})-(?P<month>1[0-2]|0[1-9])-(?P<day>3[01]|0[1-9]|[12][0-9]))T(?P<time>(?P<hour>2[0-3]|[01][0-9]):(?P<minute>[0-5][0-9]):(?P<second>[0-5][0-9])(?P<ms>\.[0-9]+)?)(?P<timezone>Z|[+-](?:2[0-3]|[01][0-9]):[0-5][0-9])?\n?\z",
+];
+
+static ISO8601_HIGHLIGHTER: LazyLock<RegexHighlighter> = LazyLock::new(|| {
+    RegexHighlighter::new("iso8601.", ISO8601_HIGHLIGHTS)
+        .expect("built-in ISO8601 highlighter regexes must be valid")
+});
+
+/// Highlight a complete date, time, or timestamp using Python Rich's ISO8601 forms.
+///
+/// The entire input must match one supported form, apart from an optional final
+/// line feed. Embedded timestamps, surrounding spaces, and multiple lines do
+/// not match. The original source, existing styles, and hyperlinks are preserved.
+/// This highlighter is available with default features.
+///
+/// Supported forms match Python Rich 13.9.4:
+///
+/// - Calendar months (`2008-08`), basic dates (`20080830`), ordinal dates
+///   (`2008-243`, `2008243`), and week/week-day dates (`2008-W35`, `2008W356`).
+/// - Hours/minutes (`17:21`, `1721`), basic times (`172159`, `172159+07`), and
+///   standalone zones (`Z`, `+07`, `-0700`, `+07:00`).
+/// - Space-separated dates/times (`20080830 172159`, `2008-08-30 17:21:59`),
+///   requiring consistent basic or extended separators and no time zone.
+/// - Extended XML Schema dates, times, and `T`-separated timestamps
+///   (`2008-08-30`, `01:45:36.123`, `2008-08-30T01:45:36.123Z`). These accept
+///   optional `Z` or `+HH:MM`/`-HH:MM` zones; dates also accept negative or
+///   expanded years. Fractions require a period and one or more ASCII digits.
+///
+/// Numeric ranges are checked, but calendar validity is not: `2023-02-31` and
+/// `2023-366` still receive styles. Unsupported forms include leap seconds,
+/// `24:00`, comma fractions, and basic `T`-separated timestamps. This is lexical
+/// highlighting, not date parsing or complete ISO8601 validation.
+///
+/// The active theme's `iso8601.date`, `iso8601.time`, and `iso8601.timezone`
+/// styles provide the default colors. Optional `year`, `month`, `week`, `day`,
+/// `hour`, `minute`, `second`, `frac`, `ms`, and `hyphen` styles under the same
+/// prefix override their containing date/time spans. `frac` styles fractions
+/// in standalone times; `ms` styles fractions in timestamps. Calendar months
+/// expose only `year` and `month`, so they need those optional styles to show
+/// colors. Style names are resolved on every call, including scoped themes.
+///
+/// ```rust
+/// use rich_rust::{Console, ISO8601Highlighter};
+///
+/// let console = Console::builder()
+///     .highlighter(ISO8601Highlighter::new())
+///     .build();
+/// console.print("2026-12-11T09:30:00.125-05:00");
+/// ```
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ISO8601Highlighter;
+
+impl ISO8601Highlighter {
+    /// Create an ISO8601 highlighter. Compiled expressions are shared.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Highlighter for ISO8601Highlighter {
+    fn highlight(&self, console: &Console, text: &mut Text) {
+        ISO8601_HIGHLIGHTER.highlight(console, text);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +414,477 @@ mod tests {
             .filter(|span| &span.style == style)
             .map(|span| (span.start, span.end))
             .collect()
+    }
+
+    #[test]
+    fn test_iso8601_exact_component_spans_match_python_rich_13_9_4() {
+        use crate::theme::Theme;
+
+        const NAMES: &[&str] = &[
+            "date", "time", "timezone", "year", "month", "week", "day", "hour", "minute", "second",
+            "frac", "ms", "hyphen",
+        ];
+        let theme = Theme::new(
+            Some(
+                NAMES
+                    .iter()
+                    .map(|name| {
+                        (
+                            format!("iso8601.{name}"),
+                            Style::new().link(format!("https://example.com/iso/{name}")),
+                        )
+                    })
+                    .collect(),
+            ),
+            false,
+        );
+        let console = Console::builder().theme(theme).build();
+        // Independently extracted with Python re from the official Rich 13.9.4
+        // ISO8601Highlighter patterns. Named captures are kept in group order,
+        // including nested component captures and the first extended hyphen.
+        let cases: &[(&str, &[(&str, usize, usize)])] = &[
+            ("2008-08", &[("year", 0, 4), ("month", 5, 7)]),
+            (
+                "20080830",
+                &[
+                    ("date", 0, 8),
+                    ("year", 0, 4),
+                    ("month", 4, 6),
+                    ("day", 6, 8),
+                ],
+            ),
+            ("2008-243", &[("date", 0, 8), ("year", 0, 4), ("day", 5, 8)]),
+            ("2008243", &[("date", 0, 7), ("year", 0, 4), ("day", 4, 7)]),
+            (
+                "2008-W35",
+                &[("date", 0, 8), ("year", 0, 4), ("week", 6, 8)],
+            ),
+            ("2008W35", &[("date", 0, 7), ("year", 0, 4), ("week", 5, 7)]),
+            (
+                "2008-W35-6",
+                &[
+                    ("date", 0, 10),
+                    ("year", 0, 4),
+                    ("week", 6, 8),
+                    ("day", 9, 10),
+                ],
+            ),
+            (
+                "2008W356",
+                &[
+                    ("date", 0, 8),
+                    ("year", 0, 4),
+                    ("week", 5, 7),
+                    ("day", 7, 8),
+                ],
+            ),
+            ("17:21", &[("time", 0, 5), ("hour", 0, 2), ("minute", 3, 5)]),
+            ("1721", &[("time", 0, 4), ("hour", 0, 2), ("minute", 2, 4)]),
+            (
+                "172159",
+                &[
+                    ("time", 0, 6),
+                    ("hour", 0, 2),
+                    ("minute", 2, 4),
+                    ("second", 4, 6),
+                ],
+            ),
+            ("Z", &[("timezone", 0, 1)]),
+            ("+07", &[("timezone", 0, 3)]),
+            ("-0700", &[("timezone", 0, 5)]),
+            ("+07:00", &[("timezone", 0, 6)]),
+            (
+                "172159+07",
+                &[
+                    ("time", 0, 6),
+                    ("hour", 0, 2),
+                    ("minute", 2, 4),
+                    ("second", 4, 6),
+                    ("timezone", 6, 9),
+                ],
+            ),
+            (
+                "172159Z",
+                &[
+                    ("time", 0, 6),
+                    ("hour", 0, 2),
+                    ("minute", 2, 4),
+                    ("second", 4, 6),
+                    ("timezone", 6, 7),
+                ],
+            ),
+            (
+                "20080830 172159",
+                &[
+                    ("date", 0, 8),
+                    ("year", 0, 4),
+                    ("month", 4, 6),
+                    ("day", 6, 8),
+                    ("time", 9, 15),
+                    ("hour", 9, 11),
+                    ("minute", 11, 13),
+                    ("second", 13, 15),
+                ],
+            ),
+            (
+                "2008-08-30 17:21:59",
+                &[
+                    ("date", 0, 10),
+                    ("year", 0, 4),
+                    ("hyphen", 4, 5),
+                    ("month", 5, 7),
+                    ("day", 8, 10),
+                    ("time", 11, 19),
+                    ("hour", 11, 13),
+                    ("minute", 14, 16),
+                    ("second", 17, 19),
+                ],
+            ),
+            (
+                "2008-08-30",
+                &[
+                    ("date", 0, 10),
+                    ("year", 0, 4),
+                    ("month", 5, 7),
+                    ("day", 8, 10),
+                ],
+            ),
+            (
+                "-12008-08-30+07:00",
+                &[
+                    ("date", 0, 12),
+                    ("year", 0, 6),
+                    ("month", 7, 9),
+                    ("day", 10, 12),
+                    ("timezone", 12, 18),
+                ],
+            ),
+            (
+                "01:45:36",
+                &[
+                    ("time", 0, 8),
+                    ("hour", 0, 2),
+                    ("minute", 3, 5),
+                    ("second", 6, 8),
+                ],
+            ),
+            (
+                "01:45:36.123+07:00",
+                &[
+                    ("time", 0, 12),
+                    ("hour", 0, 2),
+                    ("minute", 3, 5),
+                    ("second", 6, 8),
+                    ("frac", 8, 12),
+                    ("timezone", 12, 18),
+                ],
+            ),
+            (
+                "2008-08-30T01:45:36.123Z",
+                &[
+                    ("date", 0, 10),
+                    ("year", 0, 4),
+                    ("month", 5, 7),
+                    ("day", 8, 10),
+                    ("time", 11, 23),
+                    ("hour", 11, 13),
+                    ("minute", 14, 16),
+                    ("second", 17, 19),
+                    ("ms", 19, 23),
+                    ("timezone", 23, 24),
+                ],
+            ),
+        ];
+
+        for &(source, expected) in cases {
+            for ending in ["", "\n"] {
+                let source = format!("{source}{ending}");
+                let mut text = Text::new(&source);
+                ISO8601Highlighter::new().highlight(&console, &mut text);
+                let actual: Vec<_> = text
+                    .spans()
+                    .iter()
+                    .map(|span| {
+                        let name = NAMES
+                            .iter()
+                            .find(|name| {
+                                console.get_style(&format!("iso8601.{name}")) == span.style
+                            })
+                            .unwrap();
+                        (*name, span.start, span.end)
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "{source:?}");
+                assert_eq!(text.plain(), source);
+            }
+        }
+    }
+
+    #[test]
+    fn test_iso8601_range_edges_and_lexical_not_calendar_validation() {
+        let console = Console::new();
+        for source in [
+            "0000-01-01",
+            "9999-12-31",
+            "12345-12-31Z",
+            "-0001-01-01",
+            "2024-001",
+            "2024-366",
+            "2024W01",
+            "2024-W53-7",
+            "2024W53-7",
+            "2024-W537",
+            "00:00",
+            "23:59",
+            "2024",
+            "000000",
+            "235959",
+            "+00",
+            "-23:59",
+            "+2359",
+            "00:00:00.0Z",
+            "23:59:59.1234567890123456789-23:59",
+            "235959+2359",
+            "2024-12-31T23:59:59.9+00:00",
+            // These are intentionally lexical matches, not valid calendar dates.
+            "2023-02-29",
+            "2023-02-31",
+            "2023-366",
+            "2021-W53-7",
+        ] {
+            let mut text = Text::new(source);
+            ISO8601Highlighter::new().highlight(&console, &mut text);
+            assert!(!text.spans().is_empty(), "{source:?}");
+            assert_eq!(text.plain(), source);
+        }
+
+        // Upstream exposes only optional component styles for year/month.
+        let mut month = Text::new("2024-12");
+        ISO8601Highlighter::new().highlight(&console, &mut month);
+        assert!(month.spans().is_empty());
+    }
+
+    #[test]
+    fn test_iso8601_rejects_invalid_ranges_unsupported_forms_and_unicode_boundaries() {
+        let console = Console::new();
+        let inherited = Style::new().italic().link("https://example.com/original");
+        for source in [
+            "",
+            "2024-00",
+            "2024-13",
+            "2024-00-01",
+            "2024-13-01",
+            "2024-01-00",
+            "2024-01-32",
+            "2024-000",
+            "2024-367",
+            "2024-W00",
+            "2024-W54",
+            "2024-W01-0",
+            "2024-W01-8",
+            "24:00",
+            "23:60",
+            "23:59:60",
+            "+24",
+            "+23:60",
+            "23:59:59.",
+            "23:59:59,123",
+            "172159.1",
+            "2008-08-30T24:00:00",
+            "20080830 17:21:59",
+            "2008-08-30 172159",
+            "20080830T172159Z",
+            "2008-08-30T17:21",
+            "2008-08-30t17:21:59z",
+            "2008-08-30 17:21:59Z",
+            "2008-08-30T17:21:59+07",
+            "23:59:59+07",
+            "2008-8-30",
+            "+12008-08-30",
+            "02008-08-30",
+            "2024-01-01+0000",
+            "2008-08-30\r\n",
+            "2008-08-30\n\n",
+            " 2008-08-30",
+            "2008-08-30 ",
+            "at 2008-08-30T17:21:59Z",
+            "2008-08-30\n17:21:59",
+            "界2008-08-30",
+            "2008-08-30🙂",
+            "2008-08-30\u{301}",
+            "٢٠٠٨-08-30",
+            "２００８-08-30",
+        ] {
+            let mut text = Text::styled(source, inherited.clone());
+            let original_spans = text.spans().to_vec();
+            ISO8601Highlighter::new().highlight(&console, &mut text);
+            assert_eq!(text.spans(), original_spans, "{source:?}");
+            assert_eq!(text.plain(), source);
+            assert_eq!(text.len(), source.chars().count());
+            assert_eq!(text.style(), &inherited);
+        }
+    }
+
+    #[test]
+    fn test_iso8601_component_precedence_scoped_themes_and_existing_links() {
+        use crate::style::Attributes;
+        use crate::theme::Theme;
+
+        const SOURCE: &str = "2024-12-31T23:59:58.123-05:30";
+        let console = Console::new();
+        let highlighter = ISO8601Highlighter::new();
+        let inherited = Style::new()
+            .bold()
+            .italic()
+            .underline()
+            .link("https://example.com/timestamp");
+        let mut text = Text::styled(SOURCE, inherited.clone());
+        text.stylize(11, 13, Style::new().link("https://example.com/hour"));
+        let original_spans = text.spans().to_vec();
+        {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions(
+                    [
+                        ("iso8601.year", "not bold green"),
+                        ("iso8601.ms", "dim red"),
+                    ],
+                    false,
+                )
+                .unwrap(),
+                true,
+            );
+            highlighter.highlight(&console, &mut text);
+            assert_eq!(text.plain(), SOURCE);
+            assert_eq!(text.style(), &inherited);
+            assert_eq!(&text.spans()[..original_spans.len()], original_spans);
+
+            let mut position = 0;
+            for segment in text.render("") {
+                let style = segment.style.as_ref().unwrap();
+                for _ in segment.text.chars() {
+                    assert!(style.attributes.contains(Attributes::ITALIC));
+                    assert!(style.attributes.contains(Attributes::UNDERLINE));
+                    assert_eq!(
+                        style.link.as_deref(),
+                        Some(if (11..13).contains(&position) {
+                            "https://example.com/hour"
+                        } else {
+                            "https://example.com/timestamp"
+                        })
+                    );
+                    if position < 4 {
+                        assert_eq!(style.color, console.get_style("iso8601.year").color);
+                        assert!(!style.attributes.contains(Attributes::BOLD));
+                    } else if position < 10 {
+                        assert_eq!(style.color, console.get_style("iso8601.date").color);
+                    } else if (11..19).contains(&position) {
+                        assert_eq!(style.color, console.get_style("iso8601.time").color);
+                    } else if (19..23).contains(&position) {
+                        assert_eq!(style.color, console.get_style("iso8601.ms").color);
+                        assert!(style.attributes.contains(Attributes::DIM));
+                    } else if position >= 23 {
+                        assert_eq!(style.color, console.get_style("iso8601.timezone").color);
+                    }
+                    position += 1;
+                }
+            }
+            assert_eq!(position, SOURCE.len());
+        }
+
+        // Compiled expressions are shared, while style resolution stays per call.
+        let mut restored = Text::new(SOURCE);
+        highlighter.highlight(&console, &mut restored);
+        assert_eq!(restored.spans().len(), 3);
+        assert_eq!(
+            style_ranges(&restored, &console.get_style("iso8601.date")),
+            [(0, 10)]
+        );
+        assert_eq!(
+            style_ranges(&restored, &console.get_style("iso8601.time")),
+            [(11, 23)]
+        );
+        assert_eq!(
+            style_ranges(&restored, &console.get_style("iso8601.timezone")),
+            [(23, 29)]
+        );
+    }
+
+    #[test]
+    fn test_iso8601_console_print_options_and_logger_integration() {
+        use crate::console::PrintOptions;
+        use crate::logging::RichLogger;
+        use crate::segment::Segment;
+
+        const SOURCE: &str = "2026-12-11T09:30:00.125-05:00";
+        let console = Console::builder()
+            .width(80)
+            .highlighter(crate::ISO8601Highlighter::new())
+            .file(Box::new(std::io::sink()))
+            .build()
+            .shared();
+        let assert_output = |segments: &[Segment<'_>]| {
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert_eq!(plain.trim_end(), SOURCE);
+            for (name, expected) in [
+                ("iso8601.date", 0..10),
+                ("iso8601.time", 11..23),
+                ("iso8601.timezone", 23..29),
+            ] {
+                let color = console.get_style(name).color;
+                let mut actual = Vec::new();
+                let mut position = 0;
+                for segment in segments {
+                    let end = position + segment.text.chars().count();
+                    if segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.color == color)
+                    {
+                        actual.extend(position..end);
+                    }
+                    position = end;
+                }
+                assert_eq!(actual, expected.collect::<Vec<_>>(), "{name}");
+            }
+        };
+        assert_output(&console.capture_segments(|console| console.print(SOURCE)));
+
+        let override_console = Console::new();
+        let options =
+            PrintOptions::new().with_highlighter(crate::prelude::ISO8601Highlighter::new());
+        let rendered = override_console.render_str(SOURCE, &options);
+        assert_eq!(rendered.plain(), SOURCE);
+        assert_eq!(rendered.spans().len(), 3);
+        assert_eq!(
+            style_ranges(&rendered, &override_console.get_style("iso8601.date")),
+            [(0, 10)]
+        );
+        assert_eq!(
+            style_ranges(&rendered, &override_console.get_style("iso8601.time")),
+            [(11, 23)]
+        );
+        assert_eq!(
+            style_ranges(&rendered, &override_console.get_style("iso8601.timezone")),
+            [(23, 29)]
+        );
+        let disabled = override_console.render_str(SOURCE, &options.with_highlight(false));
+        assert_eq!(disabled.plain(), SOURCE);
+        assert!(disabled.spans().is_empty());
+
+        let logger = RichLogger::new(Arc::clone(&console))
+            .show_time(false)
+            .show_level(false)
+            .show_path(false)
+            .keywords(Vec::new())
+            .highlighter(ISO8601Highlighter::new());
+        let record = log::Record::builder()
+            .args(format_args!("2026-12-11T09:30:00.125-05:00"))
+            .level(log::Level::Info)
+            .build();
+        assert_output(&console.capture_segments(|_| log::Log::log(&logger, &record)));
     }
 
     #[test]
