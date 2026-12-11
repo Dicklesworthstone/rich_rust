@@ -23,6 +23,8 @@ line select the language automatically. Unknown files are shown as plain text.
   -t, --theme NAME         Select a bundled color theme
   -b, --background-color COLOR  Override the theme background
   -l, --line-numbers       Show original source line numbers
+      --stream             Display each complete line as it arrives; grow number
+                           gutters as needed and leave blank rows unguided
       --line-range A:B     Show inclusive lines; a finite end stops reading early
       --highlight-line N   Mark a line in the number gutter (repeatable)
   -i, --indent-guides      Show indentation guides
@@ -48,6 +50,7 @@ struct Options {
     theme: Option<String>,
     background: Option<Color>,
     line_numbers: bool,
+    stream: bool,
     lines: Option<RangeInclusive<usize>>,
     highlights: Vec<usize>,
     indent_guides: bool,
@@ -142,6 +145,7 @@ impl Options {
                 _ if attached.is_some() => return Err(format!("unrecognized option {flag}")),
                 "-c" | "--force-color" => options.force_color = true,
                 "-l" | "--line-numbers" => options.line_numbers = true,
+                "--stream" => options.stream = true,
                 "-i" | "--indent-guides" => options.indent_guides = true,
                 "-r" | "--wrap" => options.wrap = true,
                 "-s" | "--soft-wrap" => options.soft_wrap = true,
@@ -177,28 +181,41 @@ impl Options {
     }
 
     fn render(self) -> io::Result<()> {
-        let read = |reader: &mut dyn BufRead| -> io::Result<Syntax> {
-            if let Some(range) = &self.lines {
-                let mut syntax = Syntax::from_reader_range(reader, &self.path, range.clone())?;
-                if let Some(lexer) = &self.lexer {
-                    syntax = syntax.language(lexer);
-                }
-                Ok(syntax)
-            } else {
-                let source = io::read_to_string(reader)?;
-                Ok(match &self.lexer {
-                    Some(lexer) => Syntax::new(source, lexer),
-                    None => Syntax::from_source_path(source, &self.path),
-                })
-            }
-        };
-        let mut syntax = if self.path.as_os_str() == "-" {
-            read(&mut io::stdin().lock())
-                .map_err(|e| io::Error::new(e.kind(), format!("standard input: {e}")))?
+        if self.path.as_os_str() == "-" {
+            self.render_reader(io::stdin().lock(), "standard input")
         } else {
-            File::open(&self.path)
-                .and_then(|file| read(&mut BufReader::new(file)))
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))?
+            let name = self.path.display().to_string();
+            let file = File::open(&self.path)
+                .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+            self.render_reader(BufReader::new(file), &name)
+        }
+    }
+
+    fn render_reader(self, mut reader: impl BufRead, name: &str) -> io::Result<()> {
+        let context = |e: io::Error| io::Error::new(e.kind(), format!("{name}: {e}"));
+        let mut syntax = if !self.stream
+            && let Some(range) = &self.lines
+        {
+            let mut syntax = Syntax::from_reader_range(&mut reader, &self.path, range.clone())
+                .map_err(context)?;
+            if let Some(lexer) = self.lexer {
+                syntax = syntax.language(lexer);
+            }
+            syntax
+        } else {
+            let source = if self.stream {
+                String::new()
+            } else {
+                io::read_to_string(&mut reader).map_err(context)?
+            };
+            let mut syntax = match self.lexer {
+                Some(lexer) => Syntax::new(source, lexer),
+                None => Syntax::from_source_path(source, &self.path),
+            };
+            if let Some(range) = self.lines {
+                syntax = syntax.line_range(range);
+            }
+            syntax
         };
         let mut builder = Console::builder();
         if self.force_color {
@@ -224,6 +241,11 @@ impl Options {
         // Only physical soft wrapping can exceed the viewport. The highlighter
         // reserves room for the gutter and padding when it builds wrapped rows.
         let max_width = (!self.soft_wrap || self.wrap).then_some(width);
+        if self.stream {
+            return syntax
+                .render_stream(reader, max_width, |rows| console.try_print_segments(rows))
+                .map_err(context);
+        }
         let mut segments = syntax
             .render(max_width)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

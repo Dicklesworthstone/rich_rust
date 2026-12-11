@@ -3070,6 +3070,14 @@ real-PTY cases verify restoration without supplying a response to the failed pro
 
 ### 15.3 Implemented (No Longer Excluded)
 
+`Syntax::render_stream` and `rich-syntax --stream` emit complete UTF-8 physical
+lines before EOF. CR, LF and CRLF delimit lines. A final unterminated line gets
+one newline. An explicit line range retains source numbering and lexer context
+from the preceding input and can stop at a finite upper bound. Processing
+keeps the current line, its rendered rows and tokenizer state. Errors stop
+delivery without replaying rows. Gutter width grows with the source number,
+blank rows omit guide lookahead and whole-document dedenting is unavailable.
+
 `Console::use_theme` associates its guard with one specific overlay. Guard
 destruction removes that overlay, not the current top of the stack. Surviving
 inherited overlays are rebuilt from their original definitions against the

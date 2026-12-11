@@ -83,7 +83,7 @@
 //!   files from disk. Prefer reusing loaded theme sets to avoid repeated parsing.
 //! - **Syntax definitions**: Custom `.sublime-syntax` loading is opt-in and requires reading and
 //!   parsing syntax definitions from disk. Prefer reusing loaded syntax sets to avoid repeated parsing.
-//! - **Large files**: Rendering very large files may be slow due to per-line highlighting.
+//! - **Large files**: Use [`Syntax::render_stream`] to display source one physical line at a time.
 //! - **Word wrap**: Wrap is supported (use `word_wrap(Some(width))`), and is whitespace-preserving
 //!   (tuned for code rather than prose reflow).
 
@@ -916,12 +916,16 @@ impl Syntax {
     }
 
     fn resolve_syntax(&self) -> Option<(&SyntaxSet, &SyntaxReference)> {
+        self.resolve_source_syntax(&self.code)
+    }
+
+    fn resolve_source_syntax(&self, code: &str) -> Option<(&SyntaxSet, &SyntaxReference)> {
         if let Some(path) = &self.source_path {
             // A supplementary grammar may add extensions to an existing name
             // (e.g. Clojure's .edn). Retain the registry selected by detection
             // instead of looking the name up again in the primary registry.
             return Some(
-                Self::detect_syntax(self.custom_syntax_set.as_deref(), path, &self.code)
+                Self::detect_syntax(self.custom_syntax_set.as_deref(), path, code)
                     .unwrap_or_else(|| self.plain_text_syntax()),
             );
         }
@@ -982,6 +986,138 @@ impl Syntax {
             theme,
             self.uses_python_rich_theme(),
         ))
+    }
+
+    /// Render a UTF-8 reader incrementally with this block's settings, replacing
+    /// its stored source. A path hint is rechecked against the first input line.
+    /// Each completed physical line (CR, LF or CRLF) goes to `emit` before
+    /// reading the next one. An unterminated final line is emitted with a
+    /// newline at EOF, even at natural width.
+    /// A finite [`Self::line_range`] stops at its final delimiter as in
+    /// [`Self::from_reader_range`]. Earlier lines still seed the lexer.
+    ///
+    /// Only the current physical line, its rendered rows and lexer state are
+    /// retained. The number gutter grows with the displayed line number, blank
+    /// rows don't borrow indentation from future input, and range styles clip
+    /// at EOF. Outer vertical padding is emitted separately, once per side.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an unknown lexer or theme or for `dedent`,
+    /// which requires inspecting the entire document. Read errors, invalid
+    /// UTF-8 and callback errors stop the stream without replaying prior rows.
+    ///
+    /// ```
+    /// use rich_rust::{Console, renderables::Syntax};
+    /// let console = Console::new();
+    /// Syntax::new("", "rust").line_numbers(true).render_stream(
+    ///     &b"/* multi\nline */\n"[..], Some(console.width()),
+    ///     |row| console.try_print_segments(row),
+    /// )?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn render_stream(
+        &self,
+        mut reader: impl BufRead,
+        max_width: Option<usize>,
+        mut emit: impl FnMut(&[Segment<'static>]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.dedent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dedent requires the entire source and cannot be streamed",
+            ));
+        }
+        let theme = self.resolve_theme().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                SyntaxError::UnknownTheme(self.theme_name.clone()),
+            )
+        })?;
+        let range = if self.code_width == Some(0) && !self.line_numbers {
+            0..0
+        } else {
+            self.source_lines.clone().unwrap_or(0..usize::MAX)
+        };
+        let mut buffer = Vec::new();
+        let mut after_cr = false;
+        let detect = self.source_path.is_some() && !range.is_empty();
+        let first = if detect {
+            read_source_line(&mut reader, &mut buffer, &mut after_cr)?
+        } else {
+            ""
+        };
+        let syntax = self.resolve_source_syntax(first).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                SyntaxError::UnknownLanguage(self.language.clone()),
+            )
+        })?;
+        let rich_theme = self.uses_python_rich_theme();
+        let background = self.theme_background(theme, rich_theme);
+        let mut tokenize = self.line_tokenizer(syntax, theme, rich_theme, &background, false);
+        let base_style = self.base_style(theme, rich_theme);
+        let padding = |index: usize| {
+            let width = max_width.filter(|&w| w > 0).or_else(|| {
+                self.code_width.map(|width| {
+                    width
+                        .saturating_add(self.gutter_width_at(index))
+                        .saturating_add(self.padding.1.saturating_mul(2))
+                })
+            });
+            let mut row = Vec::new();
+            if let Some(width) = width.filter(|&w| w != 0) {
+                row.push(Segment::styled(" ".repeat(width), base_style.clone()));
+            }
+            row.push(Segment::line());
+            row
+        };
+        if self.padding.0 > 0 {
+            let row = padding(0);
+            for _ in 0..self.padding.0 {
+                emit(&row)?;
+            }
+        }
+        let mut index = 0;
+        while !range.is_empty() && index < range.end {
+            let source = if index == 0 && detect {
+                std::str::from_utf8(&buffer).expect("validated during language detection")
+            } else {
+                read_source_line(&mut reader, &mut buffer, &mut after_cr)?
+            };
+            let source = if index == 0 {
+                source.strip_prefix('\u{feff}').unwrap_or(source)
+            } else {
+                source
+            };
+            if source.is_empty() && self.source_lines.is_none() {
+                break;
+            }
+            if index < range.start {
+                tokenize(source, None);
+            } else {
+                let rows = self.render_chunk(
+                    source,
+                    Some(index),
+                    max_width,
+                    usize::MAX,
+                    &base_style,
+                    &mut tokenize,
+                );
+                emit(&rows)?;
+            }
+            index += 1;
+            if !source.ends_with('\n') {
+                break;
+            }
+        }
+        if self.padding.0 > 0 {
+            let row = padding(index.saturating_sub(1));
+            for _ in 0..self.padding.0 {
+                emit(&row)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn render_for_console(&self, width: usize) -> Vec<Segment<'static>> {
@@ -1133,7 +1269,6 @@ impl Syntax {
         theme: &Theme,
         use_python_rich_theme: bool,
     ) -> Vec<Segment<'static>> {
-        let mut segments: Vec<Segment<'static>> = Vec::new();
         let mut code = normalized_source(&self.code);
         if self.dedent {
             code = Cow::Owned(dedent_code(&code));
@@ -1141,9 +1276,23 @@ impl Syntax {
 
         // Background used for padding/fill and for styling indent guides.
         let bg = self.theme_background(theme, use_python_rich_theme);
-        let mut tokenize =
-            self.line_tokenizer((ps, syntax), theme, use_python_rich_theme, &bg, false);
+        let tokenize = self.line_tokenizer((ps, syntax), theme, use_python_rich_theme, &bg, false);
         let base_bg_style = self.base_style(theme, use_python_rich_theme);
+        self.render_chunk(&code, None, max_width, max_height, &base_bg_style, tokenize)
+    }
+
+    // Both paths use identical cell accounting and source overlays. A streamed
+    // chunk contains one normalized physical line at its original source index.
+    fn render_chunk(
+        &self,
+        code: &str,
+        stream_index: Option<usize>,
+        max_width: Option<usize>,
+        max_height: usize,
+        base_bg_style: &Style,
+        mut tokenize: impl FnMut(&str, Option<TokenOutput<'_>>),
+    ) -> Vec<Segment<'static>> {
+        let mut segments: Vec<Segment<'static>> = Vec::new();
         let transparent_background = base_bg_style.bgcolor.as_ref().is_none_or(Color::is_default);
         let guide_style = base_bg_style.combine(&Style::new().dim());
         // Direct rendering retains width zero as the natural-width mode used
@@ -1152,17 +1301,19 @@ impl Syntax {
         let viewport_width = max_width.filter(|width| *width > 0);
 
         // A zero-width code column without a gutter emits only outer padding.
-        let source_lines = if self.code_width == Some(0) && !self.line_numbers {
+        let source_lines = if let Some(index) = stream_index {
+            index..index + 1
+        } else if self.code_width == Some(0) && !self.line_numbers {
             0..0
         } else {
             self.source_lines.clone().unwrap_or(0..usize::MAX)
         };
-        let trailing_blank =
-            self.source_lines.is_some() && (code.is_empty() || code.ends_with('\n'));
+        let trailing_blank = self.source_lines.is_some()
+            && (code.is_empty() || (stream_index.is_none() && code.ends_with('\n')));
         let ranges = if self.stylized_ranges.is_empty() {
             Vec::new()
         } else {
-            let last_line = code.split('\n').count();
+            let last_line = stream_index.map_or_else(|| code.split('\n').count(), |_| usize::MAX);
             self.stylized_ranges
                 .iter()
                 .filter(|mark| {
@@ -1174,7 +1325,10 @@ impl Syntax {
                 })
                 .collect()
         };
-        let line_prefix_width = self.gutter_width(&code);
+        let line_prefix_width = stream_index.map_or_else(
+            || self.gutter_width(code),
+            |index| self.gutter_width_at(index),
+        );
         let line_num_width = line_prefix_width.saturating_sub(3);
         let ansi_theme = self.ansi_theme().is_some();
         let number_style = self.line_number_style.clone().unwrap_or_else(|| {
@@ -1238,7 +1392,12 @@ impl Syntax {
 
         // Count completed visual rows before constructing padding or wrapping
         // source. An explicit height must bound allocations as well as output.
-        let mut completed_rows = self.padding.0.min(max_height);
+        let vertical_padding = if stream_index.is_some() {
+            0
+        } else {
+            self.padding.0
+        };
+        let mut completed_rows = vertical_padding.min(max_height);
         for _ in 0..completed_rows {
             segments.push(Segment::line());
         }
@@ -1247,13 +1406,14 @@ impl Syntax {
         let mut lines = code
             .split_inclusive('\n')
             .chain(trailing_blank.then_some(""))
-            .take(source_lines.end)
+            .take(source_lines.end - stream_index.unwrap_or_default())
             .enumerate();
         let mut blank_run_indent = None;
         while completed_rows < max_height {
             let Some((idx, line)) = lines.next() else {
                 break;
             };
+            let idx = idx + stream_index.unwrap_or_default();
             let line_num = self.start_line.saturating_add(idx);
 
             let had_newline = line.ends_with('\n');
@@ -1402,6 +1562,7 @@ impl Syntax {
                 let is_last_visual = visual_idx + 1 == visual_lines.len();
                 if !is_last_visual
                     || had_newline
+                    || stream_index.is_some()
                     || self.source_lines.is_some()
                     || self.padding.0 > 0
                     || (indent.is_none() && viewport_width.is_some())
@@ -1413,7 +1574,7 @@ impl Syntax {
         }
 
         // Add bottom padding
-        for _ in 0..self.padding.0.min(max_height - completed_rows) {
+        for _ in 0..vertical_padding.min(max_height - completed_rows) {
             segments.push(Segment::line());
         }
 
@@ -1428,7 +1589,7 @@ impl Syntax {
             fit_segments_to_width(
                 segments,
                 width,
-                Some(&base_bg_style),
+                Some(base_bg_style),
                 !transparent_background || self.padding != (0, 0),
             )
         } else {
@@ -1887,8 +2048,15 @@ impl Syntax {
             .lines()
             .count()
             .saturating_add(usize::from(trailing_blank));
+        self.gutter_width_at(line_count.saturating_sub(1))
+    }
+
+    fn gutter_width_at(&self, index: usize) -> usize {
+        if !self.line_numbers {
+            return 0;
+        }
         // Pointer (two cells), right-aligned number, then a separating space.
-        let last_line = self.start_line.saturating_add(line_count.saturating_sub(1));
+        let last_line = self.start_line.saturating_add(index);
         let digits = last_line.ilog10() as usize + 1;
         digits + 3
     }
@@ -2278,6 +2446,40 @@ fn source_line_range(lines: impl RangeBounds<usize>) -> Range<usize> {
     start..end
 }
 
+// Return immediately on CR even if the reader is a pipe and the LF of a
+// potential CRLF has not arrived. Only inspect that LF on the next call.
+fn read_source_line<'a>(
+    reader: &mut impl BufRead,
+    buffer: &'a mut Vec<u8>,
+    after_cr: &mut bool,
+) -> io::Result<&'a str> {
+    buffer.clear();
+    loop {
+        let bytes = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        if std::mem::take(after_cr) && bytes[0] == b'\n' {
+            reader.consume(1);
+            continue;
+        }
+        if let Some(end) = bytes.iter().position(|&b| matches!(b, b'\r' | b'\n')) {
+            *after_cr = bytes[end] == b'\r';
+            buffer.extend_from_slice(&bytes[..end]);
+            buffer.push(b'\n');
+            reader.consume(end + 1);
+            break;
+        }
+        buffer.extend_from_slice(bytes);
+        let len = bytes.len();
+        reader.consume(len);
+    }
+    std::str::from_utf8(buffer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 // Pygments removes a leading BOM and normalizes CRLF and lone CR before
 // lexing. Measurement and rendering must use the same physical line numbers.
 fn normalized_source(code: &str) -> Cow<'_, str> {
@@ -2593,6 +2795,123 @@ fn fit_segments_to_width(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn streamed(syntax: &Syntax, source: &str, width: Option<usize>) -> Vec<Segment<'static>> {
+        let mut rendered = Vec::new();
+        // Split both multibyte UTF-8 and CRLF across buffer boundaries.
+        let input = io::BufReader::with_capacity(1, source.as_bytes());
+        syntax
+            .render_stream(input, width, |rows| {
+                rendered.extend_from_slice(rows);
+                Ok(())
+            })
+            .unwrap();
+        rendered
+    }
+
+    #[test]
+    fn streaming_preserves_multiline_tokens_source_marks_and_wrapped_rows() {
+        let source = "\u{feff}/* open\r\n\tinside 界 */ let x = 4;\rlet flag = true;\nend";
+        for theme in ["python-rich-default", "ansi_dark", "Nord"] {
+            let syntax = Syntax::new(source, "rust")
+                .theme(theme)
+                .start_line(41)
+                .line_range(2..=4)
+                .line_numbers(true)
+                .highlight_lines([43])
+                .indent_guides(true)
+                .stylize_range(Style::new().underline(), (2, 5)..(3, 8))
+                .padding(1, 1)
+                .word_wrap(Some(12));
+            for width in [Some(9), Some(18), None] {
+                let expected = syntax.render(width).unwrap();
+                assert_eq!(
+                    streamed(&syntax, source, width),
+                    expected,
+                    "{theme} {width:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_detects_the_actual_first_line_and_uses_the_new_lexer() {
+        let syntax = Syntax::from_source_path("#!/bin/bash\n", "script");
+        let source = "#!/usr/bin/env python3\nprint('ok')\n";
+        let python = Syntax::from_source_path(source, "script");
+        assert_eq!(python.language, "Python");
+        assert_eq!(
+            streamed(&syntax, source, Some(20)),
+            python.render(Some(20)).unwrap()
+        );
+    }
+
+    #[test]
+    fn streaming_grows_gutters_and_handles_empty_crlf_and_unterminated_rows() {
+        let syntax = Syntax::new("ignored", "text")
+            .theme("ansi_dark")
+            .start_line(9)
+            .line_numbers(true)
+            .highlight_lines([10]);
+        let output = |source: &str| -> String {
+            streamed(&syntax, source, None)
+                .iter()
+                .map(|s| s.text.as_ref())
+                .collect()
+        };
+        assert_eq!(output(""), "");
+        assert_eq!(output("a\r\nb\rc"), "  9 a\n❱ 10 b\n  11 c\n");
+        assert_eq!(output("\r\r\n\n"), "  9 \n❱ 10 \n  11 \n");
+    }
+
+    #[test]
+    fn streaming_stops_before_invalid_trailing_bytes_or_a_failed_consumer() {
+        let syntax = Syntax::new("", "text").theme("ansi_dark");
+        let mut input = &b"first\r\nsecond\n\xff"[..];
+        let mut received = String::new();
+        syntax
+            .clone()
+            .line_range(2..=2)
+            .render_stream(&mut input, None, |row| {
+                received.extend(row.iter().map(|s| s.text.as_ref()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(received, "second\n");
+        assert_eq!(input, b"\xff");
+
+        let mut input = &b"first\r\nsecond\n\xff"[..];
+        let error = syntax
+            .render_stream(&mut input, None, |_| Err(io::ErrorKind::BrokenPipe.into()))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(input, b"\nsecond\n\xff");
+        let mut emitted = 0;
+        let error = syntax
+            .render_stream(&mut input, None, |_| {
+                emitted += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(emitted, 2);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn invalid_stream_settings_do_not_consume_input() {
+        for syntax in [
+            Syntax::new("", "text").dedent(true),
+            Syntax::new("", "unknown syntax"),
+            Syntax::new("", "text").theme("missing theme"),
+        ] {
+            let mut input = &b"first\n"[..];
+            let error = syntax
+                .render_stream(&mut input, None, |_| panic!("unexpected output"))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(input, b"first\n");
+        }
+    }
 
     #[test]
     fn file_detection_keeps_supplementary_grammars_with_duplicate_names() {

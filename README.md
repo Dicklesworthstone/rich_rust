@@ -1615,9 +1615,15 @@ stays open. Earlier lines supply lexer context for multiline strings and
 comments. Rust callers can use `Syntax::from_reader_range` with a buffered
 file or pipe for the same behavior.
 
+Use `--stream` to display a running producer's output as each line arrives.
+`Syntax::render_stream` passes the resulting rows to a fallible callback and
+keeps lexer state between lines. Line-number gutters grow as needed. Streaming
+leaves blank lines without indentation guides and rejects whole-file dedenting.
+
 ```bash
 cargo run --features syntax --bin rich-syntax -- --line-numbers --line-range 10:30 --highlight-line 18 src/lib.rs
 git show HEAD:src/lib.rs | cargo run --features syntax --bin rich-syntax -- --lexer rust --wrap -
+tail -f build.log | cargo run --features syntax --bin rich-syntax -- --stream --lexer text -
 ```
 
 ```rust
@@ -2108,7 +2114,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 - Layout engine (`Layout`), scoped alternate screens (`Console::screen`) and named pane refresh
 - Logging handler integration (`RichLogger`)
 - HTML/SVG export (`Console::export_html` / `Console::export_svg`)
-- Syntax highlighting (feature `syntax`) (see `FEATURE_PARITY.md` for remaining parity gaps)
+- Syntax highlighting for documents, source excerpts and streaming input (feature `syntax`)
 - Markdown rendering with active console themes and explicit style overrides (feature `markdown`)
 - JSON pretty-print (feature `json`) (see `FEATURE_PARITY.md` for remaining parity gaps)
 - Traceback rendering (`Traceback`, `Console::print_exception`) (explicit frames for deterministic tests; optional `Traceback::capture` via feature `backtrace`)

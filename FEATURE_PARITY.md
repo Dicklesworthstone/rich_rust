@@ -456,6 +456,11 @@ excerpts, and panel resizing. All 48 Syntax unit tests, 102 Syntax E2E tests,
 and the unchanged Python fixture harness (51 cases, including three Syntax
 cases) passed on the pinned nightly.
 
+`Syntax::render_stream` emits complete lines from buffered readers. Syntax unit
+tests cover multiline lexer state, source annotations, input boundaries and
+callback failure. `tests/syntax_cli.rs` verifies `rich-syntax --stream` delivers
+Unicode lines on an open pipe before reporting a later UTF-8 error.
+
 `Syntax::stylize_range` and `stylize_range_before` apply source-coordinate styles
 after dedenting and tab expansion, before wrapping or cropping. Physical line
 numbers and Unicode character columns remain stable across excerpts; visible

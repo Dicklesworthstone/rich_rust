@@ -135,6 +135,62 @@ fn bounded_source_excerpts_finish_while_the_producer_is_still_running() {
 }
 
 #[test]
+fn streams_each_complete_line_on_an_open_pipe_and_reports_later_input_errors() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut child = viewer()
+        .args(["--stream", "-l", "-x", "text", "-t", "ansi_dark", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    let consumer = std::thread::spawn(move || {
+        for line in output.lines() {
+            sender.send(line.unwrap()).unwrap();
+        }
+    });
+    for (bytes, expected) in [("first 界\r", "  1 first 界"), ("\nsecond\n", "  2 second")] {
+        input.write_all(bytes.as_bytes()).unwrap();
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(line) => assert_eq!(line, expected),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stream waited beyond a complete physical line: {error}");
+            }
+        }
+    }
+    input.write_all(b"\xff\n").unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    consumer.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("standard input"));
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn streamed_excerpts_keep_lexer_context_and_emit_one_terminal_newline() {
+    let source = b"/* begin\ncomment\n*/ fn main() {}";
+    let common = ["--line-range=2:3", "-x", "rust", "-c", "--soft-wrap", "-"];
+    let expected = stdout(pipe(&common, source));
+    assert_eq!(
+        stdout(pipe(&[&["--stream"][..], &common].concat(), source)),
+        expected
+    );
+    assert_eq!(
+        stdout(pipe(&["--stream", "-s", "-x", "text", "-"], b"one\ntwo")),
+        "one\ntwo\n"
+    );
+}
+
+#[test]
 fn reader_excerpts_preserve_multiline_lexer_state_and_validate_only_the_prefix() {
     use rich_rust::renderables::Syntax;
     use std::io::{self, BufReader, Cursor};
