@@ -452,6 +452,20 @@ and automatic Columns packing. Measurements include visible headers and footers,
 text tab stops, column constraints, and the same bounded padding used when
 rendering.
 
+Use `Table::highlight(true)` to apply the active console's highlighter to text
+cells. Override individual columns with `Column::highlight(false)` to keep
+identifiers literal. Nested renderables receive the column's alignment,
+overflow, no-wrap and highlighting options and retain their own styles.
+
+```rust
+let report = Table::new()
+    .highlight(true)
+    .with_column(Column::new("Job ID").highlight(false))
+    .with_column(Column::new("Result"))
+    .with_row_cells(["403", "True"]);
+console.print_renderable(&report);
+```
+
 Cells, headers, and footers can also borrow renderables or application data:
 
 ```rust
@@ -2113,7 +2127,7 @@ See `FEATURE_PARITY.md` for the authoritative matrix and `RICH_SPEC.md` for deta
 
 - Markup (`[bold red]text[/]`), styles, colors, hyperlinks, and ANSI decoding
 - Styled `Text` composition and literal-separator splitting that preserve spans and hyperlinks
-- Tables, panels, rules, trees, columns, padding, alignment
+- Tables with optional per-column highlighting, panels, rules, trees, columns, padding, alignment
 - Tables preserve whole words, wide glyphs and measured child minimums whenever they fit
 - Owned and borrowed Tree labels and Columns entries, with measured fixed grids and multiline layout
 - Terminal control renderable (`Control`) + control-code helpers

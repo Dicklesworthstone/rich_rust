@@ -57,6 +57,7 @@
 //! - `max_width(n)`: Maximum width
 //! - `justify(method)`: Left, right, center, or full justification
 //! - `no_wrap`: Disable text wrapping
+//! - `highlight(enabled)`: Override automatic highlighting for this column
 //! - `style(s)`: Apply a style to cell content
 
 use crate::r#box::{ASCII, BoxChars, HEAVY_HEAD, RowLevel};
@@ -115,6 +116,8 @@ pub struct Column<T = Text> {
     pub ratio: Option<usize>,
     /// Disable text wrapping.
     pub no_wrap: bool,
+    /// Override the table's automatic highlighting for this column.
+    pub highlight: Option<bool>,
 }
 
 impl Default for Column {
@@ -139,6 +142,7 @@ impl<T> Column<T> {
             max_width: None,
             ratio: None,
             no_wrap: false,
+            highlight: None,
         }
     }
 }
@@ -253,6 +257,13 @@ impl<T> Column<T> {
         self.no_wrap = true;
         self
     }
+
+    /// Override [`Table::highlight`] for the header, body and footer of this column.
+    #[must_use]
+    pub fn highlight(mut self, enabled: bool) -> Self {
+        self.highlight = Some(enabled);
+        self
+    }
 }
 
 impl From<Column> for Column<TableEntry<'_>> {
@@ -271,6 +282,7 @@ impl From<Column> for Column<TableEntry<'_>> {
             max_width: column.max_width,
             ratio: column.ratio,
             no_wrap: column.no_wrap,
+            highlight: column.highlight,
         }
     }
 }
@@ -539,6 +551,8 @@ pub struct Table<'a> {
     style: Style,
     /// Alternating row styles.
     row_styles: Vec<Style>,
+    /// Override automatic highlighting unless a column supplies its own setting.
+    highlight: Option<bool>,
     /// Explicit header style; otherwise resolved from the active console theme.
     header_style: Option<Style>,
     /// Explicit footer style; otherwise resolved from the active console theme.
@@ -562,6 +576,47 @@ struct TableRenderOptions<'a> {
     safe_box: bool,
     height: Option<usize>,
     omitted_row_widths: &'a [Measurement],
+}
+
+/// Standalone tables need a console only for renderable children or explicit
+/// highlighting. Share one lazy fallback across measurement and visible rows.
+#[derive(Default)]
+struct CellContext<'a> {
+    console: Option<&'a Console>,
+    options: Option<&'a ConsoleOptions>,
+    fallback: OnceCell<Box<Console>>,
+}
+
+impl<'a> CellContext<'a> {
+    fn active(console: &'a Console, options: &'a ConsoleOptions) -> Self {
+        Self {
+            console: Some(console),
+            options: Some(options),
+            ..Self::default()
+        }
+    }
+
+    fn for_column(
+        &self,
+        column: &Column<TableEntry<'_>>,
+        table_highlight: Option<bool>,
+        width: usize,
+    ) -> (&Console, ConsoleOptions) {
+        let console = self
+            .console
+            .unwrap_or_else(|| self.fallback.get_or_init(Box::default));
+        let mut options = self.options.cloned().unwrap_or_else(|| console.options());
+        options.size.width = width;
+        options.max_width = width;
+        options.min_width = 0;
+        options.height = None;
+        options.height_limit = None;
+        options.justify = Some(column.justify);
+        options.overflow = Some(column.overflow);
+        options.no_wrap = column.no_wrap.then_some(true);
+        options.highlight = column.highlight.or(table_highlight).or(options.highlight);
+        (console, options)
+    }
 }
 
 /// Resolve semantic defaults once per render without cloning the table's rows.
@@ -654,6 +709,7 @@ impl Default for Table<'_> {
             leading: 0,
             style: Style::new(),
             row_styles: Vec::new(),
+            highlight: None,
             header_style: None,
             footer_style: None,
             border_style: Style::new(),
@@ -994,6 +1050,29 @@ impl<'a> Table<'a> {
         self
     }
 
+    /// Apply the active console's highlighter to text cells before wrapping.
+    ///
+    /// By default text cells retain only their supplied styles, and nested
+    /// renderables inherit the console's highlighting setting. An explicit
+    /// setting also reaches nested renderables through their console options.
+    /// Their output is never highlighted a second time. [`Column::highlight`]
+    /// overrides this setting independently of builder order.
+    ///
+    /// ```
+    /// use rich_rust::renderables::{Column, Table};
+    ///
+    /// let table = Table::new()
+    ///     .highlight(true)
+    ///     .with_column(Column::new("Identifier").highlight(false))
+    ///     .with_column(Column::new("Value"))
+    ///     .with_row_cells(["123", "True"]);
+    /// ```
+    #[must_use]
+    pub fn highlight(mut self, enabled: bool) -> Self {
+        self.highlight = Some(enabled);
+        self
+    }
+
     /// Get the effective box characters.
     fn effective_box(&self, safe: bool) -> Option<&BoxChars> {
         let style = self.box_style.as_ref()?;
@@ -1035,7 +1114,7 @@ impl<'a> Table<'a> {
         index: usize,
         available: usize,
         accumulated: Measurement,
-        child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
+        context: &CellContext<'_>,
     ) -> (Measurement, bool) {
         let column = &self.columns[index];
         if let Some(width) = column.width {
@@ -1056,7 +1135,10 @@ impl<'a> Table<'a> {
                     Measurement::exact(cell.content.natural_width())
                 }
                 TableEntry::Text(cell) => cell.content.natural_measurement(),
-                TableEntry::Measurable(child) => child_size(child.as_ref(), budget),
+                TableEntry::Measurable(child) => {
+                    let (console, options) = context.for_column(column, self.highlight, budget);
+                    Measurement::get(console, &options, Some(child.as_ref()))
+                }
                 TableEntry::Renderable(_) => {
                     flexible = true;
                     continue;
@@ -1075,18 +1157,14 @@ impl<'a> Table<'a> {
 
     #[cfg(test)]
     fn calculate_widths(&self, max_width: usize) -> Vec<usize> {
-        let console = Console::new();
-        let options = console.options();
-        self.calculate_widths_with(max_width, &[], &|child, width| {
-            Self::measure_child(child, &console, &options, width)
-        })
+        self.calculate_widths_with(max_width, &[], &CellContext::default())
     }
 
     fn calculate_widths_with(
         &self,
         max_width: usize,
         omitted_row_widths: &[Measurement],
-        child_size: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
+        context: &CellContext<'_>,
     ) -> Vec<usize> {
         if self.columns.is_empty() {
             return Vec::new();
@@ -1111,7 +1189,7 @@ impl<'a> Table<'a> {
                     index,
                     available,
                     omitted_row_widths.get(index).copied().unwrap_or_default(),
-                    child_size,
+                    context,
                 );
                 natural_minimums.push(measurement.minimum);
                 let width = measurement.maximum;
@@ -1408,9 +1486,6 @@ impl<'a> Table<'a> {
         height: Option<usize>,
         omitted_row_widths: &[Measurement],
     ) -> Vec<Segment<'static>> {
-        let fallback = OnceCell::new();
-        let resolve_console =
-            || active_console.unwrap_or_else(|| fallback.get_or_init(Console::new));
         self.render_with(
             TableRenderOptions {
                 max_width,
@@ -1421,47 +1496,20 @@ impl<'a> Table<'a> {
                 omitted_row_widths,
             },
             &self.role_styles(active_console),
-            &|child, width| {
-                let console = resolve_console();
-                Self::measure_child(child, console, &console.options(), width)
-            },
-            |child, width, height_limit| {
-                let console = resolve_console();
-                Self::render_child(child, console, &console.options(), width, height_limit)
+            &CellContext {
+                console: active_console,
+                ..CellContext::default()
             },
         )
-    }
-
-    fn measure_child(
-        child: &dyn RichMeasure,
-        console: &Console,
-        options: &ConsoleOptions,
-        width: usize,
-    ) -> Measurement {
-        let mut options = options.clone();
-        options.min_width = 0;
-        options.max_width = width;
-        options.size.width = width;
-        options.height = None;
-        options.height_limit = None;
-        Measurement::get(console, &options, Some(child))
     }
 
     fn render_child(
         child: &dyn Renderable,
         console: &Console,
-        options: &ConsoleOptions,
-        width: usize,
+        mut options: ConsoleOptions,
         height_limit: Option<usize>,
     ) -> Text {
-        if width == 0 {
-            return Text::new("");
-        }
-        let mut options = options.clone();
-        options.min_width = width;
-        options.max_width = width;
-        options.size.width = width;
-        options.height = None;
+        options.min_width = options.max_width;
         options.height_limit = height_limit;
         let mut text = Text::new("");
         let segments = child.render(console, &options);
@@ -1490,25 +1538,43 @@ impl<'a> Table<'a> {
 
     /// Keep text borrowed and render nested entries only after allocating their column.
     fn resolve_cells<'b>(
+        &self,
         entries: impl Iterator<Item = Option<&'b TableEntry<'a>>>,
         widths: &[usize],
         height_limit: Option<usize>,
-        render_child: &impl Fn(&dyn Renderable, usize, Option<usize>) -> Text,
+        context: &CellContext<'_>,
     ) -> Vec<Cow<'b, Text>>
     where
         'a: 'b,
     {
         entries
             .zip(widths)
-            .map(|(entry, &width)| match entry {
-                Some(TableEntry::Text(cell)) => Cow::Borrowed(&cell.content),
-                Some(TableEntry::Renderable(child)) => {
-                    Cow::Owned(render_child(child.as_ref(), width, height_limit))
+            .zip(&self.columns)
+            .map(|((entry, &width), column)| {
+                let Some(entry) = entry else {
+                    return Cow::Owned(Text::new(""));
+                };
+                let child: &dyn Renderable = match entry {
+                    TableEntry::Text(cell) => {
+                        if width == 0
+                            || column.highlight.or(self.highlight) != Some(true)
+                            || cell.content.is_empty()
+                        {
+                            return Cow::Borrowed(&cell.content);
+                        }
+                        let (console, options) = context.for_column(column, self.highlight, width);
+                        let mut text = cell.content.clone();
+                        console.apply_highlighter_to_text(&options, &mut text);
+                        return Cow::Owned(text);
+                    }
+                    TableEntry::Renderable(child) => child.as_ref(),
+                    TableEntry::Measurable(child) => child.as_ref(),
+                };
+                if width == 0 {
+                    return Cow::Owned(Text::new(""));
                 }
-                Some(TableEntry::Measurable(child)) => {
-                    Cow::Owned(render_child(child.as_ref(), width, height_limit))
-                }
-                None => Cow::Owned(Text::new("")),
+                let (console, options) = context.for_column(column, self.highlight, width);
+                Cow::Owned(Self::render_child(child, console, options, height_limit))
             })
             .collect()
     }
@@ -1517,8 +1583,7 @@ impl<'a> Table<'a> {
         &self,
         options: TableRenderOptions<'_>,
         styles: &TableRoleStyles,
-        measure_child: &impl Fn(&dyn RichMeasure, usize) -> Measurement,
-        render_child: impl Fn(&dyn Renderable, usize, Option<usize>) -> Text,
+        context: &CellContext<'_>,
     ) -> Vec<Segment<'static>> {
         let TableRenderOptions {
             max_width,
@@ -1541,11 +1606,11 @@ impl<'a> Table<'a> {
             // Feasible layouts use the original configuration unchanged.
             let mut bounded = self.clone();
             bounded.padding.0 = padding_limit;
-            return bounded.render_with(options, styles, measure_child, render_child);
+            return bounded.render_with(options, styles, context);
         }
         let box_chars = self.effective_box(safe_box);
         let border_style = self.style.combine(&self.border_style);
-        let widths = self.calculate_widths_with(max_width, omitted_row_widths, measure_child);
+        let widths = self.calculate_widths_with(max_width, omitted_row_widths, context);
 
         if widths.is_empty() {
             return Vec::new();
@@ -1604,11 +1669,11 @@ impl<'a> Table<'a> {
                 ));
             }
             if !segments.is_full() {
-                let header_cells = Self::resolve_cells(
+                let header_cells = self.resolve_cells(
                     self.columns.iter().map(|c| Some(&c.header)),
                     &widths,
                     segments.remaining_lines.filter(|_| top_aligned),
-                    &render_child,
+                    context,
                 );
                 segments.extend(self.render_row_content(
                     box_chars,
@@ -1686,11 +1751,11 @@ impl<'a> Table<'a> {
             if !segments.is_full() {
                 // Only visible rows invoke child renderers. Width measurement
                 // still considers every row, including those below the crop.
-                let cells = Self::resolve_cells(
+                let cells = self.resolve_cells(
                     (0..widths.len()).map(|index| row.cells.get(index)),
                     &widths,
                     segments.remaining_lines.filter(|_| top_aligned),
-                    &render_child,
+                    context,
                 );
                 segments.extend(self.render_row_content(
                     box_chars,
@@ -1771,11 +1836,11 @@ impl<'a> Table<'a> {
                 ));
             }
             if !segments.is_full() {
-                let footer_cells = Self::resolve_cells(
+                let footer_cells = self.resolve_cells(
                     self.columns.iter().map(|c| Some(&c.footer)),
                     &widths,
                     segments.remaining_lines.filter(|_| top_aligned),
-                    &render_child,
+                    context,
                 );
                 segments.extend(self.render_row_content(
                     box_chars,
@@ -1969,12 +2034,18 @@ impl<'a> Table<'a> {
             let no_wrap = cell.no_wrap || column.no_wrap;
             let lines = if width == 0 {
                 vec![Text::new("")]
-            } else if wrap_visible {
+            } else if wrap_visible || cell.plain().contains('\t') {
+                // Even an unwrapped cell is clipped at its right edge. Skip
+                // the hidden part of a tab instead of allocating every space.
+                let (overflow, no_wrap) = match column.overflow {
+                    OverflowMethod::Ignore => (OverflowMethod::Crop, true),
+                    method => (method, no_wrap),
+                };
                 cell.wrap_visible_with_remainder(
                     width,
-                    height,
+                    if wrap_visible { height } else { usize::MAX },
                     column.justify,
-                    column.overflow,
+                    overflow,
                     no_wrap,
                     &combined_style,
                 )
@@ -2142,11 +2213,22 @@ impl<'a> Table<'a> {
             return Vec::new();
         }
 
-        let mut annotation = text.clone();
-        annotation.set_style(style.combine(text.style()));
-        annotation.justify = justify;
+        // Titles and captions have the same row budget as the body. Avoid
+        // cloning a long annotation or expanding tabs below the viewport.
+        let (overflow, no_wrap) = match text.overflow {
+            OverflowMethod::Ignore => (OverflowMethod::Crop, true),
+            method => (method, text.no_wrap),
+        };
+        let (lines, _) = text.wrap_visible_with_remainder(
+            width,
+            height,
+            justify,
+            overflow,
+            no_wrap,
+            &style.combine(text.style()),
+        );
         let mut segments = Vec::new();
-        for (index, mut line) in annotation.wrap(width).into_iter().take(height).enumerate() {
+        for (index, mut line) in lines.into_iter().enumerate() {
             if index != 0 {
                 segments.push(Segment::line());
             }
@@ -2157,10 +2239,6 @@ impl<'a> Table<'a> {
                     line = line.slice(0, end.chars().count());
                 }
             }
-            let overflow = match annotation.overflow {
-                OverflowMethod::Ignore => OverflowMethod::Crop,
-                overflow => overflow,
-            };
             line.truncate(width, overflow, false);
             line.pad(width, justify);
             segments.extend(line.render("").into_iter().map(Segment::into_owned));
@@ -2210,12 +2288,13 @@ impl Table<'_> {
         let overhead = self.width_overhead(self.columns.len());
         let available = render_width.saturating_sub(overhead);
         let mut total = Measurement::exact(overhead);
+        let context = CellContext::active(console, options);
         for (index, column) in self.columns.iter().enumerate() {
             let (mut size, flexible) = self.measure_column(
                 index,
                 available,
                 column_widths.get(index).copied().unwrap_or_default(),
-                &|child, width| Self::measure_child(child, console, options, width),
+                &context,
             );
             if flexible {
                 size.maximum = size
@@ -2249,8 +2328,7 @@ impl Renderable for Table<'_> {
                 omitted_row_widths: &[],
             },
             &self.role_styles(Some(console)),
-            &|child, width| Self::measure_child(child, console, options, width),
-            |child, width, limit| Self::render_child(child, console, options, width, limit),
+            &CellContext::active(console, options),
         )
     }
 }
@@ -2261,7 +2339,223 @@ mod tests {
     use super::*;
     use crate::cells::cell_len;
     use crate::color::Color;
+    use crate::highlighter::Highlighter;
     use crate::style::Attributes;
+    use crate::theme::Theme;
+
+    #[derive(Clone, Default)]
+    struct RecordingHighlighter(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Highlighter for RecordingHighlighter {
+        fn highlight(&self, console: &Console, text: &mut Text) {
+            self.0.lock().unwrap().push(text.plain().to_owned());
+            text.stylize_all(console.get_style("report.value"));
+        }
+    }
+
+    impl RecordingHighlighter {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn cell_highlighting_uses_the_current_theme_and_only_visible_contents() {
+        let calls = RecordingHighlighter::default();
+        let console = Console::builder()
+            .width(40)
+            .highlight(false)
+            .highlighter(calls.clone())
+            .theme(Theme::from_style_definitions([("report.value", "cyan")], true).unwrap())
+            .build();
+        let table = Table::grid()
+            .show_header(true)
+            .show_footer(true)
+            .with_columns([
+                Column::new("H").footer("F"),
+                Column::new("ID").footer("skip").highlight(false),
+                Column::new("hidden").width(0),
+            ])
+            .with_row_cells([
+                Text::styled("[界]", Style::new().link("https://example.com")),
+                Text::new("123"),
+                Text::new("hidden"),
+            ])
+            .with_row_cells(["tail"])
+            .highlight(true);
+        let options = console.options();
+        assert_eq!(
+            table.rich_measure(&console, &options),
+            Measurement::exact(8)
+        );
+        assert_eq!(
+            Renderable::render(&table, &console, &options.update_height(0)),
+            Vec::<Segment<'_>>::new()
+        );
+        assert_eq!(calls.take(), Vec::<String>::new());
+        let check = |options: &ConsoleOptions, color: &str| {
+            let lines = Renderable::render(&table, &console, options);
+            let cell = lines.iter().find(|s| s.text == "[界]").unwrap();
+            let style = cell.style.as_ref().unwrap();
+            assert_eq!(style.color, Style::parse(color).unwrap().color);
+            assert_eq!(style.link.as_deref(), Some("https://example.com"));
+            let id = lines.iter().find(|s| s.text.contains("123")).unwrap();
+            assert!(id.style.as_ref().unwrap().color.is_none());
+        };
+        check(&options.update_height(2), "cyan");
+        assert_eq!(calls.take(), ["H", "[界]"]);
+        {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions([("report.value", "red")], false).unwrap(),
+                true,
+            );
+            check(&options, "red");
+            assert_eq!(calls.take(), ["H", "[界]", "tail", "F"]);
+        }
+        check(&options, "cyan");
+        assert_eq!(calls.take(), ["H", "[界]", "tail", "F"]);
+    }
+
+    #[test]
+    fn column_highlighting_preserves_defaults_and_never_reprocesses_child_output() {
+        let calls = RecordingHighlighter::default();
+        let console = Console::builder()
+            .width(60)
+            .highlight(true)
+            .highlighter(calls.clone())
+            .build();
+        let table = Table::grid().with_row_cells([
+            TableEntry::from("plain"),
+            TableEntry::measurable("[bold]child[/]"),
+            TableEntry::renderable(Text::new("prepared")),
+        ]);
+        let render = |table: &Table<'_>| {
+            let segments = Renderable::render(table, &console, &console.options());
+            assert!(segments.iter().any(|s| {
+                s.text.contains("child")
+                    && s.style
+                        .as_ref()
+                        .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+            }));
+            calls.take()
+        };
+        assert_eq!(render(&table), ["child"]);
+        assert_eq!(
+            render(&table.clone().highlight(false)),
+            Vec::<String>::new()
+        );
+        assert_eq!(render(&table.highlight(true)), ["plain", "child"]);
+
+        let table = Table::grid()
+            .highlight(false)
+            .with_column(Column::default().highlight(true))
+            .with_column_entries(Column::from_entries("", "").highlight(true))
+            .with_row_cells([
+                TableEntry::from("plain"),
+                TableEntry::renderable("[bold]child[/]"),
+            ]);
+        assert_eq!(render(&table), ["plain", "child"]);
+    }
+
+    #[test]
+    fn nested_strings_use_column_overflow_and_wrapping_in_every_row_role() {
+        let table = Table::grid()
+            .show_header(true)
+            .show_footer(true)
+            .with_column_entries(
+                Column::from_entries(
+                    TableEntry::measurable("header words"),
+                    TableEntry::renderable("footer words"),
+                )
+                .justify(JustifyMethod::Right)
+                .width(6)
+                .no_wrap()
+                .overflow(OverflowMethod::Ellipsis),
+            )
+            .with_row_cells([TableEntry::renderable("one two three")])
+            .with_row_cells([TableEntry::measurable("ok")]);
+        let expected = "hea...\none...\n    ok\nfoo...\n";
+        assert_eq!(table.render_plain(60), expected);
+        let console = Console::builder().width(60).build();
+        let mut options = console.options();
+        options.justify = Some(JustifyMethod::Center);
+        options.overflow = Some(OverflowMethod::Crop);
+        options.no_wrap = Some(false);
+        for height in 1..=4 {
+            let segments = Renderable::render(&table, &console, &options.update_height(height));
+            let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+            assert_eq!(
+                plain,
+                expected
+                    .split_inclusive('\n')
+                    .take(height)
+                    .collect::<String>()
+            );
+        }
+    }
+
+    #[test]
+    fn measured_children_receive_consistent_column_options_without_highlighter_callbacks() {
+        struct Child;
+        impl Child {
+            fn check(options: &ConsoleOptions) {
+                assert_eq!(options.justify, Some(JustifyMethod::Right));
+                assert_eq!(options.overflow, Some(OverflowMethod::Crop));
+                assert_eq!(options.no_wrap, Some(true));
+                assert_eq!(options.highlight, Some(true));
+                assert_eq!(options.markup, Some(false));
+                assert_eq!(options.max_width, options.size.width);
+                assert_eq!(options.height, None);
+            }
+        }
+        impl RichMeasure for Child {
+            fn rich_measure(&self, _: &Console, options: &ConsoleOptions) -> Measurement {
+                Self::check(options);
+                assert_eq!(options.min_width, 0);
+                assert_eq!(options.max_width, 8);
+                assert_eq!(options.height_limit, None);
+                Measurement::exact(4)
+            }
+        }
+        impl Renderable for Child {
+            fn render<'a>(&'a self, _: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+                Self::check(options);
+                assert_eq!(options.min_width, 4);
+                assert_eq!(options.max_width, 4);
+                assert_eq!(options.height_limit, Some(2));
+                vec![Segment::styled("X", Style::new().italic())]
+            }
+        }
+        let calls = RecordingHighlighter::default();
+        let console = Console::builder()
+            .width(40)
+            .markup(false)
+            .highlight(false)
+            .highlighter(calls.clone())
+            .build();
+        let table = Table::grid()
+            .with_column(
+                Column::default()
+                    .justify(JustifyMethod::Right)
+                    .no_wrap()
+                    .overflow(OverflowMethod::Crop)
+                    .max_width(8)
+                    .highlight(true),
+            )
+            .with_row_cells([TableEntry::measurable(Child)])
+            .highlight(false);
+        let options = console.options().update_height(2);
+        assert_eq!(
+            table.rich_measure(&console, &options),
+            Measurement::exact(4)
+        );
+        let segments = Renderable::render(&table, &console, &options);
+        assert_eq!(
+            segments.iter().map(|s| s.text.as_ref()).collect::<String>(),
+            "   X\n"
+        );
+        assert_eq!(calls.take(), Vec::<String>::new());
+    }
 
     #[test]
     fn table_row_style_cascade_matches_python_rich_reference() {
@@ -3359,6 +3653,45 @@ mod tests {
                         && style.link.as_deref() == Some("https://example.com/title")
                 })
         }));
+    }
+
+    #[test]
+    fn bounded_annotations_and_cells_skip_hidden_tab_expansion() {
+        let link = Style::new().link("https://example.com/build");
+        let mut title = Text::styled("界\nA\tB", link.clone());
+        title.tab_size = usize::MAX;
+        let mut value = Text::new("C\tD");
+        value.tab_size = usize::MAX;
+        let mut caption = Text::new("E\tF\nend");
+        caption.tab_size = usize::MAX;
+        caption.overflow = OverflowMethod::Ignore;
+        let table = Table::grid()
+            .with_column(Column::default().width(4).overflow(OverflowMethod::Ignore))
+            .title(title)
+            .title_justify(JustifyMethod::Left)
+            .with_row_cells([value])
+            .caption(caption)
+            .caption_justify(JustifyMethod::Left);
+        let console = Console::builder().width(4).build();
+        let expected = "界  \nA   \nB   \nC   \nE   \nend \n";
+        for height in 1..=6 {
+            let rows =
+                Renderable::render(&table, &console, &console.options().update_height(height));
+            assert_eq!(
+                rows.iter().map(|s| s.text.as_ref()).collect::<String>(),
+                expected
+                    .split_inclusive('\n')
+                    .take(height)
+                    .collect::<String>()
+            );
+            assert!(rows.iter().any(|s| {
+                s.text.contains('界')
+                    && s.style
+                        .as_ref()
+                        .is_some_and(|style| style.link == link.link)
+            }));
+        }
+        assert_eq!(table.render_plain(4), expected);
     }
 
     #[test]

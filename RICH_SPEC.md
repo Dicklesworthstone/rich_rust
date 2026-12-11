@@ -1724,6 +1724,15 @@ rendering. Fitting Panels, Groups, and automatic Columns layouts can measure a
 Table directly. Natural sizing does not claim complete parity with Python's
 column-collapse algorithm.
 
+`Table::highlight` opts text cells into the active Console highlighter.
+`Column::highlight` takes precedence regardless of builder order. Headers,
+body cells and footers share this policy. Measurement does not run a
+highlighter. Nested renderables receive the effective options during both
+measurement and rendering, including column justification, overflow and
+no-wrap. Their rendered segments keep their original styles. A finite
+viewport limits title and caption wrapping to the remaining rows, and tab
+expansion respects the cell boundary even for unwrapped output.
+
 `Table<'a>` and `TableEntry<'a>` accept owned or borrowed renderables in body
 cells, headers, and footers. Their shared child storage carries `'a`; cloning a
 table does not clone or eagerly render a child. Measurement and rendering retain

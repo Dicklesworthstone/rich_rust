@@ -2776,7 +2776,7 @@ mod tests {
         let original = Markdown::new(source);
         let md = original.clone().html(true);
         assert_eq!(md.source(), source);
-        assert!(original.render(0).is_empty());
+        assert_eq!(original.render(0), Vec::<Segment<'_>>::new());
         assert_eq!(md.clone().html(false).render(0), original.render(0));
         let rendered = md.render(0);
         let text: String = rendered.iter().map(|s| s.text.as_ref()).collect();
@@ -2874,7 +2874,7 @@ mod tests {
             "<style>no</style>",
         ] {
             let md = Markdown::new(hidden).html(true);
-            assert!(md.render(12).is_empty());
+            assert_eq!(md.render(12), Vec::<Segment<'_>>::new());
         }
     }
 

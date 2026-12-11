@@ -103,6 +103,11 @@ borrowed segments, print options, cycle-break results and Live ownership.
 
 ## Renderables (Structured Output)
 
+Table and column highlighter settings apply to visible text cells. The Table
+unit tests exercise scoped theme changes, linked cells, header and footer
+overrides, and propagation of layout and highlighting options to measured
+and unmeasured children. Titles and captions share the table's row budget.
+
 Fixed `Columns` grids honor measured minimums when possible. Inline regressions
 cover linked CJK labels, mirrored padded columns, child callback counts,
 rounding and extreme tab stops under bounded and scrolling output.
