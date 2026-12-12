@@ -209,8 +209,8 @@ pub mod prelude {
         ReprHighlighter,
     };
     pub use crate::interactive::{
-        Choice, Confirm, FloatPrompt, IntPrompt, Pager, Prompt, PromptError, Select, Status,
-        StatusContent, StatusOptions, TypedPrompt,
+        Choice, Confirm, FloatPrompt, InputOptions, IntPrompt, Pager, Prompt, PromptError, Select,
+        Status, StatusContent, StatusOptions, TypedPrompt,
     };
     pub use crate::live::{Live, LiveOptions, VerticalOverflowMethod};
     pub use crate::logging::RichLogger;

@@ -1332,6 +1332,24 @@ rectangle, clearing cells left by the previous frame.
 
 ### Prompts and Password Input
 
+Use `Console::input` for a single line from stdin, including a pipe.
+The label is printed exactly as supplied, with the Console's markup settings.
+An empty label keeps pipeline output clean. Spaces and tabs are preserved.
+
+```rust
+use rich_rust::prelude::*;
+
+fn read_query(console: &Console) -> Result<String, PromptError> {
+    let label = if console.is_terminal() { "[bold]Search[/] > " } else { "" };
+    console.input(label)
+}
+```
+
+`input_from` accepts a buffered reader. The `_with_options` variants take
+`InputOptions` to configure markup and the byte limit (64 KiB by default,
+excluding LF or CRLF). Hidden input requires terminal stdin through
+`input_with_options`. For defaults, validation and retries, use `Prompt`.
+
 ```rust
 use rich_rust::console::Console;
 use rich_rust::interactive::{Prompt, PromptError};
@@ -2392,8 +2410,7 @@ cargo run --bin demo_showcase --features showcase -- \
 
 ## Limitations
 
-- **No input:** This is an output library; use `crossterm` or `dialoguer` for input
-- **Limited input:** rich_rust includes prompts/pager/status helpers, but it is not a full TUI/input widget framework. For complex input, use crates like `dialoguer`, `rustyline`, or `inquire`.
+- **Input** includes single-line reads, prompts, choices and confirmation. For line editing or input history, consider crates such as `rustyline`.
 - **No async:** Rendering is synchronous; wrap in `spawn_blocking` if needed
 - **Live redirection:** `Live` can redirect process-wide stdout/stderr in interactive terminals (TTY-only). In piped/non-interactive contexts it stays disabled; use `live.stdout_proxy()` / `live.stderr_proxy()` for external writers. Capture has one process-wide owner; another root requesting capture receives `WouldBlock` until that owner finishes shutdown. Nested displays on the same Console share its existing capture.
 - **HTML/SVG export:** Exports use Rich-style templates with corrections for literal content, Unicode cell geometry, and final-row clipping; exact byte-for-byte parity is not claimed.

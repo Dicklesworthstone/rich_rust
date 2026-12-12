@@ -42,6 +42,81 @@ fn finish_recording(console: &Console) -> String {
         .collect()
 }
 
+#[test]
+fn console_input_reads_one_literal_line_at_a_time_on_a_redirected_console() {
+    let console = non_interactive_console();
+    let mut stream = io::BufReader::with_capacity(1, input("  界\t \r\n\ntext\r\r\nend  "));
+    let segments = console.capture_segments(|c| {
+        assert_eq!(
+            c.input_from("[bold]Value[/] > ", &mut stream).unwrap(),
+            "  界\t "
+        );
+        let options = InputOptions {
+            markup: Some(false),
+            ..InputOptions::default()
+        };
+        assert_eq!(
+            c.input_from_with_options("[label]", &mut stream, &options)
+                .unwrap(),
+            ""
+        );
+        assert_eq!(c.input_from("", &mut stream).unwrap(), "text\r");
+        assert_eq!(c.input_from("", &mut stream).unwrap(), "end  ");
+        assert!(matches!(
+            c.input_from("", &mut stream),
+            Err(PromptError::Eof)
+        ));
+    });
+    let label: String = segments.iter().map(|s| s.text.as_ref()).collect();
+    assert_eq!(label, "Value > [label]");
+    assert!(segments.iter().any(|s| {
+        s.text == "Value"
+            && s.style
+                .as_ref()
+                .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+    }));
+}
+
+#[test]
+fn console_input_counts_utf8_payload_bytes_and_rejects_unprotected_password_readers() {
+    let console = non_interactive_console();
+    let options = InputOptions {
+        max_length: 3,
+        ..InputOptions::default()
+    };
+    for line in ["界", "界\n", "界\r\n"] {
+        assert_eq!(
+            console
+                .input_from_with_options("", &mut input(line), &options)
+                .unwrap(),
+            "界"
+        );
+    }
+    for line in ["界!", "界!\r\n", "abcdefgh"] {
+        let error = console
+            .input_from_with_options("", &mut input(line), &options)
+            .unwrap_err();
+        assert_eq!(error.input_limit(), Some(3));
+    }
+    assert!(matches!(
+        console.input_from("", &mut &b"\xff\n"[..]),
+        Err(PromptError::Validation(_))
+    ));
+    let mut reader = input("secret\n");
+    let options = InputOptions {
+        password: true,
+        ..options
+    };
+    let output = console.capture(|c| {
+        assert!(matches!(
+            c.input_from_with_options("password", &mut reader, &options),
+            Err(PromptError::NotInteractive)
+        ));
+    });
+    assert!(output.is_empty());
+    assert_eq!(reader.position(), 0);
+}
+
 // =============================================================================
 // Text Prompt: Basic Input
 // =============================================================================
@@ -114,6 +189,9 @@ fn stdin_prompts_release_input_before_validation_and_skip_it_for_defaults() {
         let mut sentinel = String::new();
         io::BufRead::read_line(&mut locked, &mut sentinel).unwrap();
         assert_eq!(sentinel, "untouched\n");
+        drop(locked);
+        assert_eq!(pipe.input("").unwrap(), "  from pipe  ");
+        assert!(matches!(pipe.input(""), Err(PromptError::Eof)));
         return;
     }
 
@@ -132,7 +210,7 @@ fn stdin_prompts_release_input_before_validation_and_skip_it_for_defaults() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"42\nblue\ny\nuntouched\n")
+        .write_all(b"42\nblue\ny\nuntouched\n  from pipe  \r\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -3043,6 +3121,27 @@ mod prompt_output_failures {
         };
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(error.to_string(), "prompt output failed");
+    }
+
+    #[test]
+    fn console_input_waits_for_successful_prompt_delivery_before_reading() {
+        for failure in [
+            Failure::Write {
+                after_flushes: 0,
+                after_bytes: 2,
+            },
+            Failure::Flush { after_flushes: 0 },
+        ] {
+            let output = Output::failing(failure);
+            let console = output.console(false);
+            let mut reader = input("reply\n");
+            assert_output_error(console.input_from("value> ", &mut reader).unwrap_err());
+            assert_eq!(reader.position(), 0);
+            let prefix = output.text();
+            output.repair();
+            assert_eq!(console.input_from("value> ", &mut reader).unwrap(), "reply");
+            assert_eq!(output.text(), format!("{prefix}value> "));
+        }
     }
 
     #[test]

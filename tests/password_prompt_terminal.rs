@@ -12,7 +12,7 @@ use std::process::Command;
 
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, is_raw_mode_enabled};
 use rich_rust::Console;
-use rich_rust::interactive::{Prompt, PromptError};
+use rich_rust::interactive::{InputOptions, Prompt, PromptError};
 
 const CHILD_SCENARIO: &str = "RICH_RUST_INTERNAL_PASSWORD_PTY_SCENARIO";
 const DEFAULT_SECRET: &str = "stored-secret-731  ";
@@ -62,6 +62,14 @@ impl Write for FailedOutput {
 
 fn run_terminal_child(scenario: &str) {
     if scenario == "pipe" {
+        let hidden = InputOptions {
+            password: true,
+            ..InputOptions::default()
+        };
+        assert!(matches!(
+            test_console().input_with_options("Password-input-ready: ", &hidden),
+            Err(PromptError::NotInteractive)
+        ));
         let result = Prompt::new("Password-input-ready")
             .password(true)
             .default(DEFAULT_SECRET)
@@ -125,9 +133,20 @@ fn run_terminal_child(scenario: &str) {
     // independently checks Debug redaction and prompt/default rendering.
     println!("PTY_DEBUG:{prompt:?}");
 
-    let result = prompt.ask(&console);
+    let result = if scenario == "console_input" {
+        console.input_with_options(
+            "Password-input-ready: ",
+            &InputOptions {
+                password: true,
+                max_length: limit,
+                ..InputOptions::default()
+            },
+        )
+    } else {
+        prompt.ask(&console)
+    };
     let matched = match (scenario, result) {
-        ("unicode", Ok(value)) => value == "typed-secret-731🔒  ",
+        ("unicode" | "console_input", Ok(value)) => value == "typed-secret-731🔒  ",
         ("default", Ok(value)) => value == DEFAULT_SECRET,
         ("byte_limit", Ok(value)) => value == "界a",
         ("interrupt", Err(PromptError::Io(error))) => error.kind() == io::ErrorKind::Interrupted,
@@ -287,7 +306,7 @@ def run_case(scenario):
             read_until(PROMPT)
             prompt_mode = assert_secret_mode()
 
-        if scenario == 'unicode':
+        if scenario in ('unicode', 'console_input'):
             os.write(master, 'typed-secret-731界'.encode() + b'\x7f'
                      + '🔒x'.encode() + b'\x08  \r')
         elif scenario == 'default':
@@ -348,7 +367,7 @@ def run_case(scenario):
         os.close(master)
 
 
-for scenario in ('unicode', 'default', 'byte_limit', 'interrupt', 'eof',
+for scenario in ('unicode', 'console_input', 'default', 'byte_limit', 'interrupt', 'eof',
                  'overlength', 'existing_raw', 'output_write', 'output_flush',
                  'output_write_existing_raw', 'output_flush_existing_raw'):
     run_case(scenario)

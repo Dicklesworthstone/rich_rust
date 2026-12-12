@@ -3089,6 +3089,13 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Typed prompts | Implemented (`TypedPrompt<T: FromStr>`, `IntPrompt` for `i64`, and `FloatPrompt` for `f64`). Each entered value parses once; typed validation also checks exact cloned defaults. Parsing failures retry without exposing input or parser errors. Noninteractive defaults are validated without I/O; only setting a default requires `Clone + Display`. |
 | Choice prompts | Implemented (`Select`, `Choice`; defaults resolve to canonical values, unknown defaults fail before input/output, and displayed choice/default text remains literal). `Confirm` renders literal `[y/n]`, `[Y/n]`, and `[y/N]` hints alongside its optionally styled label, preserving the visible Enter default through retries. |
 
+`Console::input` and `input_from` read one UTF-8 line even with redirected
+output. They preserve whitespace except for one LF or CRLF and accept an
+unterminated final line. EOF before any data is distinct from an empty
+line. The configurable byte limit excludes the terminator. Password mode
+uses the same terminal echo guard as Prompt and rejects redirected stdin
+or an arbitrary reader before printing a label or consuming bytes.
+
 Prompt, TypedPrompt, Select and Confirm propagate question, choice-list and
 validation-output failures as `PromptError::Io` before reading the next response.
 Accepted output prefixes are not replayed on a later call. Password failures

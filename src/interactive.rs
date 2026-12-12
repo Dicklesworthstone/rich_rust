@@ -766,6 +766,114 @@ impl From<io::Error> for PromptError {
     }
 }
 
+/// Settings for a single [`Console::input_with_options`] read.
+#[derive(Debug, Clone, Copy)]
+pub struct InputOptions {
+    /// Parse markup in the prompt. `None` follows the Console setting.
+    pub markup: Option<bool>,
+    /// Read from terminal stdin with echo disabled. Rejects other readers.
+    pub password: bool,
+    /// Maximum response length in UTF-8 bytes, excluding one LF or CRLF.
+    pub max_length: usize,
+}
+
+impl Default for InputOptions {
+    fn default() -> Self {
+        Self {
+            markup: None,
+            password: false,
+            max_length: DEFAULT_MAX_INPUT_LENGTH,
+        }
+    }
+}
+
+impl Console {
+    /// Print the prompt as given and read one UTF-8 line from stdin, including
+    /// piped input. No punctuation, default or validation loop is added.
+    /// A blank line returns an empty string. EOF before any input returns
+    /// [`PromptError::Eof`]. Spaces and tabs survive on both ends.
+    ///
+    /// Use [`Prompt`] for validated answers with defaults and retries.
+    pub fn input(&self, prompt: &str) -> Result<String, PromptError> {
+        self.input_with_options(prompt, &InputOptions::default())
+    }
+
+    /// Read one line with a byte limit and optional hidden terminal input.
+    /// Password mode requires terminal stdin and disables echo before showing
+    /// the prompt. An empty prompt lets a pipeline read without writing a label.
+    pub fn input_with_options(
+        &self,
+        prompt: &str,
+        options: &InputOptions,
+    ) -> Result<String, PromptError> {
+        if options.password {
+            let mut line = read_terminal_password(self, options.max_length, || {
+                self.print_input_prompt(prompt, options)
+            })?;
+            line.truncate(trim_line_ending(&line).len());
+            return Ok(line);
+        }
+        self.input_from_with_options(prompt, &mut io::stdin().lock(), options)
+    }
+
+    /// Like [`Self::input`] with a caller-supplied buffered reader.
+    /// This works even if the console writes to a pipe or a file.
+    ///
+    /// ```
+    /// use rich_rust::Console;
+    /// let console = Console::new();
+    /// let mut data = &b"  a b  \r\nnext\n"[..];
+    /// assert_eq!(console.input_from("", &mut data)?, "  a b  ");
+    /// assert_eq!(console.input_from("", &mut data)?, "next");
+    /// # Ok::<(), rich_rust::interactive::PromptError>(())
+    /// ```
+    pub fn input_from<R: io::BufRead + ?Sized>(
+        &self,
+        prompt: &str,
+        reader: &mut R,
+    ) -> Result<String, PromptError> {
+        self.input_from_with_options(prompt, reader, &InputOptions::default())
+    }
+
+    /// Read a single line from a buffered source, preserving all whitespace
+    /// except the final LF or CRLF. Prompt output errors occur before reading.
+    /// Password mode returns [`PromptError::NotInteractive`] without I/O
+    /// because the console cannot suppress echo on an arbitrary reader.
+    pub fn input_from_with_options<R: io::BufRead + ?Sized>(
+        &self,
+        prompt: &str,
+        reader: &mut R,
+        options: &InputOptions,
+    ) -> Result<String, PromptError> {
+        if options.password {
+            return Err(PromptError::NotInteractive);
+        }
+        self.print_input_prompt(prompt, options)?;
+        let mut line = read_bounded_response(reader, options.max_length)?;
+        line.truncate(trim_line_ending(&line).len());
+        Ok(line)
+    }
+
+    fn print_input_prompt(&self, prompt: &str, options: &InputOptions) -> io::Result<()> {
+        if prompt.is_empty() {
+            return Ok(());
+        }
+        let raw;
+        let prompt = if options.password && prompt.contains('\n') {
+            raw = prompt.replace("\r\n", "\n").replace('\n', "\r\n");
+            &raw
+        } else {
+            prompt
+        };
+        let mut print = PrintOptions::new()
+            .with_no_newline(true)
+            .with_highlight(false)
+            .with_soft_wrap(true);
+        print.markup = options.markup;
+        self.try_print_with_options(prompt, &print)
+    }
+}
+
 type PromptValidator = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Prompt configuration.
@@ -903,27 +1011,13 @@ impl Prompt {
         console: &Console,
         process: impl FnMut(&str, bool) -> Result<T, String>,
     ) -> Result<T, PromptError> {
-        let stdin = io::stdin();
         if self.password {
             return self.ask_with(
                 console,
                 || {
-                    // Keep another password read from borrowing our temporary raw
-                    // mode and then continuing after we have restored echo. The
-                    // lock is released before invoking any validation callback.
-                    let _input_lock = stdin.lock();
-                    if !stdin.is_terminal() {
-                        return Err(PromptError::NotInteractive);
-                    }
-                    // Disable echo before the prompt becomes visible: a user may
-                    // start typing as soon as they see it.
-                    let mut raw_mode = PasswordRawMode::enter()?;
-                    let newline = if raw_mode.owned { "\n" } else { "\r\n" };
-                    self.print_prompt(console, true)?;
-                    let result = read_password_events(self.max_length, event::read);
-                    raw_mode.restore()?;
-                    console.write_rendered_segments(vec![Segment::plain(newline)])?;
-                    result
+                    read_terminal_password(console, self.max_length, || {
+                        self.print_prompt(console, true)
+                    })
                 },
                 process,
             );
@@ -958,26 +1052,7 @@ impl Prompt {
                 input.with_reader(|reader| {
                     self.print_prompt(console, false)?;
                     if self.password {
-                        // Allow one CRLF terminator without charging it to the secret's
-                        // byte budget. Storage remains bounded to at most limit + 2.
-                        let line = read_line_limited(reader, self.max_length.saturating_add(2))
-                            .map_err(|error| match error {
-                                PromptError::InputTooLong { received, .. } => {
-                                    PromptError::InputTooLong {
-                                        limit: self.max_length,
-                                        received: received.saturating_sub(2),
-                                    }
-                                }
-                                error => error,
-                            })?;
-                        let received = trim_password_newline(&line).len();
-                        if received > self.max_length {
-                            return Err(PromptError::InputTooLong {
-                                limit: self.max_length,
-                                received,
-                            });
-                        }
-                        Ok(line)
+                        read_bounded_response(reader, self.max_length)
                     } else {
                         read_line_limited(reader, self.max_length)
                     }
@@ -1003,7 +1078,7 @@ impl Prompt {
         loop {
             let line = read_line()?;
             let input = if self.password {
-                trim_password_newline(&line)
+                trim_line_ending(&line)
             } else {
                 trim_newline(&line)
             };
@@ -1284,10 +1359,51 @@ pub type IntPrompt = TypedPrompt<i64>;
 /// Use [`TypedPrompt::validate`] to require finite values or a numeric range.
 pub type FloatPrompt = TypedPrompt<f64>;
 
-/// Remove one LF or CRLF terminator, retaining all other secret whitespace.
-fn trim_password_newline(line: &str) -> &str {
+/// Allow one CRLF terminator without charging it to the response byte budget.
+/// Storage remains bounded to at most limit + 2.
+fn read_bounded_response<R: io::BufRead + ?Sized>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<String, PromptError> {
+    let line = read_line_limited(reader, limit.saturating_add(2)).map_err(|error| match error {
+        PromptError::InputTooLong { received, .. } => PromptError::InputTooLong {
+            limit,
+            received: received.saturating_sub(2),
+        },
+        error => error,
+    })?;
+    let received = trim_line_ending(&line).len();
+    if received > limit {
+        return Err(PromptError::InputTooLong { limit, received });
+    }
+    Ok(line)
+}
+
+/// Remove one LF or CRLF terminator, retaining all other whitespace.
+fn trim_line_ending(line: &str) -> &str {
     line.strip_suffix('\n')
         .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+fn read_terminal_password(
+    console: &Console,
+    limit: usize,
+    print: impl FnOnce() -> io::Result<()>,
+) -> Result<String, PromptError> {
+    // Serialize the raw-mode transition and read, releasing stdin before
+    // invoking any validation callback. Echo must be off before the label.
+    let stdin = io::stdin();
+    let _input_lock = stdin.lock();
+    if !stdin.is_terminal() {
+        return Err(PromptError::NotInteractive);
+    }
+    let mut raw_mode = PasswordRawMode::enter()?;
+    let newline = if raw_mode.owned { "\n" } else { "\r\n" };
+    print()?;
+    let result = read_password_events(limit, event::read);
+    raw_mode.restore()?;
+    console.write_rendered_segments(vec![Segment::plain(newline)])?;
+    result
 }
 
 /// Own only the raw-mode transition made for this password read.

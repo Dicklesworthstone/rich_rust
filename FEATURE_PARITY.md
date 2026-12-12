@@ -727,6 +727,12 @@ Aborting panics and panicking cleanup writers remain outside this contract.
 
 ## Interactive Input
 
+`Console::input` and `input_from` support one-line reads from stdin and
+buffered sources with literal whitespace and exact prompt endings.
+`InputOptions` controls markup, the response byte limit and terminal-only
+hidden input. Tests use real piped stdin, one-byte reads, failing writers
+and a Unix pseudo-terminal.
+
 Prompt, TypedPrompt, Select and Confirm use fallible Console output for questions,
 choices and validation feedback. An output failure returns `PromptError::Io`
 before the next response is consumed. The `prompt_output_failures` matrix covers
