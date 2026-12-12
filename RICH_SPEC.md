@@ -1064,6 +1064,11 @@ revision and return `Interrupted` after an intervening change, even if the size
 has since been restored. Setters do not write output or refresh automatically.
 Callers redraw the full layout after a viewport change before repainting panes.
 
+An OS query failure falls back to positive 16-bit `COLUMNS` and `LINES`
+values independently, with the usual 80 and 24 defaults. A successful
+terminal query retains precedence, including a partially sized PTY.
+Unix uses the native window query to avoid starting subprocesses per record.
+
 ```rust
 struct ConsoleDimensions {
     width: usize,   // Console width in cells

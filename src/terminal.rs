@@ -36,15 +36,38 @@ pub(crate) fn reported_size(width: u16, height: u16) -> Option<(usize, usize)> {
     }
 }
 
+fn environment_size(columns: Option<&str>, lines: Option<&str>) -> Option<(usize, usize)> {
+    // Match the range of the OS cell count. Treat malformed and out-of-range
+    // axes independently so neither can trigger an enormous padding allocation.
+    let axis = |value: Option<&str>| {
+        value
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .unwrap_or(0)
+    };
+    reported_size(axis(columns), axis(lines))
+}
+
 /// Get the terminal size (width, height) in cells.
 ///
-/// Returns `None` if neither dimension is known. If the terminal reports
-/// just one dimension, the missing width or height defaults to 80 or 24.
+/// If the OS query fails, use positive `COLUMNS` and `LINES` values up to
+/// 65535. Returns `None` if neither dimension is known. If just one is
+/// available, the missing width or height defaults to 80 or 24.
 #[must_use]
 pub fn get_terminal_size() -> Option<(usize, usize)> {
-    crossterm::terminal::size()
-        .ok()
-        .and_then(|(width, height)| reported_size(width, height))
+    // On Unix, crossterm's size() runs two tput commands when no terminal
+    // is attached. A stream or dashboard can query this once per record or
+    // frame. Use the native query directly, retaining live resize detection.
+    #[cfg(unix)]
+    let size = crossterm::terminal::window_size().map(|size| (size.columns, size.rows));
+    #[cfg(not(unix))]
+    let size = crossterm::terminal::size();
+    match size {
+        Ok((width, height)) => reported_size(width, height),
+        Err(_) => environment_size(
+            std::env::var("COLUMNS").ok().as_deref(),
+            std::env::var("LINES").ok().as_deref(),
+        ),
+    }
 }
 
 /// Get the terminal width in cells.
@@ -351,6 +374,18 @@ mod tests {
         assert_eq!(reported_size(47, 0), Some((47, 24)));
         assert_eq!(reported_size(0, 9), Some((80, 9)));
         assert_eq!(reported_size(47, 9), Some((47, 9)));
+    }
+
+    #[test]
+    fn headless_dimensions_use_independent_bounded_environment_values() {
+        assert_eq!(environment_size(None, None), None);
+        assert_eq!(environment_size(Some(" 128 "), Some("61")), Some((128, 61)));
+        assert_eq!(environment_size(Some("65535"), None), Some((65535, 24)));
+        for bad in ["", "-1", "0", "65536", "200px", "18446744073709551615"] {
+            assert_eq!(environment_size(Some(bad), Some(bad)), None);
+            assert_eq!(environment_size(Some(bad), Some("9")), Some((80, 9)));
+            assert_eq!(environment_size(Some("45"), Some(bad)), Some((45, 24)));
+        }
     }
 
     #[test]

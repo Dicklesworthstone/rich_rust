@@ -606,6 +606,11 @@ Active Live displays use the updated dimensions on subsequent refreshes; call
 full layout before refreshing individual panes. A resize during region rendering
 returns `io::ErrorKind::Interrupted` before writing the prepared region.
 
+When the OS cannot report a terminal size, set `COLUMNS` and `LINES` to
+control layout in a pipe or CI job. Each accepts a value from 1 to 65535
+and falls back independently to 80 columns or 24 lines. On Unix, repeated
+size checks no longer start external commands.
+
 ### Themes (Named Styles)
 
 Python Rich defines many named styles (e.g. `rule.line`, `table.header`). `rich_rust`
