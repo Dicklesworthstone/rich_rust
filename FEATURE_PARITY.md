@@ -199,6 +199,11 @@ behavior without changing Python fixtures.
 
 ---
 
+`Layout::tree` and `SharedLayout::tree` show visible and hidden splits.
+`tree_for_size` adds cell allocations for debugging resized dashboards.
+Tests cover duplicated names, unallocated panes, scoped themes, narrow
+viewports and ASCII fallback with independent measurement.
+
 `Json::stream_array` and `rich-json --stream-array` deliver each element of
 one top-level array separately. Tests cover an open pipe, early sink failure,
 one-byte reads, high-precision numbers, nested objects, malformed delimiters

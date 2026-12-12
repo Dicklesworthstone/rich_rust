@@ -3,6 +3,7 @@
 //! This module provides tree components for displaying hierarchical data
 //! in the terminal with configurable guide characters and styles.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -102,6 +103,21 @@ impl TreeLabel<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+enum TreeStyle {
+    Explicit(Style),
+    Named(String),
+}
+
+impl TreeStyle {
+    fn resolve(&self, console: &Console) -> Cow<'_, Style> {
+        match self {
+            Self::Explicit(style) => Cow::Borrowed(style),
+            Self::Named(name) => Cow::Owned(console.get_style(name)),
+        }
+    }
+}
+
 /// A node in the tree, with either a text or a renderable label.
 ///
 /// Renderable labels may be owned or borrowed. Cloning a node shares its
@@ -113,15 +129,17 @@ pub struct TreeNode<'a> {
     /// Base label style, inherited by descendants.
     style: Option<Style>,
     /// Style for the guides leading to this node's descendants.
-    guide_style: Option<Style>,
+    guide_style: Option<TreeStyle>,
     /// Child nodes.
     children: Vec<TreeNode<'a>>,
     /// Whether this node is expanded (children visible).
     expanded: bool,
     /// Optional icon to display before the label.
     icon: Option<String>,
+    /// Alternative icon for ASCII guides.
+    ascii_icon: Option<String>,
     /// Style for the icon.
-    icon_style: Style,
+    icon_style: TreeStyle,
 }
 
 impl<T: Into<Text>> From<T> for TreeNode<'_> {
@@ -145,7 +163,8 @@ impl<'a> TreeNode<'a> {
             children: Vec::new(),
             expanded: true,
             icon: None,
-            icon_style: Style::new(),
+            ascii_icon: None,
+            icon_style: TreeStyle::Explicit(Style::new()),
         }
     }
 
@@ -175,7 +194,8 @@ impl<'a> TreeNode<'a> {
             children: Vec::new(),
             expanded: true,
             icon: None,
-            icon_style: Style::new(),
+            ascii_icon: None,
+            icon_style: TreeStyle::Explicit(Style::new()),
         }
     }
 
@@ -193,7 +213,8 @@ impl<'a> TreeNode<'a> {
             children: Vec::new(),
             expanded: true,
             icon: None,
-            icon_style: Style::new(),
+            ascii_icon: None,
+            icon_style: TreeStyle::Explicit(Style::new()),
         }
     }
 
@@ -250,7 +271,15 @@ impl<'a> TreeNode<'a> {
     /// the glyphs instead of styling the guide text itself.
     #[must_use]
     pub fn guide_style(mut self, style: Style) -> Self {
-        self.guide_style = Some(style);
+        self.guide_style = Some(TreeStyle::Explicit(style));
+        self
+    }
+
+    /// Look up this branch's guide style in the active console on each draw.
+    /// As with [`Self::guide_style`], this affects the guides to child nodes.
+    #[must_use]
+    pub fn guide_style_name(mut self, name: impl Into<String>) -> Self {
+        self.guide_style = Some(TreeStyle::Named(name.into()));
         self
     }
 
@@ -264,10 +293,25 @@ impl<'a> TreeNode<'a> {
         self
     }
 
+    /// Supply an alternate icon for ASCII guides, including safe-box output.
+    /// Both measurement and rendering use its own cell width.
+    #[must_use]
+    pub fn ascii_icon(mut self, icon: impl Into<String>) -> Self {
+        self.ascii_icon = Some(icon.into());
+        self
+    }
+
     /// Set the icon style.
     #[must_use]
     pub fn icon_style(mut self, style: Style) -> Self {
-        self.icon_style = style;
+        self.icon_style = TreeStyle::Explicit(style);
+        self
+    }
+
+    /// Look up this icon's style in the active console on each draw.
+    #[must_use]
+    pub fn icon_style_name(mut self, name: impl Into<String>) -> Self {
+        self.icon_style = TreeStyle::Named(name.into());
         self
     }
 
@@ -346,7 +390,20 @@ impl<'a> TreeNode<'a> {
         self.icon.as_deref()
     }
 
-    fn measure_label(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+    fn icon_for(&self, guides: TreeGuides) -> Option<&str> {
+        if guides == TreeGuides::Ascii {
+            self.ascii_icon.as_deref().or(self.get_icon())
+        } else {
+            self.get_icon()
+        }
+    }
+
+    fn measure_label(
+        &self,
+        console: &Console,
+        options: &ConsoleOptions,
+        guides: TreeGuides,
+    ) -> Measurement {
         if options.max_width == 0 {
             return Measurement::zero();
         }
@@ -356,7 +413,7 @@ impl<'a> TreeNode<'a> {
                 // Include decorations in the same logical text as rendering,
                 // without resolving styles or invoking a child render method.
                 let mut plain = String::new();
-                if let Some(icon) = self.get_icon() {
+                if let Some(icon) = self.icon_for(guides) {
                     plain.push_str(icon);
                     plain.push(' ');
                 }
@@ -381,7 +438,7 @@ impl<'a> TreeNode<'a> {
             }
             TreeLabel::Renderable(_) | TreeLabel::Measurable(_) => {
                 let icon_width = self
-                    .get_icon()
+                    .icon_for(guides)
                     .map_or(0, |icon| crate::cells::cell_len(icon).saturating_add(1))
                     .min(options.max_width);
                 let child_width = options.max_width - icon_width;
@@ -427,6 +484,7 @@ pub struct Tree<'a> {
 
 struct TreeRenderState<'a> {
     console: &'a Console,
+    guides: TreeGuides,
     options: Option<&'a ConsoleOptions>,
     segments: Vec<Segment<'static>>,
     remaining_height: usize,
@@ -438,16 +496,16 @@ struct TreeStyles {
 }
 
 impl TreeStyles {
-    fn for_node(&self, node: &TreeNode<'_>) -> Self {
+    fn for_node(&self, node: &TreeNode<'_>, console: &Console) -> Self {
         Self {
             label: node
                 .style
                 .as_ref()
                 .map_or_else(|| self.label.clone(), |style| self.label.combine(style)),
-            guide: node
-                .guide_style
-                .as_ref()
-                .map_or_else(|| self.guide.clone(), |style| self.guide.combine(style)),
+            guide: node.guide_style.as_ref().map_or_else(
+                || self.guide.clone(),
+                |style| self.guide.combine(&style.resolve(console)),
+            ),
         }
     }
 }
@@ -506,7 +564,8 @@ impl<'a> Tree<'a> {
         Self::new(TreeNode::from_measurable(label))
     }
 
-    /// Set the guide style.
+    /// Set the guide characters. Consoles using safe boxes or ASCII encoding
+    /// substitute ASCII guides and any [`TreeNode::ascii_icon`] alternatives.
     #[must_use]
     pub fn guides(mut self, guides: TreeGuides) -> Self {
         self.guides = guides;
@@ -630,6 +689,19 @@ impl<'a> Tree<'a> {
         )
     }
 
+    fn console_guides(&self, console: &Console, options: Option<&ConsoleOptions>) -> TreeGuides {
+        if console.safe_box()
+            || options.is_some_and(|options| {
+                options.encoding.eq_ignore_ascii_case("ascii")
+                    || options.encoding.eq_ignore_ascii_case("us-ascii")
+            })
+        {
+            TreeGuides::Ascii
+        } else {
+            self.guides
+        }
+    }
+
     fn render_with_options(
         &self,
         console: &Console,
@@ -640,6 +712,7 @@ impl<'a> Tree<'a> {
         }
         let mut state = TreeRenderState {
             console,
+            guides: self.console_guides(console, options),
             options,
             segments: Vec::new(),
             remaining_height: options
@@ -655,7 +728,7 @@ impl<'a> Tree<'a> {
             self.render_node(&self.root, &[], true, 0, &styles, &mut state);
         } else if self.root.is_expanded() {
             // A hidden root still supplies inherited styles to its children.
-            let styles = styles.for_node(&self.root);
+            let styles = styles.for_node(&self.root, console);
             let children = &self.root.children;
             for (i, child) in children.iter().enumerate() {
                 let is_last = i == children.len() - 1;
@@ -669,15 +742,24 @@ impl<'a> Tree<'a> {
         state.segments
     }
 
-    fn node_label(&self, node: &TreeNode<'_>, text: &Text, styles: &TreeStyles) -> Text {
+    fn node_label(
+        &self,
+        node: &TreeNode<'_>,
+        text: &Text,
+        styles: &TreeStyles,
+        state: &TreeRenderState<'_>,
+    ) -> Text {
         let mut label = Text::new("");
         label.set_style(styles.label.clone());
         label.justify = text.justify;
         label.overflow = text.overflow;
         label.no_wrap = text.no_wrap;
         label.tab_size = text.tab_size;
-        if let Some(icon) = node.get_icon() {
-            label.append_styled(&format!("{icon} "), node.icon_style.clone());
+        if let Some(icon) = node.icon_for(state.guides) {
+            label.append_styled(
+                &format!("{icon} "),
+                node.icon_style.resolve(state.console).into_owned(),
+            );
         }
 
         // Resolve the label's overlapping spans before prepending an icon so
@@ -704,7 +786,7 @@ impl<'a> Tree<'a> {
     ) -> Vec<Vec<Segment<'static>>> {
         match &node.label {
             TreeLabel::Text(text) => {
-                let mut label = self.node_label(node, text, styles);
+                let mut label = self.node_label(node, text, styles, state);
                 let lines = if let Some(options) = state.options {
                     label.overflow = options.overflow.unwrap_or(label.overflow);
                     label.no_wrap = options.no_wrap.unwrap_or(label.no_wrap);
@@ -753,7 +835,12 @@ impl<'a> Tree<'a> {
                     .cloned()
                     .unwrap_or_else(|| state.console.options());
                 let label_width = options.max_width.saturating_sub(prefix_width);
-                let icon = node.get_icon().map(|icon| format!("{icon} "));
+                let icon = node.icon_for(state.guides).map(|icon| format!("{icon} "));
+                let icon_style = icon.as_ref().map(|_| {
+                    styles
+                        .label
+                        .combine(&node.icon_style.resolve(state.console))
+                });
                 let icon_width = icon
                     .as_deref()
                     .map_or(0, crate::cells::cell_len)
@@ -817,7 +904,7 @@ impl<'a> Tree<'a> {
                                 } else {
                                     " ".repeat(icon_width)
                                 },
-                                Some(styles.label.combine(&node.icon_style)),
+                                icon_style.clone(),
                             ),
                         );
                     }
@@ -827,8 +914,8 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn guides_for_style(&self, style: &Style) -> TreeGuides {
-        match self.guides {
+    fn guides_for_style(guides: TreeGuides, style: &Style) -> TreeGuides {
+        match guides {
             TreeGuides::Unicode if style.attributes.contains(Attributes::BOLD) => TreeGuides::Bold,
             TreeGuides::Unicode if style.attributes.contains(Attributes::UNDERLINE2) => {
                 TreeGuides::Double
@@ -867,10 +954,10 @@ impl<'a> Tree<'a> {
             return;
         }
 
-        let styles = inherited.for_node(node);
+        let styles = inherited.for_node(node, state.console);
         let mut ancestor_prefix = Vec::with_capacity(prefix_stack.len());
         for ancestor in prefix_stack {
-            let guides = self.guides_for_style(&ancestor.style);
+            let guides = Self::guides_for_style(state.guides, &ancestor.style);
             let guide = if ancestor.has_more_siblings {
                 guides.vertical()
             } else {
@@ -880,7 +967,7 @@ impl<'a> Tree<'a> {
         }
 
         let has_branch = depth > 0 || !self.show_root;
-        let branch_guides = self.guides_for_style(&inherited.guide);
+        let branch_guides = Self::guides_for_style(state.guides, &inherited.guide);
         let prefix_width = ancestor_prefix
             .iter()
             .map(Segment::cell_length)
@@ -973,7 +1060,8 @@ impl RichMeasure for Tree<'_> {
         } else if self.root.is_expanded() {
             pending.extend(self.root.children.iter().rev().map(|child| (child, 0)));
         }
-        let guide_width = crate::cells::cell_len(self.guides.branch());
+        let guides = self.console_guides(console, Some(options));
+        let guide_width = crate::cells::cell_len(guides.branch());
         let mut measurement = Measurement::zero();
 
         while let Some((node, depth)) = pending.pop() {
@@ -996,7 +1084,7 @@ impl RichMeasure for Tree<'_> {
             label_options.height_limit = None;
             measurement = measurement.union(
                 &node
-                    .measure_label(console, &label_options)
+                    .measure_label(console, &label_options, guides)
                     .add(prefix_width),
             );
 
@@ -1064,6 +1152,32 @@ mod tests {
         let node = TreeNode::with_icon("📁", "folder");
         assert_eq!(node.label().unwrap().plain(), "folder");
         assert_eq!(node.get_icon(), Some("📁"));
+    }
+
+    #[test]
+    fn ascii_fallback_measures_the_icon_used_by_both_kinds_of_label() {
+        let console = Console::builder().width(80).build();
+        let mut options = console.options();
+        let tree = Tree::new(
+            TreeNode::with_icon("📁", "src").ascii_icon("[dir]").child(
+                TreeNode::from_measurable(Text::new("lib"))
+                    .icon("·")
+                    .ascii_icon("[file]")
+                    .icon_style_name("bold green"),
+            ),
+        );
+        assert_eq!(tree.rich_measure(&console, &options).maximum, 9);
+        options.encoding = "US-ASCII".to_string();
+        assert_eq!(tree.rich_measure(&console, &options).maximum, 14);
+        let segments = Renderable::render(&tree, &console, &options);
+        let output: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(output, "[dir] src\n`-- [file] lib\n");
+        let icon = segments.iter().find(|s| s.text.contains("[file]")).unwrap();
+        assert_eq!(
+            icon.style.as_ref(),
+            Some(&Style::parse("bold green").unwrap())
+        );
+        assert_eq!(tree.guides(TreeGuides::Ascii).render_plain(), output);
     }
 
     #[test]

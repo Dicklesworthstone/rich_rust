@@ -135,6 +135,105 @@ fn region_map_never_renders_and_distinguishes_unnamed_and_unallocated_cells() {
 }
 
 #[test]
+fn dashboard_tree_keeps_hidden_descendants_and_actual_allocations_without_pane_content() {
+    struct NoRender;
+    impl Renderable for NoRender {
+        fn render<'a>(&'a self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'a>> {
+            panic!("the inspector must not render pane contents");
+        }
+    }
+
+    let mut hidden = Layout::new().name("settings").visible(false);
+    hidden.split_column(vec![Layout::new().name("child")]);
+    let mut body = Layout::new().name("body").ratio(3).minimum_size(2);
+    body.split_column(vec![
+        Layout::new().name("item").size(1),
+        Layout::new().name("item"),
+    ]);
+    let mut layout = Layout::new().name("root");
+    layout.split_row(vec![
+        Layout::from_renderable(NoRender).size(3),
+        hidden,
+        body,
+    ]);
+    let dashboard = layout.shared();
+    let snapshot = dashboard.tree_for_size(12, 4);
+    let old = snapshot.render_plain();
+    assert_eq!(
+        old,
+        concat!(
+            "⬌ row \"root\" 12x4 @ (0,0)\n",
+            "├── pane size=3 3x4 @ (0,0)\n",
+            "├── ⬍ column \"settings\" [hidden]\n",
+            "│   └── pane \"child\" [hidden by parent]\n",
+            "└── ⬍ column \"body\" ratio=3 min=2 9x4 @ (3,0)\n",
+            "    ├── pane \"item\" size=1 9x1 @ (3,0)\n",
+            "    └── pane \"item\" 9x3 @ (3,1)\n",
+        )
+    );
+    let segments = snapshot.render();
+    for name in ["settings", "child", "body"] {
+        let label = segments.iter().find(|s| s.text.contains(name)).unwrap();
+        let dim = label
+            .style
+            .as_ref()
+            .is_some_and(|s| s.attributes.contains(Attributes::DIM));
+        assert_eq!(dim, name != "body");
+    }
+    assert!(!dashboard.tree().render_plain().contains(" @ "));
+    dashboard.set_visible("settings", true).unwrap();
+    dashboard.set_visible("child", false).unwrap();
+    let current = dashboard.tree_for_size(12, 4).render_plain();
+    assert!(current.contains("column \"settings\" [leaf] 2x4 @ (3,0)"));
+    assert!(current.contains("pane \"child\" [hidden]\n"));
+    assert!(current.contains("pane \"item\" 7x3 @ (5,1)"));
+    assert_eq!(snapshot.render_plain(), old);
+}
+
+#[test]
+fn layout_tree_resolves_split_styles_when_drawn_and_obeys_the_output_viewport() {
+    let mut child = Layout::new().name("body");
+    child.split_column(vec![Layout::new().name("界")]);
+    let mut root = Layout::new().name("[b]root[/b]\n");
+    root.split_row(vec![child, Layout::new()]);
+    let tree = root.tree();
+    let console = Console::new();
+    let options = console.options().update_dimensions(80, 10);
+    let original = Renderable::render(&tree, &console, &options);
+    {
+        let theme = Theme::from_style_definitions(
+            [("layout.tree.row", "green"), ("layout.tree.column", "cyan")],
+            false,
+        )
+        .unwrap();
+        let _scope = console.use_theme(theme, true);
+        let segments = Renderable::render(&tree, &console, &options);
+        for (symbol, color) in [('⬌', "green"), ('├', "green"), ('⬍', "cyan"), ('└', "cyan")]
+        {
+            let segment = segments.iter().find(|s| s.text.contains(symbol)).unwrap();
+            assert_eq!(
+                segment.style.as_ref().unwrap().color,
+                Style::parse(color).unwrap().color
+            );
+        }
+    }
+    assert_eq!(Renderable::render(&tree, &console, &options), original);
+    let safe = Console::builder().safe_box(true).build();
+    let output = plain(&tree, &safe, 80, 10);
+    assert!(output.starts_with("<> row \"[b]root[/b]\\n\"\n+-- ^v column \"body\"\n"));
+    assert!(output.contains("|   `-- pane \"界\""));
+    for width in [0, 1, 3, 6, 12, 24] {
+        let output = plain(&tree, &console, width, 3);
+        assert!(output.lines().count() <= 3);
+        assert!(
+            output
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) <= width)
+        );
+    }
+}
+
+#[test]
 fn nested_splits_preserve_styled_rows_and_fill_unused_fixed_space() {
     let console = Console::new();
     let link = Style::new().bold().link("https://example.org/");

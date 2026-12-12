@@ -1257,6 +1257,19 @@ Hidden panes remain accessible by name. `is_visible()` reports the pane's own
 flag, and showing it again restores its content and children. Ratios and minimum
 sizes clamp zero to one; infeasible minimums are clipped to the available region.
 
+Print `layout.tree()` to inspect the split hierarchy and hidden branches.
+To see why a pane disappeared at a given terminal size, include the actual
+allocations. This works on both `Layout` and `SharedLayout`, without invoking
+the panes' renderers.
+
+```rust
+let snapshot = layout.tree_for_size(80, 24);
+console.print_renderable(&snapshot);
+```
+
+Each visible pane shows its width and height followed by its zero-based
+origin. The snapshot retains those measurements after later layout edits.
+
 `Layout<'a>` can hold renderables that borrow application data, including
 `Pretty`, Table cells, and Panels. Construction and cloning retain the child
 renderers, so later renders still observe the borrowed data:

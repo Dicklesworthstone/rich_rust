@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     io,
     ops::{Index, IndexMut},
     sync::{Arc, Mutex},
@@ -9,8 +10,9 @@ use std::{
 
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
-use crate::renderables::Renderable;
+use crate::renderables::{Renderable, Tree, TreeNode};
 use crate::segment::Segment;
+use crate::style::Style;
 use crate::sync::lock_recover;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
 
@@ -326,6 +328,105 @@ impl<'a> Layout<'a> {
         self.splitter.divide(&children, region)
     }
 
+    /// Inspect the full split hierarchy, including hidden panes and their descendants.
+    ///
+    /// The returned tree owns the names, sizes and visibility annotations. It never
+    /// renders or retains pane contents. Split arrows and child guides use the
+    /// active console's `layout.tree.row` and `layout.tree.column` styles.
+    ///
+    /// ```
+    /// use rich_rust::prelude::*;
+    ///
+    /// let mut dashboard = Layout::new().name("dashboard");
+    /// dashboard.split_row(vec![
+    ///     Layout::new().name("menu").size(12),
+    ///     Layout::new().name("body").ratio(2),
+    /// ]);
+    /// Console::new().print_renderable(&dashboard.tree());
+    /// let view = dashboard.tree_for_size(80, 24);
+    /// assert!(view.render_plain().contains("68x24 @ (12,0)"));
+    /// ```
+    #[must_use]
+    pub fn tree(&self) -> Tree<'static> {
+        Tree::new(self.tree_node(None, true))
+    }
+
+    /// Annotate [`Self::tree`] with each visible pane's actual allocation.
+    ///
+    /// Rectangles are shown as `widthxheight @ (x,y)` in zero-based terminal
+    /// cells, including panes squeezed to zero cells. The viewport under
+    /// inspection is independent of the width used to print the tree.
+    #[must_use]
+    pub fn tree_for_size(&self, width: usize, height: usize) -> Tree<'static> {
+        Tree::new(self.tree_node(Some(Region::new(0, 0, width, height)), true))
+    }
+
+    fn tree_node(&self, region: Option<Region>, ancestors_visible: bool) -> TreeNode<'static> {
+        let visible = ancestors_visible && self.visible;
+        let region = region.filter(|_| visible);
+        let (kind, icon, ascii, style) = match self.splitter {
+            LayoutSplitter::Row => ("row", "⬌", "<>", "layout.tree.row"),
+            LayoutSplitter::Column => ("column", "⬍", "^v", "layout.tree.column"),
+        };
+        let split = !self.children.is_empty();
+        let mut label = String::from(if split { kind } else { "pane" });
+        if let Some(name) = &self.name {
+            // Debug quoting keeps control characters and embedded newlines
+            // inside the label, even when names originate outside the program.
+            let _ = write!(label, " {name:?}");
+        }
+        if !self.visible {
+            label.push_str(" [hidden]");
+        } else if !ancestors_visible {
+            label.push_str(" [hidden by parent]");
+        } else if split && !self.children.iter().any(Self::is_visible) {
+            label.push_str(" [leaf]");
+        }
+        if let Some(size) = self.size {
+            let _ = write!(label, " size={size}");
+        } else if self.ratio != 1 {
+            let _ = write!(label, " ratio={}", self.ratio);
+        }
+        if self.minimum_size != 1 || self.size == Some(0) {
+            let _ = write!(label, " min={}", self.minimum_size);
+        }
+        if let Some(Region {
+            x,
+            y,
+            width,
+            height,
+        }) = region
+        {
+            let _ = write!(label, " {width}x{height} @ ({x},{y})");
+        }
+        let mut node = TreeNode::new(label);
+        if !visible {
+            node = node.style(Style::new().dim());
+        }
+        if split {
+            node = node
+                .icon(icon)
+                .ascii_icon(ascii)
+                .icon_style_name(style)
+                .guide_style_name(style);
+            // Pair by position, never by name. Duplicate and unnamed panes
+            // still have distinct rectangles. Hidden panes consume no entries.
+            let mut allocations = region.map(|area| self.child_regions(area).into_iter());
+            for child in &self.children {
+                let area = if child.visible {
+                    allocations
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .map(|(area, _)| area)
+                } else {
+                    None
+                };
+                node.add(child.tree_node(area, visible));
+            }
+        }
+        node
+    }
+
     /// Compute pane locations for a viewport without rendering any content.
     /// Map a mouse position to a named pane or inspect split allocations after
     /// a resize. The returned map owns its names and remains valid after edits.
@@ -613,6 +714,19 @@ impl<'a> SharedLayout<'a> {
     #[must_use]
     pub fn snapshot(&self) -> Layout<'a> {
         lock_recover(&self.state).layout.clone()
+    }
+
+    /// Inspect one coherent dashboard state with [`Layout::tree`].
+    /// The returned snapshot is independent of subsequent dashboard edits.
+    #[must_use]
+    pub fn tree(&self) -> Tree<'static> {
+        self.snapshot().tree()
+    }
+
+    /// Inspect the current splits and allocations with [`Layout::tree_for_size`].
+    #[must_use]
+    pub fn tree_for_size(&self, width: usize, height: usize) -> Tree<'static> {
+        self.snapshot().tree_for_size(width, height)
     }
 
     /// Compute [`Layout::region_map`] from one coherent dashboard state.
@@ -1017,6 +1131,26 @@ mod tests {
     use super::*;
     use crate::renderables::Panel;
     use crate::segment::split_lines;
+
+    #[test]
+    fn tree_distinguishes_empty_allocations_from_a_hidden_root_without_borrowing() {
+        let snapshot = {
+            let text = Text::new("private pane content");
+            let mut root = Layout::new();
+            root.split_row(vec![Layout::from_renderable(&text), Layout::new()]);
+            let view = root.tree_for_size(1, 4);
+            root.set_visible(false);
+            let hidden = root.tree_for_size(1, 4).render_plain();
+            assert!(hidden.contains("row [hidden]"));
+            assert_eq!(hidden.matches("[hidden by parent]").count(), 2);
+            assert!(!hidden.contains(" @ "));
+            view
+        };
+        let output = snapshot.render_plain();
+        assert!(output.contains("pane 0x4 @ (0,0)"));
+        assert!(output.contains("pane 1x4 @ (0,0)"));
+        assert!(!output.contains("private pane content"));
+    }
 
     // =========================================================================
     // Region Tests

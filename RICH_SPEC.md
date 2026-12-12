@@ -4735,7 +4735,15 @@ impl Layout {
 
 ### 17.13 Tree Visualization
 
-Layout provides a tree view for debugging structure:
+`Layout::tree` and `SharedLayout::tree` produce an owned snapshot of the
+entire split hierarchy. Hidden branches remain visible with dimmed labels.
+`tree_for_size(width, height)` also annotates each visible node with its
+allocated width, height and zero-based origin. Pairing panes by position
+keeps repeated names and unnamed siblings distinct. Neither view renders
+pane content. Guides and icons resolve the current console theme and
+support ASCII fallbacks at render time.
+
+The following pseudocode outlines the original reference design.
 
 ```rust
 impl Layout {
