@@ -325,7 +325,7 @@ impl ConsoleOptions {
     }
 }
 
-/// One borrowed argument to [`Console::print_items`].
+/// One borrowed argument to [`Console::print_items`] or [`Console::log_items`].
 ///
 /// Strings use the console's markup, emoji, and highlighting settings. Prepared
 /// text keeps its existing styles. Other renderables supply their own segments.
@@ -2146,17 +2146,27 @@ impl Console {
         items: &[PrintItem<'_>],
         options: &PrintOptions,
     ) -> Vec<Segment<'static>> {
+        self.render_item_runs(items, options, None)
+    }
+
+    fn render_item_runs(
+        &self,
+        items: &[PrintItem<'_>],
+        options: &PrintOptions,
+        log_header: Option<Text>,
+    ) -> Vec<Segment<'static>> {
         let render_options = self.print_render_options(options);
         let end = if options.no_newline { "" } else { &options.end };
         let mut segments = Vec::new();
         if render_options.max_width == 0 {
             return segments;
         }
-        if items.is_empty() {
+        let logging = log_header.is_some();
+        let mut run = log_header.filter(|header| !header.is_empty());
+        if items.is_empty() && run.is_none() {
             segments.push(Segment::line());
         }
 
-        let mut run: Option<Text> = None;
         for item in items {
             let prepared;
             let text = match item {
@@ -2169,10 +2179,20 @@ impl Console {
                     if let Some(text) = run.take() {
                         segments.extend(self.render_text_segments(&text, &render_options, end));
                     }
-                    segments.extend(Self::justify_print_block(
-                        block.render(self, &render_options),
-                        &render_options,
-                    ));
+                    let rendered = block.render(self, &render_options);
+                    // A log record must not merge a block's last row with
+                    // the next item or record. Ordinary prints preserve the
+                    // child's exact ending, including no terminator at all.
+                    let needs_line = logging
+                        && rendered
+                            .iter()
+                            .rev()
+                            .find(|s| !s.is_control() && !s.text.is_empty())
+                            .is_some_and(|s| !s.text.ends_with('\n'));
+                    segments.extend(Self::justify_print_block(rendered, &render_options));
+                    if needs_line {
+                        segments.push(Segment::line());
+                    }
                     continue;
                 }
             };
@@ -2712,7 +2732,13 @@ impl Console {
     /// console.log("Something went wrong", LogLevel::Error);
     /// ```
     pub fn log(&self, message: &str, level: LogLevel) {
-        self.log_with_options(message, level, &LogOptions::new());
+        let _ = self.try_log(message, level);
+    }
+
+    /// Fallible [`Self::log`]. As with [`Self::try_print`], a capture or batch
+    /// can accept the record without immediately writing to the destination.
+    pub fn try_log(&self, message: &str, level: LogLevel) -> io::Result<()> {
+        self.try_log_with_options(message, level, &LogOptions::new())
     }
 
     /// Print a log message with a level indicator, timestamp, and optional file/line info.
@@ -2737,6 +2763,70 @@ impl Console {
     /// // Output: [12:34:56] src/main.rs:42 [DEBUG] Debug info
     /// ```
     pub fn log_with_options(&self, message: &str, level: LogLevel, options: &LogOptions) {
+        let _ = self.try_log_with_options(message, level, options);
+    }
+
+    /// Fallible [`Self::log_with_options`] using the configured destination.
+    pub fn try_log_with_options(
+        &self,
+        message: &str,
+        level: LogLevel,
+        options: &LogOptions,
+    ) -> io::Result<()> {
+        self.try_log_items_with_options(&[message.into()], level, options)
+    }
+
+    /// Log strings, prepared text and renderables as one record. The prefix
+    /// and adjacent text wrap together. Blocks start on their own lines and
+    /// receive the full console width. Only strings undergo markup parsing
+    /// and automatic highlighting.
+    ///
+    /// ```
+    /// use rich_rust::prelude::*;
+    ///
+    /// let console = Console::new();
+    /// let counts = [7, 11, 23];
+    /// let details = Pretty::new(&counts);
+    /// console.log_items(
+    ///     &["[bold]Completed[/]".into(), PrintItem::Renderable(&details)],
+    ///     LogLevel::Info,
+    /// );
+    /// ```
+    pub fn log_items(&self, items: &[PrintItem<'_>], level: LogLevel) {
+        let _ = self.try_log_items(items, level);
+    }
+
+    /// Fallible [`Self::log_items`] using the configured destination.
+    pub fn try_log_items(&self, items: &[PrintItem<'_>], level: LogLevel) -> io::Result<()> {
+        self.try_log_items_with_options(items, level, &LogOptions::new())
+    }
+
+    /// Log mixed values with optional timestamp, location and level.
+    pub fn log_items_with_options(
+        &self,
+        items: &[PrintItem<'_>],
+        level: LogLevel,
+        options: &LogOptions,
+    ) {
+        let _ = self.try_log_items_with_options(items, level, options);
+    }
+
+    /// Fallible [`Self::log_items_with_options`]. The entire record passes
+    /// through capture, recording and Live output as a single operation.
+    pub fn try_log_items_with_options(
+        &self,
+        items: &[PrintItem<'_>],
+        level: LogLevel,
+        options: &LogOptions,
+    ) -> io::Result<()> {
+        let header = self.log_header(level, options);
+        let message_options =
+            PrintOptions::new().with_highlight(options.highlight || self.highlight);
+        let segments = self.render_item_runs(items, &message_options, Some(header));
+        self.write_rendered_segments(segments)
+    }
+
+    fn log_header(&self, level: LogLevel, options: &LogOptions) -> Text {
         let (level_prefix, level_style) = match level {
             LogLevel::Debug => ("[DEBUG]", Style::parse("cyan").unwrap_or_default()),
             LogLevel::Info => ("[INFO]", Style::parse("green").unwrap_or_default()),
@@ -2749,7 +2839,6 @@ impl Console {
         if options.show_timestamp {
             let timestamp = Self::format_timestamp(options.timestamp_format.as_deref());
             record.append_styled(&timestamp, Style::new().dim());
-            record.append(" ");
         }
         let path = match (&options.file_path, options.line_number) {
             (Some(path), Some(line)) => format!("{path}:{line}"),
@@ -2758,17 +2847,18 @@ impl Console {
             (None, None) => String::new(),
         };
         if !path.is_empty() {
+            if !record.is_empty() {
+                record.append(" ");
+            }
             record.append_styled(&path, Style::parse("magenta").unwrap_or_default());
-            record.append(" ");
         }
         if options.show_level {
+            if !record.is_empty() {
+                record.append(" ");
+            }
             record.append_styled(level_prefix, level_style);
-            record.append(" ");
         }
-        let message_options =
-            PrintOptions::new().with_highlight(options.highlight || self.highlight);
-        record.append_text(&self.render_str(message, &message_options));
-        self.print_text(&record);
+        record
     }
 
     /// Format the current time as a timestamp string.
@@ -3458,6 +3548,15 @@ impl LogOptions {
         self.file_path = Some(file.into());
         self.line_number = Some(line);
         self
+    }
+
+    /// Capture the Rust source file and line at this builder call. Reusing
+    /// these options keeps the captured location.
+    #[must_use]
+    #[track_caller]
+    pub fn with_caller(self) -> Self {
+        let location = std::panic::Location::caller();
+        self.with_path(location.file(), location.line())
     }
 
     /// Set just the file path (without line number).
@@ -5407,6 +5506,130 @@ mod tests {
     }
 
     // ========== Log Method Tests ==========
+
+    #[test]
+    fn log_items_keeps_literal_metadata_links_and_blocks_in_one_record() {
+        struct MarkRecord;
+        impl RenderHook for MarkRecord {
+            fn process(&self, _: &Console, segments: &[Segment<'static>]) -> Vec<Segment<'static>> {
+                let mut marked = vec![Segment::plain(">")];
+                marked.extend_from_slice(segments);
+                marked
+            }
+        }
+        struct Block;
+        impl Renderable for Block {
+            fn render<'a>(
+                &'a self,
+                console: &Console,
+                options: &ConsoleOptions,
+            ) -> Vec<Segment<'a>> {
+                assert_eq!(console.width(), 40);
+                assert_eq!(options.max_width, 40);
+                assert_eq!(options.highlight, Some(true));
+                vec![Segment::plain("details\n界"), Segment::plain("")]
+            }
+        }
+        let console = Console::builder()
+            .width(40)
+            .file(Box::new(io::sink()))
+            .build();
+        console.push_render_hook(Arc::new(MarkRecord));
+        let linked = Text::styled("[raw]", Style::new().link("https://example.org"));
+        console.begin_capture();
+        console
+            .try_log_items_with_options(
+                &[
+                    "[bold]done[/]".into(),
+                    (&linked).into(),
+                    PrintItem::Renderable(&Block),
+                    "next".into(),
+                    PrintItem::Renderable(&Rule::new().character("-")),
+                ],
+                LogLevel::Info,
+                &LogOptions::new()
+                    .with_path("[red]", 42)
+                    .with_highlight(true),
+            )
+            .unwrap();
+        let record = console.end_capture();
+        assert_eq!(
+            Console::segments_to_plain(&record),
+            format!(
+                ">[red]:42 [INFO] done [raw]\ndetails\n界\nnext\n{}\n",
+                "-".repeat(40)
+            )
+        );
+        assert!(
+            record
+                .iter()
+                .any(|s| s.text == "[raw]" && s.style.as_ref() == Some(linked.style()))
+        );
+        assert!(record.iter().any(|s| {
+            s.text == "done"
+                && s.style
+                    .as_ref()
+                    .is_some_and(|style| style.attributes.contains(Attributes::BOLD))
+        }));
+    }
+
+    #[test]
+    fn log_items_handles_header_only_blocks_empty_records_and_caller_location() {
+        let console = Console::builder().width(12).highlight(false).build();
+        let child = Text::new("first");
+        let items = [PrintItem::Renderable(&child), "second".into()];
+        assert_eq!(
+            console.capture(|c| {
+                c.log_items(&items, LogLevel::Info);
+                c.log_items_with_options(
+                    &items,
+                    LogLevel::Debug,
+                    &LogOptions::new().with_level(false),
+                );
+                c.log_items(&[], LogLevel::Warning);
+                c.log_items_with_options(&[], LogLevel::Info, &LogOptions::new().with_level(false));
+            }),
+            "[INFO]\nfirst\nsecond\nfirst\nsecond\n[WARNING]\n\n"
+        );
+
+        let line = line!() + 1;
+        let options = LogOptions::new().with_caller();
+        assert_eq!(options.file_path.as_deref(), Some(file!()));
+        assert_eq!(options.line_number, Some(line));
+    }
+
+    #[test]
+    fn fallible_logs_propagate_write_partial_and_flush_failures_outside_capture() {
+        let console = Console::builder().file(Box::new(FailingWriter)).build();
+        assert_eq!(
+            console.try_log("x", LogLevel::Error).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            console.capture(|c| c.try_log("x", LogLevel::Error).unwrap()),
+            "[ERROR] x\n"
+        );
+        let console = Console::builder()
+            .file(Box::new(LimitedWriter::new(3)))
+            .build();
+        assert_eq!(
+            console
+                .try_log_items(&["a".into(), "b".into()], LogLevel::Info)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+        let console = Console::builder()
+            .file(Box::new(FlushFailingWriter::new()))
+            .build();
+        assert_eq!(
+            console
+                .try_log_with_options("x", LogLevel::Info, &LogOptions::new())
+                .unwrap_err()
+                .to_string(),
+            "flush failed: disk full"
+        );
+    }
 
     #[test]
     fn log_captures_one_record_with_literal_metadata_and_styled_message() {

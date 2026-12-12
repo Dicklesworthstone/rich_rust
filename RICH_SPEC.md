@@ -1350,6 +1350,14 @@ ends the current run, receives the per-call layout options, and supplies its
 own segments and line endings. Cropping and base style apply to the assembled
 output, which passes through the hooks and writer once.
 
+`Console::log_items` uses the same inline layout with the timestamp, literal
+source location and level joined to the first text run. A leading block puts
+the header on its own line. Each nonempty text block without a final newline
+gets one so adjacent blocks and later records stay separate. The whole record
+is routed once. `LogOptions::with_caller` captures the file and line at the
+builder call. The `try_log` and `try_log_items` families return write and
+flush failures with the same capture and batch behavior as `try_print`.
+
 Explicit-writer print methods apply ordinary render hooks and recording to the
 supplied destination. They do not prepare active Live frames, invoke Live render
 factories, or update the physical display's cursor geometry. Scoped captures and

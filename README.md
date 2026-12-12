@@ -1431,6 +1431,26 @@ date/time colors while existing text styles and hyperlinks survive.
 
 ### Logging
 
+To include a table, a panel or a Rust value in a diagnostic, pass it alongside
+the message. The entire record shares one output operation with Live displays.
+
+```rust
+use rich_rust::prelude::*;
+
+let console = Console::new();
+let durations = [42, 19, 37];
+let details = Pretty::new(&durations);
+console.try_log_items_with_options(
+    &["[bold]Build times (ms)[/]".into(), PrintItem::Renderable(&details)],
+    LogLevel::Info,
+    &LogOptions::new().with_caller(),
+).expect("write build report");
+```
+
+`try_log` and `try_log_items` report output errors. Use `log` or `log_items`
+when the caller can ignore them. For application-wide logging, install
+`RichLogger` through the `log` crate.
+
 ```rust
 use rich_rust::prelude::*;
 use log::LevelFilter;
