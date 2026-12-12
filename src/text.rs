@@ -213,7 +213,9 @@ impl<'a> RenderCharacters<'a> {
         self.source_index += 1;
         if ch == '\t' && self.tab_size > 0 {
             let spaces = self.tab_size - self.column % self.tab_size;
-            self.column = self.column.saturating_add(spaces);
+            // Only the offset since the previous stop matters. Even discarded
+            // tabs may span usize::MAX cells, so don't accumulate their width.
+            self.column = 0;
             self.tab_remaining = spaces - 1;
             self.tab_index = index;
             Some((' ', index))
@@ -307,7 +309,7 @@ impl RenderWord {
     }
 }
 
-/// Produce only the rows requested by an explicit viewport. Buffered characters
+/// Produce rows on demand, including for scrolling output. Buffered characters
 /// belong to the current visual row; source coordinates survive tabs and folds.
 struct RenderLines<'a> {
     characters: RenderCharacters<'a>,
@@ -495,35 +497,17 @@ impl<'a> RenderLines<'a> {
                 let end = last_space
                     .filter(|&index| index > 0 && index < self.pending.len())
                     .map_or(self.pending.len(), |index| index + 1);
-                let row: Vec<_> = self.pending.drain(..end).collect();
-                if self.pending.is_empty() {
+                if end == self.pending.len() {
                     self.characters.skip_break_whitespace();
                 }
-                if !ch.is_whitespace() {
-                    let (ch, source) = self.characters.next().expect("peeked character");
-                    self.pending
-                        .push((if replacement { ' ' } else { ch }, source));
-                }
-                cells = self
-                    .pending
-                    .iter()
-                    .map(|&(ch, _)| crate::cells::get_character_cell_size(ch))
-                    .sum();
-                last_space = None;
-                if !row.is_empty() {
-                    let final_line = self.pending.is_empty()
-                        && matches!(self.characters.peek(), None | Some('\n'));
-                    if final_line {
-                        self.finish_paragraph();
-                    }
-                    return Some((row, final_line));
-                }
-            } else {
-                let (ch, source) = self.characters.next().expect("peeked character");
-                self.pending
-                    .push((if replacement { ' ' } else { ch }, source));
-                cells += size;
+                // Reconsider the next glyph against the carried word. A break
+                // after zero-width characters may free only one terminal cell.
+                return Some(self.take_row(end));
             }
+            let (ch, source) = self.characters.next().expect("peeked character");
+            self.pending
+                .push((if replacement { ' ' } else { ch }, source));
+            cells += size;
         }
     }
 }
@@ -1518,11 +1502,25 @@ impl Text {
         hasher.finish()
     }
 
+    // Whole-word cropping and prose folding discard spaces beyond a break.
+    // A renderer also crops a nonwrapping line at its viewport, while the
+    // public wrap() API keeps such lines at their original expanded width.
+    fn can_skip_tab_spaces(&self, overflow: OverflowMethod, no_wrap: bool) -> bool {
+        self.tab_size != 0
+            && overflow != OverflowMethod::Ignore
+            && (no_wrap || overflow != OverflowMethod::Fold || !self.preserve_whitespace)
+            && self.plain.contains('\t')
+    }
+
     /// Word wrap text to fit within a width.
     #[must_use]
     pub fn wrap(&self, width: usize) -> Vec<Self> {
         if width == 0 {
             return vec![Self::new("")];
+        }
+
+        if !self.no_wrap && self.can_skip_tab_spaces(self.overflow, false) {
+            return self.wrap_visible(width, usize::MAX, self.justify, self.overflow, false);
         }
 
         let expanded = self.expand_tabs(self.tab_size);
@@ -1577,6 +1575,9 @@ impl Text {
         no_wrap: bool,
         base_style: &Style,
     ) -> (Vec<Self>, bool) {
+        if width == 0 {
+            return (Vec::new(), true);
+        }
         let mut cursor = RenderLines::new(self, width, overflow, no_wrap);
         let mut rows = Vec::new();
         for _ in 0..height {
@@ -1808,6 +1809,14 @@ impl Text {
                                     crate::cells::get_character_cell_size(chars[j]).min(width);
                             }
                         }
+                        // The previous break can free only one cell when a
+                        // space follows zero-width characters. A wide glyph
+                        // still needs its own row after the carried word.
+                        if current_width > width {
+                            ranges.push(current_line_start..i);
+                            current_line_start = i;
+                            current_width = char_width;
+                        }
                     } else {
                         current_width += char_width;
                     }
@@ -1889,28 +1898,29 @@ impl Renderable for Text {
         let justify = options.justify.unwrap_or(self.justify);
         let overflow = options.overflow.unwrap_or(self.overflow);
         let no_wrap = options.no_wrap.unwrap_or(self.no_wrap);
-        let (lines, has_more) = if height == usize::MAX {
-            if !self.plain.contains(['\n', '\t'])
-                && self.cell_len() <= width
-                && matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
-            {
-                return self.render("");
-            }
-            let mut text = self.clone();
-            text.justify = justify;
-            text.overflow = overflow;
-            text.no_wrap = no_wrap;
-            (text.wrap(width), false)
-        } else {
-            self.wrap_visible_with_remainder(
-                width,
-                height,
-                justify,
-                overflow,
-                no_wrap,
-                self.style(),
-            )
-        };
+        let (lines, has_more) =
+            if height == usize::MAX && !self.can_skip_tab_spaces(overflow, no_wrap) {
+                if !self.plain.contains(['\n', '\t'])
+                    && self.cell_len() <= width
+                    && matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
+                {
+                    return self.render("");
+                }
+                let mut text = self.clone();
+                text.justify = justify;
+                text.overflow = overflow;
+                text.no_wrap = no_wrap;
+                (text.wrap(width), false)
+            } else {
+                self.wrap_visible_with_remainder(
+                    width,
+                    height,
+                    justify,
+                    overflow,
+                    no_wrap,
+                    self.style(),
+                )
+            };
 
         let mut segments = Vec::new();
         let mut final_row_empty = false;

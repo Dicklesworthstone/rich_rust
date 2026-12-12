@@ -2834,6 +2834,13 @@ fn divide_line(text: &str, width: usize, fold: bool) -> Vec<(usize, usize)> {
 
 ### 13.3 Full Text Wrapping
 
+Scrolling Text rendering and explicit viewports skip discarded tab spaces
+in folded prose and cropped or ellipsized output. The retained spaces
+inherit the tab's original spans. Full-width output, literal whitespace
+folding and nonwrapping `Text::wrap` still preserve every requested space.
+When a break frees a single cell and a two-cell glyph would overflow the
+carried word, that glyph begins another row with its styles intact.
+
 ```rust
 /// Wrap text to fit within width
 fn wrap_text(text: &str, width: usize, fold: bool) -> Vec<String> {

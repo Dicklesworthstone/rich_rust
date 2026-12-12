@@ -169,8 +169,10 @@ materializes only visible folded rows plus required lookahead. Crop and ellipsis
 preserve whole-word wrapping and later words after oversized tokens; they may
 scan a complete visible or lookahead word while retaining only its needed prefix.
 `Ignore` retains the full visible logical line. A viewport's `max_height` alone
-does not clip scrolling output, and public `Text::wrap` remains unchanged.
-Four public regressions in `tests/e2e_text.rs` compare styled prefixes across
+does not clip scrolling output. Scrolling prose and whole-word wrapping skip
+discarded tab spaces too, including in `Text::wrap`. Nonwrapping rendering
+skips cropped spaces while the public nonwrapping `wrap` retains all text.
+Public regressions in `tests/e2e_text.rs` compare styled prefixes across
 overflow/justification modes and cover extreme tab stops, long paragraphs,
 Unicode, overlapping spans and hyperlinks. These establish Rust rendering
 behavior without changing Python fixtures.

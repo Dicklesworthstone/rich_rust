@@ -296,6 +296,7 @@ fn bounded_text_matches_styled_full_render_prefixes() {
         "界e\u{301} x 界 y",
         "界\u{301}\0\u{301} \t😀",
         "abc     \0",
+        "\u{200b} abc界\tend\n\n",
     ];
     let rendered_rows = |segments: Vec<Segment<'_>>| {
         rich_rust::segment::split_lines(segments.into_iter())
@@ -363,6 +364,87 @@ fn bounded_text_matches_styled_full_render_prefixes() {
             }
         }
         assert_eq!(text.plain(), source);
+    }
+}
+
+#[test]
+fn scrolling_text_skips_clipped_tabs_without_losing_styles_or_later_lines() {
+    let console = Console::builder()
+        .width(5)
+        .height(1)
+        .tab_size(usize::MAX)
+        .highlight(false)
+        .force_terminal(false)
+        .build();
+    let mut text = Text::new("x\t\t界y\n\nz\tend\n");
+    text.tab_size = usize::MAX;
+    let tab = Style::new().italic().link("https://example.org/padding");
+    let later = Style::new().bold().link("https://example.org/later");
+    text.stylize(1, 3, tab.clone());
+    text.stylize(3, 5, later.clone());
+    text.stylize(4, 5, Style::new().underline());
+    for overflow in [
+        OverflowMethod::Fold,
+        OverflowMethod::Crop,
+        OverflowMethod::Ellipsis,
+    ] {
+        text.overflow = overflow;
+        let rows = text.wrap(5);
+        assert_eq!(
+            rows.iter().map(Text::plain).collect::<Vec<_>>(),
+            ["x    ", "界y", "", "z    ", "end", ""]
+        );
+        let segments = console.capture_segments(|c| c.try_print_text(&text).unwrap());
+        let plain: String = segments.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, "x    \n界y\n\nz    \nend\n\n");
+        assert!(
+            segments
+                .iter()
+                .any(|s| s.text == "    " && s.style.as_ref() == Some(&tab))
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|s| s.text == "界" && s.style.as_ref() == Some(&later))
+        );
+        assert!(segments.iter().any(|s| s.text == "y"
+            && s.style.as_ref() == Some(&later.combine(&Style::new().underline()))));
+
+        let options = PrintOptions::new()
+            .with_no_wrap(true)
+            .with_overflow(overflow);
+        let expected = if overflow == OverflowMethod::Ellipsis {
+            "x ...\n\nz ...\n\n"
+        } else {
+            "x    \n\nz    \n\n"
+        };
+        assert_eq!(
+            console.export_text_with_options(text.plain(), &options),
+            expected
+        );
+        let mut unwrapped = text.clone();
+        unwrapped.no_wrap = true;
+        unwrapped.preserve_whitespace = true;
+        assert_eq!(console.capture(|c| c.print_text(&unwrapped)), expected);
+    }
+}
+
+#[test]
+fn a_one_cell_break_cannot_force_a_wide_glyph_off_the_next_row() {
+    let console = Console::builder().width(4).build();
+    let mut text = Text::new("\u{200b} abc界");
+    let link = Style::new().link("https://example.org/wide");
+    text.stylize(5, 6, link.clone());
+    let rows = text.wrap(4);
+    assert_eq!(
+        rows.iter().map(Text::plain).collect::<Vec<_>>(),
+        ["\u{200b} ", "abc", "界"]
+    );
+    for options in [console.options(), console.options().update_height(3)] {
+        let rendered = Renderable::render(&text, &console, &options);
+        let plain: String = rendered.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(plain, "\u{200b} \nabc\n界");
+        assert_eq!(rendered.last(), Some(&Segment::styled("界", link.clone())));
     }
 }
 
