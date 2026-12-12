@@ -309,8 +309,10 @@ The optional Syntax feature supplements Syntect's original registry with
 two-face grammars, adding TypeScript/TSX, TOML, Dockerfiles, Kotlin, Swift and
 PowerShell without replacing existing named/extension matches. Detected grammars
 remain paired with their owning registry, including supplementary-only file
-extensions whose grammar name also exists in the original bundle. Custom
-registries remain isolated. Public Syntax and Markdown regressions cover token
+extensions whose grammar name also exists in the original bundle. Both
+Syntax and Markdown offer isolated `syntax_set` or additive `extra_syntax_set`.
+Their CLIs share local grammar and theme directories, validation and catalogs.
+Public Syntax and Markdown regressions cover token
 styles, embedded TSX, filename/extension/shebang detection, custom precedence,
 multiline excerpts, source links, explicit heights, nested fences and inline
 table code. Existing Python fixture expectations are unchanged; grammar coverage

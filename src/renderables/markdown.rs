@@ -114,9 +114,9 @@
 //!     .inline_code_theme("base16-ocean.dark");
 //! ```
 //!
-//! Custom syntect registries can be shared with `Syntax` through `syntax_set`
-//! and `theme_set`. They apply to both code blocks and inline code, including
-//! code inside lists, blockquotes, and tables.
+//! Custom syntect registries can be shared with `Syntax` through `syntax_set`,
+//! `extra_syntax_set` and `theme_set`. They apply to both code blocks and inline
+//! code, including code inside lists, blockquotes, and tables.
 //!
 //! Without `syntax`, lexer and theme-name settings retain ordinary styled code.
 //! Unknown languages render as plain code; unknown themes use the built-in
@@ -154,7 +154,7 @@ use pulldown_cmark::{
 use unicase::UniCase;
 
 #[cfg(feature = "syntax")]
-use crate::renderables::Syntax;
+use crate::renderables::{Syntax, syntax::Grammars};
 #[cfg(feature = "syntax")]
 use syntect::{highlighting::ThemeSet, parsing::SyntaxSet};
 
@@ -192,7 +192,7 @@ pub struct Markdown {
     inline_code_theme: Option<String>,
     /// Custom grammars shared by fenced blocks and inline code.
     #[cfg(feature = "syntax")]
-    custom_syntax_set: Option<Arc<SyntaxSet>>,
+    grammars: Grammars,
     /// Custom syntax themes shared by fenced blocks and inline code.
     #[cfg(feature = "syntax")]
     custom_theme_set: Option<Arc<ThemeSet>>,
@@ -1016,7 +1016,7 @@ impl Markdown {
             #[cfg(feature = "syntax")]
             inline_code_theme: None,
             #[cfg(feature = "syntax")]
-            custom_syntax_set: None,
+            grammars: Grammars::Bundled,
             #[cfg(feature = "syntax")]
             custom_theme_set: None,
             link_style: None,
@@ -1155,13 +1155,24 @@ impl Markdown {
     ///
     /// Definitions can be loaded with [`Syntax::load_syntaxes_from_folder`].
     /// Fenced language hints and [`Self::inline_code_lexer`] resolve against
-    /// this set; unknown languages render as plain code. Include the built-in
-    /// grammars when constructing the set if they are also needed. Load
+    /// this set. Unknown languages render as plain code. Use
+    /// [`Self::extra_syntax_set`] to keep the bundled languages available. Load
     /// definitions with `lines_include_newline = true` for multiline parsing.
     #[cfg(feature = "syntax")]
     #[must_use]
     pub fn syntax_set(mut self, syntax_set: Arc<SyntaxSet>) -> Self {
-        self.custom_syntax_set = Some(syntax_set);
+        self.grammars = Grammars::Isolated(syntax_set);
+        self
+    }
+
+    /// Use local grammars for selected languages while retaining the bundled
+    /// language catalog for other blocks and inline code in the same document.
+    /// The last call to this method or [`Self::syntax_set`] selects the registry.
+    /// See [`Syntax::extra_syntax_set`] for grammar loading and precedence.
+    #[cfg(feature = "syntax")]
+    #[must_use]
+    pub fn extra_syntax_set(mut self, syntax_set: Arc<SyntaxSet>) -> Self {
+        self.grammars = Grammars::Extended(syntax_set);
         self
     }
 
@@ -1983,10 +1994,7 @@ impl Markdown {
 
     #[cfg(feature = "syntax")]
     fn code_syntax(&self, code: &str, language: &str) -> Syntax {
-        let mut syntax = Syntax::new(code, language);
-        if let Some(syntax_set) = &self.custom_syntax_set {
-            syntax = syntax.syntax_set(Arc::clone(syntax_set));
-        }
+        let mut syntax = Syntax::new(code, language).with_grammars(self.grammars.clone());
         if let Some(theme_set) = &self.custom_theme_set {
             syntax = syntax.theme_set(Arc::clone(theme_set));
         }

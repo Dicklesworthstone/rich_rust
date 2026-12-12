@@ -469,7 +469,7 @@ impl Default for Syntax {
 }
 
 #[derive(Debug, Clone)]
-enum Grammars {
+pub(super) enum Grammars {
     Bundled,
     Isolated(Arc<SyntaxSet>),
     Extended(Arc<SyntaxSet>),
@@ -693,7 +693,7 @@ impl Syntax {
         self.with_grammars(Grammars::Extended(syntax_set))
     }
 
-    fn with_grammars(mut self, grammars: Grammars) -> Self {
+    pub(super) fn with_grammars(mut self, grammars: Grammars) -> Self {
         if let Some(path) = &self.source_path {
             self.language = Self::detect_syntax(&grammars, path, &self.code)
                 .map_or("Plain Text", |(_, syntax)| syntax.name.as_str())

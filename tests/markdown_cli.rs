@@ -14,8 +14,11 @@ fn viewer() -> Command {
 }
 
 fn pipe(args: &[&str], input: &[u8]) -> Output {
-    let mut child = viewer()
-        .args(args)
+    pipe_to(viewer().args(args), input)
+}
+
+fn pipe_to(command: &mut Command, input: &[u8]) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -23,6 +26,68 @@ fn pipe(args: &[&str], input: &[u8]) -> Output {
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+#[cfg(feature = "syntax")]
+fn local_grammars_and_themes_reach_fences_inline_code_and_table_cells() {
+    let mut command = viewer();
+    command.env("COLORTERM", "truecolor").args([
+        "--code-theme",
+        "Pulse",
+        "--inline-code-theme",
+        "Pulse",
+        "--inline-code-lexer",
+        "Pulse DSL",
+        "--syntax-dir=tests/fixtures/syntax",
+        "--theme-dir",
+        "tests/fixtures/syntax",
+        "-w",
+        "42",
+        "-c",
+        "-",
+    ]);
+    let output = pipe_to(
+        &mut command,
+        b"Use `fn inline`\n\n```pulse\nfn block\n```\n\n| Code |\n| --- |\n| `fn cell` |",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let rendered = String::from_utf8(output.stdout).unwrap();
+    for name in ["inline", "block", "cell"] {
+        let row = rendered.lines().find(|row| row.contains(name)).unwrap();
+        assert!(row.contains("38;2;17;119;221"), "{row:?}");
+    }
+}
+
+#[test]
+fn local_catalogs_are_shared_with_syntax_or_report_the_missing_feature() {
+    for flags in [
+        ["--list-languages", "--syntax-dir", "tests/fixtures/syntax"],
+        ["--theme-dir", "tests/fixtures/syntax", "--list-themes"],
+    ] {
+        let output = viewer().args(flags).output().unwrap();
+        #[cfg(feature = "syntax")]
+        {
+            let syntax = Command::new(env!("CARGO_BIN_EXE_rich-syntax"))
+                .args(flags)
+                .output()
+                .unwrap();
+            assert!(syntax.status.success() && output.status.success());
+            assert!(output.stderr.is_empty());
+            assert_eq!(output.stdout, syntax.stdout);
+        }
+        #[cfg(not(feature = "syntax"))]
+        {
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("syntax feature"));
+        }
+    }
 }
 
 #[test]

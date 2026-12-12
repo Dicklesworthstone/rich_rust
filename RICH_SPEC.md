@@ -3256,8 +3256,10 @@ preserving original-registry priority within each step. This supplies common
 missing languages such as TypeScript/TSX, TOML, Dockerfiles, Kotlin, Swift and
 PowerShell. A detected grammar retains its owning SyntaxSet through parsing;
 resolving a shared grammar name again must not discard supplementary filename
-matches. Explicit custom registries remain authoritative, with no supplementary
-fallback. `available_languages` lists sorted unique names from both default
+matches. `Syntax::syntax_set` and `Markdown::syntax_set` keep custom registries
+isolated. Both renderers support `extra_syntax_set` for a local registry
+with bundled fallback. The two viewers share the directory flags, catalog
+listing and validation before reading input. `available_languages` lists sorted unique names from both default
 registries. Console, direct Syntax and Markdown block/inline highlighting share
 this selection behavior, including embedded-language contexts.
 

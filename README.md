@@ -1911,11 +1911,22 @@ console.print_renderable(&document);
 ```
 
 Both fenced blocks and highlighted inline code use these registries through
-list, blockquote, and table reflow. A custom grammar set replaces the built-in
-set; include the built-in grammars when constructing it if needed. Custom theme
+list, blockquote, and table reflow. Use `.syntax_set(grammars)` to load only
+your own grammars. Use `.extra_syntax_set(grammars)` to highlight a custom
+language alongside bundled languages such as Python and TOML. Custom theme
 names override matching built-ins while other built-in themes remain available.
 Clones share the registries and parsed document, and `inline_code_theme` still
 overrides the document palette for inline code.
+
+With both features enabled, `rich-markdown` also accepts the same local
+grammar and theme directories as `rich-syntax`. The catalogs include your
+local names and all bundled alternatives.
+
+```bash
+rich-markdown --syntax-dir ./syntaxes --list-languages
+rich-markdown --theme-dir ./themes --list-themes
+rich-markdown --syntax-dir ./syntaxes --theme-dir ./themes --code-theme Ocean guide.md
+```
 
 Code blocks reserve their padding before wrapping, so narrow layouts retain the
 complete source instead of cropping characters at row boundaries. Literal spaces,

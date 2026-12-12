@@ -8,13 +8,15 @@ use std::process::ExitCode;
 use rich_rust::console::Console;
 use rich_rust::interactive::Pager;
 use rich_rust::renderables::Markdown;
-#[cfg(feature = "syntax")]
-use rich_rust::renderables::Syntax;
 use rich_rust::text::JustifyMethod;
+
+#[cfg(feature = "syntax")]
+mod highlighting;
 
 const HELP: &str = "\
 Usage: rich-markdown [OPTIONS] <FILE|->
-       rich-markdown --list-themes
+       rich-markdown [--theme-dir DIR] --list-themes
+       rich-markdown [--syntax-dir DIR] --list-languages
 
 Render a UTF-8 Markdown file. Use - to read from standard input.
 With --hyperlinks, relative links and images resolve against the input file.
@@ -29,7 +31,10 @@ With --hyperlinks, relative links and images resolve against the input file.
   -t, --code-theme NAME        Select a fenced-code theme (requires syntax)
   -i, --inline-code-lexer NAME Highlight inline code in this language (requires syntax)
       --inline-code-theme NAME Select an inline-code theme (requires syntax)
-      --list-themes            List bundled theme names and exit (requires syntax)
+      --syntax-dir DIR         Add .sublime-syntax code grammars (requires syntax)
+      --theme-dir DIR          Add .tmTheme files by filename stem (requires syntax)
+      --list-themes            List available color themes (requires syntax)
+      --list-languages         List available language names (requires syntax)
   -h, --help                   Show this help
 ";
 
@@ -51,6 +56,8 @@ struct Options {
     code_theme: Option<String>,
     inline_lexer: Option<String>,
     inline_theme: Option<String>,
+    #[cfg(feature = "syntax")]
+    registries: highlighting::Registries,
 }
 
 impl Options {
@@ -75,6 +82,10 @@ impl Options {
             let (name, attached) = flag
                 .split_once('=')
                 .map_or((flag, None), |(k, v)| (k, Some(v)));
+            #[cfg(feature = "syntax")]
+            if options.registries.parse_option(name, attached, &mut args)? {
+                continue;
+            }
             let mut value = || {
                 attached
                     .map(str::to_owned)
@@ -92,11 +103,9 @@ impl Options {
                 "-t" | "--code-theme" => options.code_theme = Some(value()?),
                 "-i" | "--inline-code-lexer" => options.inline_lexer = Some(value()?),
                 "--inline-code-theme" => options.inline_theme = Some(value()?),
-                "--list-themes" if attached.is_none() => {
-                    #[cfg(feature = "syntax")]
-                    return Ok(Action::Print(Syntax::available_themes().join("\n") + "\n"));
-                    #[cfg(not(feature = "syntax"))]
-                    return Err("--list-themes requires a build with the syntax feature".into());
+                #[cfg(not(feature = "syntax"))]
+                "--list-themes" | "--list-languages" | "--syntax-dir" | "--theme-dir" => {
+                    return Err(format!("{name} requires a build with the syntax feature"));
                 }
                 "-h" | "--help" if attached.is_none() => return Ok(Action::Print(HELP.into())),
                 "-j" | "--justify" if attached.is_none() => options.justify = true,
@@ -107,6 +116,10 @@ impl Options {
                 "-p" | "--page" if attached.is_none() => options.page = true,
                 _ => return Err(format!("unrecognized option {flag}")),
             }
+        }
+        #[cfg(feature = "syntax")]
+        if let Some(listing) = options.registries.catalog() {
+            return Ok(Action::Print(listing));
         }
         options.path =
             path.ok_or_else(|| "expected a file path or - for standard input".to_owned())?;
@@ -119,25 +132,15 @@ impl Options {
         }
         #[cfg(feature = "syntax")]
         {
-            if let Some(lexer) = &options.inline_lexer
-                && !Syntax::supports_language(lexer)
-            {
-                return Err(format!(
-                    "unknown language {lexer:?} for --inline-code-lexer. Use a bundled language name or file extension."
-                ));
-            }
-            for (flag, theme) in [
-                ("--code-theme", options.code_theme.as_ref()),
-                ("--inline-code-theme", options.inline_theme.as_ref()),
-            ] {
-                if let Some(theme) = theme
-                    && !Syntax::supports_theme(theme)
-                {
-                    return Err(format!(
-                        "unknown theme {theme:?} for {flag}. Run rich-markdown --list-themes to see available names."
-                    ));
-                }
-            }
+            options
+                .registries
+                .check_language("--inline-code-lexer", options.inline_lexer.as_deref())?;
+            options
+                .registries
+                .check_theme("--code-theme", options.code_theme.as_deref())?;
+            options
+                .registries
+                .check_theme("--inline-code-theme", options.inline_theme.as_deref())?;
         }
         Ok(Action::Render(options))
     }
@@ -159,6 +162,15 @@ impl Options {
             .html(self.html);
         if self.justify {
             document = document.justify(JustifyMethod::Full);
+        }
+        #[cfg(feature = "syntax")]
+        {
+            if let Some(grammars) = self.registries.grammars {
+                document = document.extra_syntax_set(grammars);
+            }
+            if let Some(themes) = self.registries.themes {
+                document = document.theme_set(themes);
+            }
         }
         if let Some(theme) = self.code_theme {
             document = document.code_theme(theme);

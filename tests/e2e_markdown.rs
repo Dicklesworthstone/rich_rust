@@ -1198,6 +1198,42 @@ fn supplementary_grammars_highlight_markdown_fences_and_linked_table_code() {
 
 #[cfg(feature = "syntax")]
 #[test]
+fn markdown_can_mix_custom_primary_and_supplementary_grammars_in_one_document() {
+    let source = "| Event |\n| --- |\n| [`ALERT`](next) |\n\n\
+                  > ```alert\n> ALERT\n> ```\n\n\
+                  ```python\nvalue = 42\n```\n\n\
+                  ```toml\ncount = 42\n```";
+    let isolated = Markdown::new(source)
+        .inline_code_lexer("alert")
+        .syntax_set(markdown_test_grammars());
+    let extended = isolated.clone().extra_syntax_set(markdown_test_grammars());
+    let replaced = extended.clone().syntax_set(markdown_test_grammars());
+    for width in [18, 48] {
+        let segments = extended.render(width);
+        let token_colors = |token: &str| {
+            segments
+                .iter()
+                .filter(|s| s.text.trim() == token)
+                .map(|s| s.style.as_ref().unwrap().color.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            token_colors("42"),
+            vec![Some(Color::from_rgb(174, 129, 255)); 2]
+        );
+        assert_eq!(
+            token_colors("ALERT"),
+            vec![Some(Color::from_rgb(102, 217, 239)); 2]
+        );
+        assert!(segments.iter().any(|s| s.text.contains("ALERT")
+            && s.style.as_ref().and_then(|style| style.link.as_deref()) == Some("next")));
+        assert_ne!(segments, isolated.render(width));
+        assert_eq!(replaced.render(width), isolated.render(width));
+    }
+}
+
+#[cfg(feature = "syntax")]
+#[test]
 fn markdown_custom_registries_do_not_import_supplementary_grammars() {
     let scoped = Markdown::new("`count = 42`\n\n```toml\ncount = 42\n```")
         .inline_code_lexer("toml")

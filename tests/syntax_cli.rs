@@ -312,6 +312,10 @@ fn viewers_reject_unknown_highlighting_options_while_stdin_stays_open() {
         (SYNTAX, "--theme-dir"),
         #[cfg(feature = "markdown")]
         (env!("CARGO_BIN_EXE_rich-markdown"), "--inline-code-lexer"),
+        #[cfg(feature = "markdown")]
+        (env!("CARGO_BIN_EXE_rich-markdown"), "--syntax-dir"),
+        #[cfg(feature = "markdown")]
+        (env!("CARGO_BIN_EXE_rich-markdown"), "--theme-dir"),
     ] {
         let mut child = Command::new(binary)
             .args([option, "no-such-choice", "-"])
