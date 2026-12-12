@@ -199,6 +199,10 @@ behavior without changing Python fixtures.
 
 ---
 
+The Syntax CLI loads local grammars and themes alongside bundled definitions.
+Tests exercise extension overrides, explicit language selection, first-line
+detection, streamed multiline excerpts and merged catalogs.
+
 File-backed Markdown resolves local links against the source document for
 OSC 8 and recorded HTML. Coverage includes reference links, query strings,
 fragments, images, table cells, percent escapes and non-UTF-8 Unix paths.

@@ -75,7 +75,8 @@
 //! Call [`Syntax::available_languages()`] to list all supported languages. The bundled
 //! Syntect definitions and supplementary two-face grammars cover Rust, Python,
 //! JavaScript, TypeScript/TSX, TOML, Dockerfile, Go, Java, and many more.
-//! Existing Syntect grammars take precedence; caller-supplied syntax sets remain isolated.
+//! Use [`Syntax::syntax_set`] to replace the bundled registries or
+//! [`Syntax::extra_syntax_set`] to extend them with local grammars.
 //!
 //! # Known Limitations
 //!
@@ -436,8 +437,7 @@ pub struct Syntax {
     line_number_style: Option<Style>,
     /// Padding around the code block.
     padding: (usize, usize),
-    /// Optional custom syntax set (loaded from user paths).
-    custom_syntax_set: Option<Arc<SyntaxSet>>,
+    grammars: Grammars,
     /// Optional custom theme set (loaded from user paths).
     custom_theme_set: Option<Arc<ThemeSet>>,
 }
@@ -462,9 +462,34 @@ impl Default for Syntax {
             code_width: None,
             line_number_style: None,
             padding: (0, 0),
-            custom_syntax_set: None,
+            grammars: Grammars::Bundled,
             custom_theme_set: None,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Grammars {
+    Bundled,
+    Isolated(Arc<SyntaxSet>),
+    Extended(Arc<SyntaxSet>),
+}
+
+impl Grammars {
+    /// Keep each grammar with the registry that owns its linked context IDs.
+    /// Only initialize the supplementary pack if a lookup reaches it.
+    fn iter(&self) -> impl Iterator<Item = &SyntaxSet> {
+        let (custom, bundled) = match self {
+            Self::Bundled => (None, true),
+            Self::Isolated(set) => (Some(set.as_ref()), false),
+            Self::Extended(set) => (Some(set.as_ref()), true),
+        };
+        custom.into_iter().chain(
+            [&SYNTAX_SET, &EXTRA_SYNTAX_SET]
+                .into_iter()
+                .take(if bundled { 2 } else { 0 })
+                .map(LazyLock::force),
+        )
     }
 }
 
@@ -557,7 +582,7 @@ impl Syntax {
     pub fn from_source_path(code: impl Into<String>, path: impl AsRef<Path>) -> Self {
         let code = code.into();
         let path = path.as_ref();
-        let language = Self::detect_syntax(None, path, &code)
+        let language = Self::detect_syntax(&Grammars::Bundled, path, &code)
             .map_or("Plain Text", |(_, syntax)| syntax.name.as_str());
         Self {
             source_path: Some(path.to_owned()),
@@ -565,19 +590,8 @@ impl Syntax {
         }
     }
 
-    /// Keep each grammar with the registry that owns its linked context IDs.
-    /// The supplementary pack is initialized only if a lookup reaches it.
-    fn syntax_sets(custom: Option<&SyntaxSet>) -> impl Iterator<Item = &SyntaxSet> {
-        custom.into_iter().chain(
-            [&SYNTAX_SET, &EXTRA_SYNTAX_SET]
-                .into_iter()
-                .take(if custom.is_none() { 2 } else { 0 })
-                .map(LazyLock::force),
-        )
-    }
-
     fn detect_syntax<'a>(
-        custom: Option<&'a SyntaxSet>,
+        grammars: &'a Grammars,
         path: &Path,
         code: &str,
     ) -> Option<(&'a SyntaxSet, &'a SyntaxReference)> {
@@ -585,14 +599,14 @@ impl Syntax {
         let extension = path.extension().and_then(|ext| ext.to_str());
         filename
             .and_then(|name| {
-                Self::syntax_sets(custom).find_map(|set| {
+                grammars.iter().find_map(|set| {
                     set.find_syntax_by_extension(name)
                         .map(|syntax| (set, syntax))
                 })
             })
             .or_else(|| {
                 extension.and_then(|ext| {
-                    Self::syntax_sets(custom).find_map(|set| {
+                    grammars.iter().find_map(|set| {
                         set.find_syntax_by_extension(ext)
                             .map(|syntax| (set, syntax))
                     })
@@ -601,7 +615,7 @@ impl Syntax {
             .or_else(|| {
                 extension.and_then(|ext| {
                     let language = Self::extension_to_language(ext);
-                    Self::syntax_sets(custom).find_map(|set| {
+                    grammars.iter().find_map(|set| {
                         set.find_syntax_by_token(&language)
                             .map(|syntax| (set, syntax))
                     })
@@ -613,7 +627,7 @@ impl Syntax {
                     .split(['\n', '\r'])
                     .next()
                     .and_then(|line| {
-                        Self::syntax_sets(custom).find_map(|set| {
+                        grammars.iter().find_map(|set| {
                             set.find_syntax_by_first_line(line)
                                 .map(|syntax| (set, syntax))
                         })
@@ -659,17 +673,33 @@ impl Syntax {
             .map_err(|e| SyntaxError::LoadError(e.to_string()))
     }
 
-    /// Provide a custom syntect syntax set (e.g. loaded via [`Self::load_syntaxes_from_folder`]).
+    /// Replace the bundled grammars with a custom set. Use [`Self::extra_syntax_set`]
+    /// to keep the bundled grammars available for fallback.
     /// Definitions should be loaded with `lines_include_newline = true` because
     /// highlighting preserves physical line endings.
     #[must_use]
-    pub fn syntax_set(mut self, syntax_set: Arc<SyntaxSet>) -> Self {
+    pub fn syntax_set(self, syntax_set: Arc<SyntaxSet>) -> Self {
+        self.with_grammars(Grammars::Isolated(syntax_set))
+    }
+
+    /// Search a custom registry first and keep the bundled languages available.
+    ///
+    /// File detection looks up the full filename, extension, language alias,
+    /// then first line. The custom set has priority at each step. Each grammar
+    /// runs with its own registry, so load interdependent definitions together
+    /// with [`Self::load_syntaxes_from_folder`]. Replaces any previous custom set.
+    #[must_use]
+    pub fn extra_syntax_set(self, syntax_set: Arc<SyntaxSet>) -> Self {
+        self.with_grammars(Grammars::Extended(syntax_set))
+    }
+
+    fn with_grammars(mut self, grammars: Grammars) -> Self {
         if let Some(path) = &self.source_path {
-            self.language = Self::detect_syntax(Some(&syntax_set), path, &self.code)
+            self.language = Self::detect_syntax(&grammars, path, &self.code)
                 .map_or("Plain Text", |(_, syntax)| syntax.name.as_str())
                 .to_owned();
         }
-        self.custom_syntax_set = Some(syntax_set);
+        self.grammars = grammars;
         self
     }
 
@@ -885,7 +915,8 @@ impl Syntax {
     /// Get the sorted, deduplicated list of built-in and supplementary languages.
     #[must_use]
     pub fn available_languages() -> Vec<String> {
-        Self::syntax_sets(None)
+        Grammars::Bundled
+            .iter()
             .flat_map(SyntaxSet::syntaxes)
             .map(|syntax| syntax.name.clone())
             .collect::<BTreeSet<_>>()
@@ -907,12 +938,13 @@ impl Syntax {
     }
 
     fn plain_text_syntax(&self) -> (&SyntaxSet, &SyntaxReference) {
-        if let Some(set) = self.custom_syntax_set.as_deref()
-            && let Some(plain) = set.find_syntax_by_name("Plain Text")
-        {
-            return (set, plain);
-        }
-        (&SYNTAX_SET, SYNTAX_SET.find_syntax_plain_text())
+        self.grammars
+            .iter()
+            .find_map(|set| {
+                set.find_syntax_by_name("Plain Text")
+                    .map(|plain| (set, plain))
+            })
+            .unwrap_or_else(|| (&SYNTAX_SET, SYNTAX_SET.find_syntax_plain_text()))
     }
 
     fn resolve_syntax(&self) -> Option<(&SyntaxSet, &SyntaxReference)> {
@@ -925,11 +957,11 @@ impl Syntax {
             // (e.g. Clojure's .edn). Retain the registry selected by detection
             // instead of looking the name up again in the primary registry.
             return Some(
-                Self::detect_syntax(self.custom_syntax_set.as_deref(), path, code)
+                Self::detect_syntax(&self.grammars, path, code)
                     .unwrap_or_else(|| self.plain_text_syntax()),
             );
         }
-        let mut sets = Self::syntax_sets(self.custom_syntax_set.as_deref());
+        let mut sets = self.grammars.iter();
         if let Some(syntax) = sets.find_map(|set| {
             set.find_syntax_by_token(&self.language)
                 .or_else(|| set.find_syntax_by_extension(&self.language))

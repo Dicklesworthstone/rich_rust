@@ -14,8 +14,11 @@ fn viewer() -> Command {
 }
 
 fn pipe(args: &[&str], input: &[u8]) -> Output {
-    let mut child = viewer()
-        .args(args)
+    pipe_to(viewer().args(args), input)
+}
+
+fn pipe_to(command: &mut Command, input: &[u8]) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -23,6 +26,93 @@ fn pipe(args: &[&str], input: &[u8]) -> Output {
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
     child.wait_with_output().unwrap()
+}
+
+fn local_viewer() -> Command {
+    let mut command = viewer();
+    command.env("COLORTERM", "truecolor").args([
+        "--theme",
+        "Pulse",
+        "--syntax-dir",
+        "tests/fixtures/syntax",
+        "--theme-dir=tests/fixtures/syntax",
+        "-c",
+        "-s",
+    ]);
+    command
+}
+
+#[test]
+fn custom_files_override_bundled_extensions_and_keep_explicit_language_selection() {
+    let path = "examples/basic.rs";
+    let source = std::fs::read(path).unwrap();
+    let excerpt = "--line-range=1:10";
+    let detected = stdout(local_viewer().args([excerpt, path]).output().unwrap());
+    assert!(detected.contains("38;2;17;119;221"), "{detected:?}");
+    for token in ["pulse", "Pulse DSL"] {
+        let explicit = stdout(pipe_to(
+            local_viewer().args([excerpt, "-x", token, "-"]),
+            &source,
+        ));
+        assert_eq!(explicit, detected);
+    }
+    let ordinary = stdout(
+        local_viewer()
+            .args([excerpt, "-x", "rust", path])
+            .output()
+            .unwrap(),
+    );
+    assert!(!ordinary.contains("38;2;17;119;221"));
+    assert!(ordinary.contains("main"));
+}
+
+#[test]
+fn streamed_first_line_detection_keeps_custom_multiline_scopes_before_an_excerpt() {
+    let source = b"#!pulse\nBEGIN\ninside\nEND\n";
+    let excerpt = "--line-range=3:3";
+    let expected = stdout(pipe_to(
+        local_viewer().args([excerpt, "-x", "pulse", "-"]),
+        source,
+    ));
+    assert!(expected.contains("38;2;51;187;255"), "{expected:?}");
+    assert!(expected.contains("inside") && !expected.contains("BEGIN"));
+    for args in [vec![excerpt, "-"], vec![excerpt, "--stream", "-"]] {
+        assert_eq!(stdout(pipe_to(local_viewer().args(args), source)), expected);
+    }
+}
+
+#[test]
+fn local_catalogs_keep_both_bundled_registries_and_theme_fallbacks() {
+    for (args, required) in [
+        (
+            ["--list-languages", "--syntax-dir", "tests/fixtures/syntax"],
+            ["Pulse DSL", "Rust", "TOML"],
+        ),
+        (
+            ["--theme-dir", "tests/fixtures/syntax", "--list-themes"],
+            ["Pulse", "Nord", "ansi_dark"],
+        ),
+    ] {
+        let catalog = stdout(viewer().args(args).output().unwrap());
+        let lines: Vec<_> = catalog.lines().collect();
+        assert!(lines.windows(2).all(|pair| pair[0] < pair[1]));
+        for name in required {
+            assert!(lines.contains(&name), "missing {name}");
+        }
+    }
+    for language in ["python", "toml"] {
+        let source = b"value = 42\n";
+        let args = ["-c", "-s", "-x", language, "-t", "Nord", "-"];
+        let expected = stdout(pipe(&args, source));
+        let mut command = viewer();
+        command.args([
+            "--syntax-dir",
+            "tests/fixtures/syntax",
+            "--theme-dir",
+            "tests/fixtures/syntax",
+        ]);
+        assert_eq!(stdout(pipe_to(command.args(args), source)), expected);
+    }
 }
 
 fn stdout(result: Output) -> String {
@@ -218,6 +308,8 @@ fn viewers_reject_unknown_highlighting_options_while_stdin_stays_open() {
     for (binary, option) in [
         (SYNTAX, "--lexer"),
         (SYNTAX, "--theme"),
+        (SYNTAX, "--syntax-dir"),
+        (SYNTAX, "--theme-dir"),
         #[cfg(feature = "markdown")]
         (env!("CARGO_BIN_EXE_rich-markdown"), "--inline-code-lexer"),
     ] {

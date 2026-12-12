@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>name</key><string>Pulse Night</string>
+  <key>settings</key>
+  <array>
+    <dict>
+      <key>settings</key>
+      <dict>
+        <key>background</key><string>#121212</string>
+        <key>foreground</key><string>#eeeeee</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>scope</key><string>keyword.control.pulse</string>
+      <key>settings</key>
+      <dict>
+        <key>foreground</key><string>#1177dd</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>scope</key><string>string.quoted.pulse</string>
+      <key>settings</key>
+      <dict>
+        <key>foreground</key><string>#33bbff</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>

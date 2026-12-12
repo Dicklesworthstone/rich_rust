@@ -1702,6 +1702,18 @@ This also applies to Console code printing and Markdown fenced/inline code.
 Custom `syntax_set(...)` registries remain authoritative and do not silently
 fall back to the supplementary pack.
 
+Use `Syntax::extra_syntax_set(grammars)` to search local grammars first and
+keep bundled languages available. Load interdependent grammars together.
+The CLI accepts one directory of `.sublime-syntax` grammars and one directory
+of `.tmTheme` themes, including for streamed input and catalog listings.
+Select a local theme by its filename without the extension.
+
+```bash
+rich-syntax --syntax-dir ./syntaxes --list-languages
+rich-syntax --theme-dir ./themes --list-themes
+rich-syntax --syntax-dir ./syntaxes --theme-dir ./themes --theme Ocean example.custom
+```
+
 The default non-Rust palette follows the lexer's scopes: quoted operators stay
 strings, comments retain their classification across excerpts, and embedded
 expressions and escapes receive their own styles. Plain-text fallbacks retain

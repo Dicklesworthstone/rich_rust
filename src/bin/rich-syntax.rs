@@ -1,4 +1,4 @@
-//! Render a UTF-8 source file or standard input with the bundled syntax highlighter.
+//! Render UTF-8 files and streams with bundled or local grammars and themes.
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
@@ -7,20 +7,26 @@ use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use rich_rust::Color;
 use rich_rust::Console;
 use rich_rust::renderables::Syntax;
+use syntect::highlighting::ThemeSet;
+use syntect::parsing::SyntaxSet;
 
 const HELP: &str = "\
 Usage: rich-syntax [OPTIONS] <FILE|->
-       rich-syntax --list-themes | --list-languages
+       rich-syntax [--theme-dir DIR] --list-themes
+       rich-syntax [--syntax-dir DIR] --list-languages
 
 Highlight a UTF-8 file. Use - for standard input. The filename and first
 line select the language automatically. Unknown files are shown as plain text.
 
   -x, --lexer NAME         Select a language by name or extension
-  -t, --theme NAME         Select a bundled color theme
+  -t, --theme NAME         Select a color theme
+      --syntax-dir DIR     Load .sublime-syntax grammars before bundled grammars
+      --theme-dir DIR      Load .tmTheme files by filename without extension
   -b, --background-color COLOR  Override the theme background
   -l, --line-numbers       Show original source line numbers
       --stream             Display each complete line as it arrives; grow number
@@ -33,8 +39,8 @@ line select the language automatically. Unknown files are shown as plain text.
   -s, --soft-wrap          Leave long lines intact for the terminal to wrap
   -p, --padding CELLS      Add padding on all four sides
   -c, --force-color        Include terminal styles even when output is redirected
-      --list-themes        List bundled color themes
-      --list-languages     List bundled language names
+      --list-themes        List available color themes
+      --list-languages     List available language names
   -h, --help               Show this help
 ";
 
@@ -43,11 +49,18 @@ enum Command {
     Print(String),
 }
 
+enum Catalog {
+    Languages,
+    Themes,
+}
+
 #[derive(Default)]
 struct Options {
     path: PathBuf,
     lexer: Option<String>,
     theme: Option<String>,
+    grammars: Option<Arc<SyntaxSet>>,
+    themes: Option<Arc<ThemeSet>>,
     background: Option<Color>,
     line_numbers: bool,
     stream: bool,
@@ -93,10 +106,33 @@ fn line_range(value: &str) -> Result<RangeInclusive<usize>, String> {
 }
 
 impl Options {
+    fn catalog(&self, catalog: Catalog) -> String {
+        let mut names = match catalog {
+            Catalog::Languages => {
+                let mut names = Syntax::available_languages();
+                if let Some(set) = &self.grammars {
+                    names.extend(set.syntaxes().iter().map(|syntax| syntax.name.clone()));
+                }
+                names
+            }
+            Catalog::Themes => {
+                let mut names = Syntax::available_themes();
+                if let Some(set) = &self.themes {
+                    names.extend(set.themes.keys().cloned());
+                }
+                names
+            }
+        };
+        names.sort();
+        names.dedup();
+        names.join("\n") + "\n"
+    }
+
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         let mut options = Self::default();
         let mut path = None;
         let mut positional = false;
+        let mut catalog = None;
         while let Some(arg) = args.next() {
             if !positional && arg == "--" {
                 positional = true;
@@ -114,16 +150,44 @@ impl Options {
             let (name, attached) = flag
                 .split_once('=')
                 .map_or((flag, None), |(k, v)| (k, Some(v)));
-            let mut value = || {
+            let mut raw_value = || {
                 attached
-                    .map(str::to_owned)
-                    .or_else(|| args.next()?.into_string().ok())
+                    .map(OsString::from)
+                    .or_else(|| args.next())
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| format!("{name} requires a value"))
+            };
+            let mut value = || {
+                raw_value()?
+                    .into_string()
+                    .map_err(|_| format!("{name} requires UTF-8"))
             };
             match name {
                 "-x" | "--lexer" => options.lexer = Some(value()?),
                 "-t" | "--theme" => options.theme = Some(value()?),
+                "--syntax-dir" | "--theme-dir" => {
+                    let folder = PathBuf::from(raw_value()?);
+                    if !folder.is_dir() {
+                        return Err(format!(
+                            "{name} requires a directory, got {}",
+                            folder.display()
+                        ));
+                    }
+                    let context = |error| format!("{name} {}: {error}", folder.display());
+                    if name == "--syntax-dir" {
+                        if options.grammars.is_some() {
+                            return Err(format!("specify {name} only once"));
+                        }
+                        options.grammars =
+                            Some(Syntax::load_syntaxes_from_folder(&folder).map_err(context)?);
+                    } else {
+                        if options.themes.is_some() {
+                            return Err(format!("specify {name} only once"));
+                        }
+                        options.themes =
+                            Some(Syntax::load_themes_from_folder(&folder).map_err(context)?);
+                    }
+                }
                 "-b" | "--background-color" => {
                     let color = value()?;
                     options.background = Some(Color::parse(&color).map_err(|e| e.to_string())?);
@@ -149,21 +213,22 @@ impl Options {
                 "-i" | "--indent-guides" => options.indent_guides = true,
                 "-r" | "--wrap" => options.wrap = true,
                 "-s" | "--soft-wrap" => options.soft_wrap = true,
-                "--list-languages" => {
-                    return Ok(Command::Print(
-                        Syntax::available_languages().join("\n") + "\n",
-                    ));
-                }
-                "--list-themes" => {
-                    return Ok(Command::Print(Syntax::available_themes().join("\n") + "\n"));
-                }
+                "--list-languages" => catalog = Some(Catalog::Languages),
+                "--list-themes" => catalog = Some(Catalog::Themes),
                 "-h" | "--help" => return Ok(Command::Print(HELP.to_owned())),
                 _ => return Err(format!("unrecognized option {flag}")),
             }
         }
+        if let Some(catalog) = catalog {
+            return Ok(Command::Print(options.catalog(catalog)));
+        }
         options.path =
             path.ok_or_else(|| "expected a file path or - for standard input".to_owned())?;
         if let Some(lexer) = &options.lexer
+            && !options
+                .grammars
+                .as_ref()
+                .is_some_and(|set| set.find_syntax_by_token(lexer).is_some())
             && !Syntax::supports_language(lexer)
         {
             return Err(format!(
@@ -171,6 +236,10 @@ impl Options {
             ));
         }
         if let Some(theme) = &options.theme
+            && !options
+                .themes
+                .as_ref()
+                .is_some_and(|set| set.themes.contains_key(theme))
             && !Syntax::supports_theme(theme)
         {
             return Err(format!(
@@ -226,6 +295,12 @@ impl Options {
         }
         let console = builder.build();
         let width = console.width();
+        if let Some(grammars) = self.grammars {
+            syntax = syntax.extra_syntax_set(grammars);
+        }
+        if let Some(themes) = self.themes {
+            syntax = syntax.theme_set(themes);
+        }
         if let Some(theme) = self.theme {
             syntax = syntax.theme(theme);
         }

@@ -3113,6 +3113,12 @@ space is divided proportionally. Otherwise the grid falls back to proportional
 shrinking. Segment cells measure tabs arithmetically and use lazy expansion
 when rendered, including in a scrolling grid.
 
+`Syntax::extra_syntax_set` consults a local registry before bundled grammars
+at each detection step (filename, extension, alias, first line). The original
+`syntax_set` option keeps a replacement registry isolated. The CLI's
+`--syntax-dir` and `--theme-dir` extend the catalogs, file rendering and
+streaming, with each grammar using its own registry's context identifiers.
+
 `Syntax::render_stream` and `rich-syntax --stream` emit complete UTF-8 physical
 lines before EOF. CR, LF and CRLF delimit lines. A final unterminated line gets
 one newline. An explicit line range retains source numbering and lexer context

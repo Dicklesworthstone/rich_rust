@@ -1,0 +1,15 @@
+%YAML 1.2
+---
+name: Pulse DSL
+file_extensions: [pulse, rs]
+first_line_match: '^#!pulse'
+scope: source.pulse
+contexts:
+  main:
+    - match: '\bfn\b'
+      scope: keyword.control.pulse
+    - match: 'BEGIN'
+      push:
+        - meta_scope: string.quoted.pulse
+        - match: 'END'
+          pop: true
