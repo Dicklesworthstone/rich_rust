@@ -19,14 +19,23 @@ Pretty-print a JSON file. Use - for standard input.
       --sort-keys      Sort object keys recursively
       --ensure-ascii   Escape non-ASCII characters
       --stream         Print successive JSON values as they arrive, including JSON Lines
+      --stream-array   Print each element of one top-level array as it arrives
   -h, --help           Show this help
 ";
+
+#[derive(Default, PartialEq, Eq)]
+enum Input {
+    #[default]
+    Document,
+    Stream,
+    Array,
+}
 
 #[derive(Default)]
 struct Options {
     path: PathBuf,
     json: JsonOptions,
-    stream: bool,
+    input: Input,
 }
 
 impl Options {
@@ -65,7 +74,17 @@ impl Options {
                 "--compact" => options.json.indent = JsonIndent::None,
                 "--sort-keys" => options.json.sort_keys = true,
                 "--ensure-ascii" => options.json.ensure_ascii = true,
-                "--stream" => options.stream = true,
+                "--stream" | "--stream-array" => {
+                    let input = if name == "--stream" {
+                        Input::Stream
+                    } else {
+                        Input::Array
+                    };
+                    if options.input != Input::Document && options.input != input {
+                        return Err("--stream and --stream-array are mutually exclusive".to_owned());
+                    }
+                    options.input = input;
+                }
                 "-h" | "--help" => return Ok(None),
                 _ => return Err(format!("unrecognized option {flag}")),
             }
@@ -88,20 +107,28 @@ impl Options {
 
     fn print_reader(self, reader: impl BufRead, name: &str) -> io::Result<()> {
         let console = Console::new();
-        if self.stream {
-            for (index, doc) in Json::stream(reader, self.json).enumerate() {
-                let doc = doc.map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{name}, record {}: {error}", index + 1),
-                    )
+        match self.input {
+            Input::Document => {
+                let doc = Json::from_reader_with_options(reader, self.json).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {e}"))
                 })?;
                 console.try_print_json(&doc)?;
             }
-        } else {
-            let doc = Json::from_reader_with_options(reader, self.json)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {e}")))?;
-            console.try_print_json(&doc)?;
+            Input::Stream => {
+                for (index, doc) in Json::stream(reader, self.json).enumerate() {
+                    let doc = doc.map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{name}, record {}: {error}", index + 1),
+                        )
+                    })?;
+                    console.try_print_json(&doc)?;
+                }
+            }
+            Input::Array => {
+                Json::stream_array(reader, self.json, |doc| console.try_print_json(&doc))
+                    .map_err(|error| io::Error::new(error.kind(), format!("{name}: {error}")))?;
+            }
         }
         Ok(())
     }

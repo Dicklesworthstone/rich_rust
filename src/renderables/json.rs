@@ -115,7 +115,8 @@
 //! - **Large JSON**: Very large JSON documents may be slow to render due to
 //!   per-token segment creation
 //! - **Streaming**: [`Json::stream`] reads consecutive documents one at a time.
-//!   Each individual document must fit in memory.
+//!   [`Json::stream_array`] processes one element of a top-level array at a time.
+//!   Each individual document or element must fit in memory.
 //! - **Trailing commas**: Standard JSON only; no trailing comma support
 //! - **Python Rich JSON option parity**: `rich_rust` matches Python Rich JSON formatting
 //!   for the supported option set (`indent: None|int|str`, `sort_keys`, `ensure_ascii`,
@@ -123,6 +124,7 @@
 //!   exist in Python's `json.dumps` API but don't map cleanly to Rust's `serde_json`
 //!   value model.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io::{self, Read};
 
@@ -476,6 +478,62 @@ impl Json {
                     .map(|value| Self::with_options(value.0, options.clone()))
                     .map_err(JsonError::Parse)
             })
+    }
+
+    /// Deliver each element of a single JSON array as a separate document.
+    ///
+    /// This keeps only one element in memory and calls `emit` before requesting
+    /// the next. Nested arrays remain intact. The outer array counts toward the
+    /// same nesting limit as in [`Self::from_reader`]. Success requires the
+    /// closing bracket followed by whitespace or EOF and returns the number of
+    /// elements delivered.
+    ///
+    /// # Errors
+    ///
+    /// Stops on the first read, parse or callback failure. A malformed suffix
+    /// does not undo earlier callbacks. Callback errors are returned unchanged.
+    ///
+    /// ```
+    /// use rich_rust::renderables::json::{Json, JsonOptions};
+    ///
+    /// let mut documents = Vec::new();
+    /// let count = Json::stream_array(&b"[42, [true, null]]"[..], JsonOptions::default(), |doc| {
+    ///     documents.push(doc.compact().to_plain_string());
+    ///     Ok(())
+    /// })?;
+    /// assert_eq!(count, 2);
+    /// assert_eq!(documents, ["42", "[true, null]"]);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn stream_array(
+        reader: impl io::BufRead,
+        options: JsonOptions,
+        emit: impl FnMut(Self) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let stopped = Cell::new(false);
+        let mut parser = serde_json::Deserializer::from_reader(ArrayInput {
+            reader: JsonDepthReader::new(reader),
+            stopped: &stopped,
+        });
+        let mut visitor = ArrayVisitor {
+            options,
+            emit,
+            delivered: 0,
+            stopped: &stopped,
+            emit_error: None,
+        };
+        let result = parser.deserialize_seq(&mut visitor);
+        if let Some(error) = visitor.emit_error {
+            return Err(error);
+        }
+        result.and_then(|()| parser.end()).map_err(|error| {
+            let error = io::Error::from(error);
+            io::Error::new(
+                error.kind(),
+                format!("JSON array (elements read: {}): {error}", visitor.delivered),
+            )
+        })?;
+        Ok(visitor.delivered)
     }
 
     /// Encode structured Rust data using [`serde_json::to_value`]. When the input
@@ -932,6 +990,54 @@ impl<'de> Deserialize<'de> for SourceValue {
         parse_json_source(raw.get())
             .map(Self)
             .map_err(serde::de::Error::custom)
+    }
+}
+
+// serde_json checks for a closing bracket even when a sequence visitor fails.
+// Signal EOF on that cleanup path so a failed sink never waits for a producer
+// to write another byte to a still-open pipe.
+struct ArrayInput<'a, R> {
+    reader: R,
+    stopped: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for ArrayInput<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.stopped.get() {
+            return Ok(0);
+        }
+        self.reader.read(buffer)
+    }
+}
+
+struct ArrayVisitor<'a, F> {
+    options: JsonOptions,
+    emit: F,
+    delivered: usize,
+    stopped: &'a Cell<bool>,
+    emit_error: Option<io::Error>,
+}
+
+impl<'de, F: FnMut(Json) -> io::Result<()>> Visitor<'de> for &mut ArrayVisitor<'_, F> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a top-level JSON array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut array: A) -> Result<(), A::Error> {
+        while let Some(SourceValue(value)) = array
+            .next_element()
+            .inspect_err(|_| self.stopped.set(true))?
+        {
+            if let Err(error) = (self.emit)(Json::with_options(value, self.options.clone())) {
+                self.stopped.set(true);
+                self.emit_error = Some(error);
+                return Err(serde::de::Error::custom("array consumer stopped"));
+            }
+            self.delivered = self.delivered.saturating_add(1);
+        }
+        Ok(())
     }
 }
 

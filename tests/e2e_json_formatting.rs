@@ -135,6 +135,107 @@ fn buffered_json_streams_emit_complete_documents_and_stop_at_bad_input() {
 }
 
 #[test]
+fn array_stream_keeps_nested_documents_and_exact_source_values_with_one_byte_reads() {
+    use rich_rust::renderables::json::{JsonIndent, JsonOptions};
+    use std::io::BufReader;
+
+    let source = r#" [
+        {"z":-9223372036854775809,"a":["é", {"]": "a\",b\\[c"}]},
+        {"\u0024serde_json::private::Number":"123"},
+        [1e999, 0.12345678901234567890123456789], true, null
+    ] "#;
+    let options = JsonOptions {
+        indent: JsonIndent::None,
+        sort_keys: true,
+        ensure_ascii: true,
+        highlight: false,
+    };
+    let mut records = Vec::new();
+    let count = Json::stream_array(
+        BufReader::with_capacity(1, source.as_bytes()),
+        options,
+        |doc| {
+            assert!(doc.render().iter().all(|segment| segment.style.is_none()));
+            records.push(doc.to_plain_string());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(count, 5);
+    assert_eq!(
+        records,
+        [
+            r#"{"a": ["\u00e9", {"]": "a\",b\\[c"}], "z": -9223372036854775809}"#,
+            r#"{"$serde_json::private::Number": "123"}"#,
+            "[1e+999, 0.12345678901234567890123456789]",
+            "true",
+            "null"
+        ]
+    );
+}
+
+#[test]
+fn array_stream_validates_the_envelope_separators_elements_and_whole_document_depth() {
+    use rich_rust::renderables::json::JsonOptions;
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+
+    for (source, delivered, expected) in [
+        ("", 0, UnexpectedEof),
+        ("{}", 0, InvalidData),
+        ("42", 0, InvalidData),
+        ("[", 0, UnexpectedEof),
+        ("[,true]", 0, InvalidData),
+        ("[true false]", 1, InvalidData),
+        ("[true,,null]", 1, InvalidData),
+        ("[true,]", 1, InvalidData),
+        ("[true, \"bad", 1, UnexpectedEof),
+        (r#"[true, "\uD800"]"#, 1, InvalidData),
+        ("[true", 1, UnexpectedEof),
+        ("[true] []", 1, InvalidData),
+        ("[] trailing", 0, InvalidData),
+    ] {
+        let mut count = 0;
+        let err = Json::stream_array(source.as_bytes(), JsonOptions::default(), |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), expected, "{source:?}: {err}");
+        assert_eq!(count, delivered, "{source:?}");
+    }
+    for depth in [127, 128] {
+        let source = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let result = Json::stream_array(source.as_bytes(), JsonOptions::default(), |_| Ok(()));
+        if depth == 127 {
+            assert_eq!(result.unwrap(), 1);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("recursion limit"));
+        }
+    }
+}
+
+#[test]
+fn array_stream_returns_the_original_consumer_error_without_reading_the_next_delimiter() {
+    use rich_rust::renderables::json::JsonOptions;
+    use std::io::{Error, ErrorKind};
+
+    let mut input = &b"[false,{},true]"[..];
+    let mut delivered = Vec::new();
+    let failure = Json::stream_array(&mut input, JsonOptions::default(), |doc| {
+        delivered.push(doc.to_plain_string());
+        if delivered.len() == 2 {
+            return Err(Error::new(ErrorKind::BrokenPipe, "sink closed"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(failure.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(failure.to_string(), "sink closed");
+    assert_eq!(delivered, ["false", "{}"]);
+    assert_eq!(input, b",true]");
+}
+
+#[test]
 fn narrow_console_can_print_parseable_json_records_and_retain_their_styles() {
     use rich_rust::console::{PrintItem, PrintOptions};
 

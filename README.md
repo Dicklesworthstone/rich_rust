@@ -1893,8 +1893,12 @@ Use `rich-json` to pretty-print one file or to format a stream of JSON
 documents. With `--stream --compact`, each complete input value produces one
 output line while the producer is still running.
 
+For a single large array, `--stream-array` emits one document per element.
+Only the current element needs to fit in memory. Nested arrays stay intact.
+
 ```bash
 cargo run --features json --bin rich-json -- --indent 4 data.json
+printf '%s' '[{"id":1},{"id":2}]' | cargo run --features json --bin rich-json -- --stream-array --compact -
 printf '%s\n' '{"stage":"build"}' '{"stage":"test"}' | cargo run --features json --bin rich-json -- --stream --compact -
 ```
 
@@ -1902,6 +1906,11 @@ Rust callers can read one document with `Json::from_reader` or iterate over
 records with `Json::stream`. Pass each value to `console.try_print_json(&value)`
 to keep long strings intact at any terminal width. Parsed integers can exceed
 64 bits, and decimal values retain their precision.
+
+`Json::stream_array(reader, options, |doc| console.try_print_json(&doc))`
+returns the number of delivered elements after validating the closing bracket
+and trailing input. A read, parse or output failure stops processing. Previously
+delivered elements remain available even when the document ends prematurely.
 
 With the `json` feature, `Json` formats parsed or serialized values with the
 active Console's token styles. It also implements `RichMeasure`, so JSON can

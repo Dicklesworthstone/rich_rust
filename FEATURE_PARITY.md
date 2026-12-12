@@ -199,6 +199,11 @@ behavior without changing Python fixtures.
 
 ---
 
+`Json::stream_array` and `rich-json --stream-array` deliver each element of
+one top-level array separately. Tests cover an open pipe, early sink failure,
+one-byte reads, high-precision numbers, nested objects, malformed delimiters
+and the maximum nesting depth.
+
 Default Rust highlighting recognizes complete radix/fraction/exponent literals,
 numeric type suffixes, raw and Unicode identifiers, and generic declaration
 names across comments and source lines. Seven `default_rust_` E2E regressions

@@ -68,8 +68,27 @@ fn compact_ascii_and_sort_apply_to_nested_values_and_keep_long_strings_intact() 
 
 #[test]
 fn stream_outputs_each_completed_value_before_eof_and_reports_a_later_parse_error() {
+    check_open_stream(
+        "--stream",
+        b"{\n\"first\": true\n}\n",
+        b"null\n[1,2] 3\n{",
+        "record 5",
+    );
+}
+
+#[test]
+fn array_stream_prints_before_the_first_comma_and_keeps_output_on_later_failure() {
+    check_open_stream(
+        "--stream-array",
+        b"[{\n\"first\": true\n}",
+        b",null,[1,2],3,]",
+        "elements read: 4",
+    );
+}
+
+fn check_open_stream(mode: &str, prefix: &[u8], suffix: &[u8], diagnostic: &str) {
     let mut child = viewer()
-        .args(["--compact", "--stream", "-"])
+        .args(["--compact", mode, "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -87,7 +106,7 @@ fn stream_outputs_each_completed_value_before_eof_and_reports_a_later_parse_erro
         rest
     });
     // Keep the writer open until a complete result is visible to a consumer.
-    input.write_all(b"{\n\"first\": true\n}\n").unwrap();
+    input.write_all(prefix).unwrap();
     let first = match receiver.recv_timeout(Duration::from_secs(15)) {
         Ok(first) => first,
         Err(error) => {
@@ -97,15 +116,42 @@ fn stream_outputs_each_completed_value_before_eof_and_reports_a_later_parse_erro
         }
     };
     assert_eq!(first, "{\"first\": true}\n");
-    input.write_all(b"null\n[1,2] 3\n{").unwrap();
+    input.write_all(suffix).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
     assert_eq!(reader.join().unwrap(), "null\n[1, 2]\n3\n");
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("standard input") && error.contains("record 5") && error.contains("line")
+        error.contains("standard input") && error.contains(diagnostic) && error.contains("line")
     );
+}
+
+#[test]
+fn array_stream_handles_empty_and_nested_arrays_and_disallows_conflicting_modes() {
+    let flags = [
+        "--stream-array",
+        "--compact",
+        "--sort-keys",
+        "--ensure-ascii",
+        "-",
+    ];
+    let empty = pipe(&flags, b"  [\n ]\t");
+    assert!(empty.status.success() && empty.stdout.is_empty() && empty.stderr.is_empty());
+    let result = pipe(&flags, r#"[{"z":"é","a":1},[2, 3],null]"#.as_bytes());
+    assert!(result.status.success() && result.stderr.is_empty());
+    assert_eq!(
+        result.stdout,
+        b"{\"a\": 1, \"z\": \"\\u00e9\"}\n[2, 3]\nnull\n"
+    );
+    for args in [
+        ["--stream", "--stream-array", "-"],
+        ["--stream-array", "--stream", "-"],
+    ] {
+        let output = viewer().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("mutually exclusive"));
+    }
 }
 
 #[test]

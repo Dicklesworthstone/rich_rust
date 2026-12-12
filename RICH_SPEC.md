@@ -3087,6 +3087,14 @@ real-PTY cases verify restoration without supplying a response to the failed pro
 
 ### 15.3 Implemented (No Longer Excluded)
 
+With the `json` feature, `Json::stream_array` reads one top-level array and
+passes each element to a fallible callback. Nested containers, number
+precision, key ordering and depth limits match the ordinary reader. The
+outer array contributes one level of nesting. A callback failure stops
+input immediately and returns its original error. Success requires a
+complete array followed only by whitespace through EOF. The `rich-json`
+command exposes this mode through `--stream-array`.
+
 Fixed `Columns` grids aggregate each visual column's minimum and maximum
 widths after ordering and padding. When the minima fit, only the remaining
 space is divided proportionally. Otherwise the grid falls back to proportional
