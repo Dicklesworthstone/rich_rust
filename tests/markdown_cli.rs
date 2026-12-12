@@ -46,6 +46,33 @@ fn renders_file_and_stdin_with_the_same_layout() {
 }
 
 #[test]
+fn file_hyperlinks_use_the_document_directory_while_stdin_keeps_the_destination() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/MIGRATION.md");
+    let file = viewer()
+        .args(["-c", "-y"])
+        .current_dir(path.parent().unwrap())
+        .arg(path.file_name().unwrap())
+        .output()
+        .unwrap();
+    assert!(file.status.success() && file.stderr.is_empty());
+    let output = String::from_utf8(file.stdout).unwrap();
+    assert!(output.split("\x1b]8;;file://").skip(1).any(|uri| {
+        let Some((path, _)) = uri.split_once("\x1b\\") else {
+            return false;
+        };
+        path.ends_with("/RICH_SPEC.md")
+            && !path.contains("/../")
+            && !path.ends_with("/docs/RICH_SPEC.md")
+    }));
+    assert!(output.contains("\x1b]8;;https://docs.rs/rich_rust\x1b\\"));
+
+    let input = pipe(&["-c", "-y", "-"], b"[spec](../RICH_SPEC.md)");
+    assert!(input.status.success() && input.stderr.is_empty());
+    let output = String::from_utf8(input.stdout).unwrap();
+    assert!(output.contains("\x1b]8;;../RICH_SPEC.md\x1b\\"));
+}
+
+#[test]
 fn redirected_output_and_paging_preserve_link_modes() {
     let input = b"[docs](https://example.org)";
     let plain = pipe(&["--width", "40", "--page", "-"], input);

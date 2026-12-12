@@ -199,6 +199,10 @@ behavior without changing Python fixtures.
 
 ---
 
+File-backed Markdown resolves local links against the source document for
+OSC 8 and recorded HTML. Coverage includes reference links, query strings,
+fragments, images, table cells, percent escapes and non-UTF-8 Unix paths.
+
 `Layout::tree` and `SharedLayout::tree` show visible and hidden splits.
 `tree_for_size` adds cell allocations for debugging resized dashboards.
 Tests cover duplicated names, unallocated panes, scoped themes, narrow

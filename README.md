@@ -1783,6 +1783,14 @@ let md = Markdown::new("# Header\n\nParagraph with **bold**.");
 console.print_renderable(&md);
 ```
 
+For `rich-markdown --hyperlinks FILE`, a link such as `../docs/api.md#types`
+opens relative to the Markdown file. Images and links in tables follow the
+same rule. `Markdown::from_path(path)` reads the file, and
+`Markdown::new(source).source_path(path)` supplies a location for preloaded
+content. Both can produce absolute local file URLs in recorded exports.
+Use `Markdown::new(source)` alone to keep relative targets when sharing a
+document. Plain URL suffixes and stdin keep their original behavior.
+
 Use `Markdown::html(true)` or `rich-markdown --html` to read embedded HTML
 blocks in Markdown documents. The renderer preserves text, block boundaries,
 `<br>` breaks and paired bold, italic and strike tags. It ignores attributes

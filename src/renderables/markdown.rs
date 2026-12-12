@@ -96,6 +96,11 @@
 //!     .hyperlinks(true);
 //! ```
 //!
+//! [`Markdown::from_path`] resolves relative links and images against the
+//! source document for terminal hyperlinks and recorded exports. Use
+//! [`Markdown::source_path`] to supply a filename for in-memory content.
+//! Printed URL suffixes keep their original relative form.
+//!
 //! # Code Highlighting
 //!
 //! With the `syntax` feature, fenced blocks and inline code can use the same
@@ -131,12 +136,15 @@
 use crate::r#box::{HEAVY, SQUARE};
 use crate::cells;
 use crate::console::{Console, ConsoleOptions};
+use crate::logging::native_file_uri;
 use crate::measure::{Measurement, RichMeasure};
 use crate::renderables::{Column, Panel, Table};
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::{Style, StyleStack};
 use crate::text::{JustifyMethod, Text};
 use std::collections::BTreeMap;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use pulldown_cmark::{
@@ -154,6 +162,8 @@ use syntect::{highlighting::ThemeSet, parsing::SyntaxSet};
 #[derive(Debug, Clone)]
 pub struct Markdown {
     document: Arc<MarkdownDocument>,
+    /// Kept outside the shared parse so different copies can have different origins.
+    file_links: Option<Arc<FileLinks>>,
     /// Base style inherited by Markdown text.
     style: Style,
     /// Style for H1 headings.
@@ -883,6 +893,101 @@ fn encode_link_destination(destination: &str, email: bool) -> Option<String> {
     output
 }
 
+/// The source path is a native filename, while Markdown destinations are URI
+/// references. Encode the former once and join the latter without interpreting
+/// escaped slashes as path separators or double-encoding percent escapes.
+#[derive(Debug)]
+struct FileLinks {
+    document: String,
+    root_len: usize,
+    directory_len: usize,
+}
+
+impl FileLinks {
+    fn new(path: &Path) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected a document path");
+        if path.file_name().is_none() {
+            return Err(invalid());
+        }
+        // Use the path as authored, including symlink names. Resolving links
+        // must not require access to the destination or resolve a symlink.
+        let mut normalized = PathBuf::new();
+        for component in std::path::absolute(path)?.components() {
+            if component == Component::ParentDir {
+                normalized.pop();
+            } else {
+                normalized.push(component);
+            }
+        }
+        // Keep the native root (including a Windows drive or UNC share) even
+        // when resolving root-relative paths or excessive parent components.
+        let mut root = normalized
+            .ancestors()
+            .last()
+            .and_then(native_file_uri)
+            .ok_or_else(invalid)?;
+        if !root.ends_with('/') {
+            root.push('/');
+        }
+        let document = native_file_uri(&normalized).ok_or_else(invalid)?;
+        if !document.starts_with(&root) {
+            return Err(invalid());
+        }
+        let directory_len = document.rfind('/').ok_or_else(invalid)? + 1;
+        Ok(Self {
+            document,
+            root_len: root.len(),
+            directory_len,
+        })
+    }
+
+    fn resolve(&self, destination: &str) -> String {
+        let has_scheme = destination.split_once(':').is_some_and(|(scheme, _)| {
+            scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        });
+        if destination.is_empty() || has_scheme || destination.starts_with("//") {
+            return destination.to_owned();
+        }
+        let (path, suffix) =
+            destination.split_at(destination.find(['?', '#']).unwrap_or(destination.len()));
+        if path.is_empty() {
+            return format!("{}{suffix}", self.document);
+        }
+        let start = if path.starts_with('/') {
+            self.root_len
+        } else {
+            self.directory_len
+        };
+        let mut target = self.document[..start].to_owned();
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if target.len() > self.root_len {
+                        target.pop();
+                        target.truncate(target.rfind('/').map_or(self.root_len, |end| end + 1));
+                    }
+                }
+                _ => {
+                    target.push_str(part);
+                    if parts.peek().is_some() {
+                        target.push('/');
+                    }
+                }
+            }
+        }
+        target.push_str(suffix);
+        target
+    }
+}
+
 impl Default for Markdown {
     fn default() -> Self {
         Self::new(String::new())
@@ -895,6 +1000,7 @@ impl Markdown {
     pub fn new(source: impl Into<String>) -> Self {
         Self {
             document: Arc::new(MarkdownDocument::parse(source.into())),
+            file_links: None,
             style: Style::default(),
             h1_style: None,
             h2_style: None,
@@ -924,6 +1030,40 @@ impl Markdown {
             html: false,
             justify: JustifyMethod::Left,
         }
+    }
+
+    /// Read a UTF-8 Markdown file and use its path to resolve terminal hyperlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or its path cannot be
+    /// represented as a file URI.
+    pub fn from_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
+        Self::new(std::fs::read_to_string(&path)?).source_path(path)
+    }
+
+    /// Resolve relative hyperlinks and images against a document filename.
+    ///
+    /// This captures the absolute location now, without opening the document
+    /// or any linked files. A fragment like `#usage` points at the document.
+    /// Existing URI schemes and network references (`//host/path`) are preserved.
+    /// [`Self::hyperlinks`] set to `false` keeps printed URLs relative.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path has no filename or cannot be made absolute
+    /// and represented as a file URI.
+    pub fn source_path(mut self, path: impl AsRef<Path>) -> io::Result<Self> {
+        self.file_links = Some(Arc::new(FileLinks::new(path.as_ref())?));
+        Ok(self)
+    }
+
+    fn link_target(&self, destination: &str) -> String {
+        self.file_links.as_ref().map_or_else(
+            || destination.to_owned(),
+            |links| links.resolve(destination),
+        )
     }
 
     /// Set the base style for document text, including headings, inline code,
@@ -1440,7 +1580,8 @@ impl Markdown {
                         Tag::Link { dest_url, .. } if images.is_empty() => {
                             current_link_url = Some(dest_url.as_ref());
                             if self.hyperlinks {
-                                style_stack.push(link_style.clone().link(dest_url.to_string()));
+                                style_stack
+                                    .push(link_style.clone().link(self.link_target(dest_url)));
                             } else {
                                 style_stack.push(resolve("markdown.link", None, "bright_blue"));
                             }
@@ -1457,7 +1598,7 @@ impl Markdown {
                                 && current_link_url.is_none()
                                 && !dest_url.is_empty();
                             if push_link {
-                                style_stack.push(Style::new().link(dest_url.to_string()));
+                                style_stack.push(Style::new().link(self.link_target(dest_url)));
                             }
                             images.push((segments.len(), dest_url, push_link));
                         }
@@ -3522,6 +3663,106 @@ mod tests {
                 .unwrap();
             assert_eq!(segment.style.as_ref().unwrap().link.as_deref(), Some(url));
         }
+    }
+
+    #[test]
+    fn file_documents_resolve_inline_table_and_image_links_without_changing_text() {
+        let original = Markdown::new(
+            "[**manual**][doc] [here](#start) [search](?x=1&y=2#top)\n\n\
+             | Map | Status |\n|---|---|\n| ![chart](images/./plot.png) | [![](img/pass.svg)](../builds/) |\n\n\
+             [doc]: <../Book №2/%20%z.md?x=%2F#part 1>",
+        );
+        let (filename, root) = if cfg!(windows) {
+            ("C:/my #guide/old/../docs/100%20.md", "file:///C:/")
+        } else {
+            ("/my #guide/old/../docs/100%20.md", "file:///")
+        };
+        let document = original.clone().source_path(filename).unwrap();
+        let rendered = document.render(0);
+        for (label, relative) in [
+            ("manual", "Book%20%E2%84%962/%20%25z.md?x=%2F#part%201"),
+            ("here", "docs/100%2520.md#start"),
+            ("search", "docs/100%2520.md?x=1&y=2#top"),
+            ("chart", "docs/images/plot.png"),
+            ("pass.svg", "builds/"),
+        ] {
+            let expected = format!("{root}my%20%23guide/{relative}");
+            let linked: String = rendered
+                .iter()
+                .filter(|s| s.style.as_ref().and_then(|st| st.link.as_deref()) == Some(&expected))
+                .map(|s| s.text.trim())
+                .collect();
+            assert_eq!(linked, label, "{expected}");
+        }
+        assert_eq!(original.source(), document.source());
+        for width in [12, 80] {
+            let plain = |doc: &Markdown| {
+                doc.render(width)
+                    .iter()
+                    .map(|s| s.text.as_ref())
+                    .collect::<String>()
+            };
+            assert_eq!(plain(&document), plain(&original));
+            assert_eq!(
+                document.clone().hyperlinks(false).render(width),
+                original.clone().hyperlinks(false).render(width)
+            );
+        }
+        let console = Console::builder()
+            .width(80)
+            .record(true)
+            .file(Box::new(io::sink()))
+            .build();
+        console.print_renderable(&document);
+        assert!(console.export_html(true).contains(&format!(
+            "href=\"{root}my%20%23guide/docs/100%2520.md?x=1&amp;y=2#top\""
+        )));
+    }
+
+    #[test]
+    fn file_links_preserve_schemes_and_cannot_traverse_above_the_root() {
+        let base = FileLinks::new(Path::new("book/chapter.md")).unwrap();
+        for link in [
+            "",
+            "//host/path",
+            "https://host/path",
+            "MAILTO:john@example.org",
+            "file:///etc/log",
+            "custom+app.ext-2:value",
+        ] {
+            assert_eq!(base.resolve(link), link);
+        }
+        assert_eq!(
+            base.resolve("/image.svg"),
+            base.resolve(&format!("{}image.svg", "../".repeat(1024)))
+        );
+        assert!(
+            base.resolve("./notes:2026?x=../y#end")
+                .ends_with("/book/notes:2026?x=../y#end")
+        );
+        for invalid in ["", "bad\0name.md"] {
+            assert_eq!(
+                Markdown::new("doc")
+                    .source_path(invalid)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_source_path_keeps_non_utf8_bytes_and_escapes_controls() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/\xFF\x1b/\x07.md"));
+        let doc = Markdown::new("[top](#title)").source_path(path).unwrap();
+        let rendered = doc.render(0);
+        let top = rendered.iter().find(|s| s.text == "top").unwrap();
+        assert_eq!(
+            top.style.as_ref().unwrap().link.as_deref(),
+            Some("file:///%FF%1B/%07.md#title")
+        );
     }
 
     #[test]

@@ -66,7 +66,14 @@ fn source_file_uri(path: &str, root: Option<&Path>) -> Option<String> {
     if path.starts_with('/') && !(cfg!(windows) && path.starts_with("//")) {
         return Some(format!("file://{}", encode_file_path(path.as_bytes())));
     }
-    let native = root?.join(path);
+    native_file_uri(&root?.join(path))
+}
+
+/// Encode an absolute native path for OSC 8 and recorded hyperlinks.
+pub(crate) fn native_file_uri(native: &Path) -> Option<String> {
+    if !native.is_absolute() || native.as_os_str().as_encoded_bytes().contains(&0) {
+        return None;
+    }
     #[cfg(windows)]
     {
         windows_file_uri(native.to_str()?)

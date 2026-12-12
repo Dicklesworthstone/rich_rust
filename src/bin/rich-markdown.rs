@@ -1,7 +1,6 @@
 //! Render a Markdown document from a file or standard input.
 use std::env;
 use std::ffi::OsString;
-use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,6 +17,7 @@ Usage: rich-markdown [OPTIONS] <FILE|->
        rich-markdown --list-themes
 
 Render a UTF-8 Markdown file. Use - to read from standard input.
+With --hyperlinks, relative links and images resolve against the input file.
 
   -w, --width COLUMNS          Set the output width (1 to 65535)
   -j, --justify                Fully justify paragraphs
@@ -143,15 +143,17 @@ impl Options {
     }
 
     fn render(self) -> io::Result<()> {
-        let source = if self.path.as_os_str() == "-" {
-            io::read_to_string(io::stdin().lock())
-                .map_err(|error| io::Error::new(error.kind(), format!("standard input: {error}")))?
+        let document = if self.path.as_os_str() == "-" {
+            let source = io::read_to_string(io::stdin().lock()).map_err(|error| {
+                io::Error::new(error.kind(), format!("standard input: {error}"))
+            })?;
+            Markdown::new(source)
         } else {
-            fs::read_to_string(&self.path).map_err(|error| {
+            Markdown::from_path(&self.path).map_err(|error| {
                 io::Error::new(error.kind(), format!("{}: {error}", self.path.display()))
             })?
         };
-        let mut document = Markdown::new(source)
+        let mut document = document
             .hyperlinks(self.hyperlinks)
             .autolinks(self.autolinks)
             .html(self.html);

@@ -3087,6 +3087,13 @@ real-PTY cases verify restoration without supplying a response to the failed pro
 
 ### 15.3 Implemented (No Longer Excluded)
 
+`Markdown::from_path` and `Markdown::source_path` capture the absolute
+document location once. Relative hyperlink and image destinations resolve
+lexically against that location, including query and fragment references.
+Existing schemes and network references are preserved. Rendering never
+opens linked files. Disabling hyperlinks keeps the existing URL suffixes
+and measurement. The `rich-markdown` command supplies this base for files.
+
 With the `json` feature, `Json::stream_array` reads one top-level array and
 passes each element to a fallible callback. Nested containers, number
 precision, key ordering and depth limits match the ordinary reader. The
