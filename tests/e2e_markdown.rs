@@ -3525,6 +3525,56 @@ fn markdown_tables_allocate_columns_before_expanding_tabs() {
 }
 
 #[test]
+fn markdown_table_tabs_reflow_with_styles_without_an_explicit_height() {
+    let markdown = Markdown::new("| Label | Value |\n| --- | --- |\n| [**a\t界**](page) | z |");
+    for tab_size in [4, 8, usize::MAX] {
+        let console = Console::builder().width(30).tab_size(tab_size).build();
+        for width in [18, 30, 18] {
+            let segments =
+                Renderable::render(&markdown, &console, &console.options().update_width(width));
+            let plain: String = segments
+                .iter()
+                .map(|segment| segment.text.as_ref())
+                .collect();
+            assert!(!plain.contains('\t'));
+            assert!(
+                plain
+                    .lines()
+                    .all(|line| rich_rust::cells::cell_len(line) == width)
+            );
+            let linked: String = segments
+                .iter()
+                .filter(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.link.as_deref() == Some("page"))
+                })
+                .map(|segment| {
+                    assert!(
+                        segment
+                            .style
+                            .as_ref()
+                            .unwrap()
+                            .attributes
+                            .contains(Attributes::BOLD)
+                    );
+                    segment.text.as_ref()
+                })
+                .collect();
+            assert_eq!(
+                linked
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>(),
+                "a界",
+                "tab={tab_size}, width={width}"
+            );
+        }
+    }
+}
+
+#[test]
 fn gfm_alerts_label_and_measure_each_kind_even_without_a_body() {
     let console = Console::builder().width(30).build();
     for (kind, title, color) in [
