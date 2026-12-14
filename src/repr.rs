@@ -20,9 +20,11 @@ use std::sync::Arc;
 
 use crate::console::{Console, ConsoleOptions};
 use crate::measure::{Measurement, RichMeasure};
-use crate::renderables::{Pretty, Renderable};
-use crate::segment::Segment;
+use crate::renderables::table::{Column, Table};
+use crate::renderables::{Inspect, Pretty, Renderable};
+use crate::segment::{Segment, split_lines};
 use crate::style::Style;
+use crate::text::{OverflowMethod, Text};
 
 const MAX_ACTIVE_REPRS: usize = 64;
 
@@ -128,6 +130,40 @@ fn push_name(output: &mut String, value: &str, limit: usize) {
     }
 }
 
+struct FieldCapture {
+    fields: Vec<(String, String)>,
+    start: Option<usize>,
+    end: Option<usize>,
+    valid: bool,
+    expand: bool,
+}
+
+impl FieldCapture {
+    fn new(expand: bool) -> Self {
+        Self {
+            fields: Vec::new(),
+            start: None,
+            end: None,
+            valid: true,
+            expand,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.fields.clear();
+        self.valid = false;
+    }
+
+    fn finish(self, length: usize) -> Option<Vec<(String, String)>> {
+        (self.valid && self.start == Some(0) && self.end == Some(length)).then_some(self.fields)
+    }
+}
+
+struct InspectionSnapshot {
+    text: String,
+    fields: Option<Vec<(String, String)>>,
+}
+
 fn collect_repr<T: RichRepr + ?Sized>(value: &T, limits: ReprLimits, alternate: bool) -> String {
     let mut text = String::new();
     let mut remaining = limits.max_nodes;
@@ -141,8 +177,33 @@ fn collect_repr<T: RichRepr + ?Sized>(value: &T, limits: ReprLimits, alternate: 
             depth: 0,
             alternate,
         },
+        None,
     );
     text
+}
+
+fn collect_inspection<T: RichRepr + ?Sized>(
+    value: &T,
+    limits: ReprLimits,
+    expand: bool,
+) -> InspectionSnapshot {
+    let mut text = String::new();
+    let mut remaining = limits.max_nodes;
+    let mut capture = FieldCapture::new(expand);
+    write_value(
+        value,
+        &mut text,
+        &mut Vec::new(),
+        &mut remaining,
+        FormatOptions {
+            limits,
+            depth: 0,
+            alternate: false,
+        },
+        Some(&mut capture),
+    );
+    let fields = capture.finish(text.len());
+    InspectionSnapshot { text, fields }
 }
 
 fn write_value<T: RichRepr + ?Sized>(
@@ -151,6 +212,7 @@ fn write_value<T: RichRepr + ?Sized>(
     active: &mut Vec<Identity>,
     remaining: &mut usize,
     options: FormatOptions,
+    mut capture: Option<&mut FieldCapture>,
 ) {
     if *remaining == 0 {
         output.push_str("<node limit>");
@@ -181,10 +243,14 @@ fn write_value<T: RichRepr + ?Sized>(
         active: &mut *guard.0,
         remaining,
         options,
+        capture: capture.as_deref_mut(),
     });
     if result.is_err() {
         output.truncate(start);
         output.push_str("<repr error>");
+        if let Some(capture) = capture {
+            capture.invalidate();
+        }
     }
 }
 
@@ -198,6 +264,7 @@ pub struct ReprFormatter<'a> {
     active: &'a mut Vec<Identity>,
     remaining: &'a mut usize,
     options: FormatOptions,
+    capture: Option<&'a mut FieldCapture>,
 }
 
 impl<'a> ReprFormatter<'a> {
@@ -223,7 +290,14 @@ impl<'a> ReprFormatter<'a> {
 
     /// Delegate without adding a container level, while still checking cycles.
     pub fn value<T: RichRepr + ?Sized>(&mut self, value: &T) -> fmt::Result {
-        write_value(value, self.output, self.active, self.remaining, self.options);
+        write_value(
+            value,
+            self.output,
+            self.active,
+            self.remaining,
+            self.options,
+            self.capture.as_deref_mut(),
+        );
         Ok(())
     }
 
@@ -273,10 +347,20 @@ pub struct ReprBuilder<'f, 'a> {
     unknown_omissions: bool,
     hidden: bool,
     closed: bool,
+    capture_root: bool,
 }
-
 impl<'f, 'a> ReprBuilder<'f, 'a> {
     fn new(formatter: &'f mut ReprFormatter<'a>, kind: GroupKind, name: &str) -> Self {
+        let start = formatter.output.len();
+        let capture_root = formatter.capture.as_deref_mut().is_some_and(|capture| {
+            if !capture.valid || capture.start.is_some() {
+                capture.invalidate();
+                false
+            } else {
+                capture.start = Some(start);
+                true
+            }
+        });
         push_name(formatter.output, name, formatter.options.limits.max_string);
         if kind == GroupKind::Record && !name.is_empty() {
             formatter.output.push(' ');
@@ -286,7 +370,7 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
             GroupKind::Tuple(_) => '(',
             GroupKind::List => '[',
         });
-        let hidden = formatter.options.depth >= formatter.options.limits.max_depth;
+        let hidden = !capture_root && formatter.options.depth >= formatter.options.limits.max_depth;
         Self {
             formatter,
             kind,
@@ -295,6 +379,7 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
             unknown_omissions: false,
             hidden,
             closed: false,
+            capture_root,
         }
     }
 
@@ -341,26 +426,53 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
 
     fn child<T: RichRepr + ?Sized>(&mut self, value: &T) {
         let mut options = self.formatter.options;
-        options.depth = options.depth.saturating_add(1);
+        if self.capture_root {
+            options.depth = 0;
+            if self
+                .formatter
+                .capture
+                .as_deref()
+                .is_some_and(|capture| !capture.expand)
+            {
+                options.limits.max_depth = 0;
+            }
+        } else {
+            options.depth = options.depth.saturating_add(1);
+        }
         write_value(
             value,
             self.formatter.output,
             self.formatter.active,
             self.formatter.remaining,
             options,
+            None,
         );
+    }
+
+    fn capture_field(&mut self, name: String, value_start: usize) {
+        let value = self.formatter.output[value_start..].to_owned();
+        if let Some(capture) = self.formatter.capture.as_deref_mut() {
+            capture.fields.push((name, value));
+        }
     }
 
     /// Add a named field. Metadata is literal, escaped, and scalar-bounded.
     pub fn field<T: RichRepr + ?Sized>(&mut self, name: &str, value: &T) -> &mut Self {
         if self.begin_entry() {
+            let name_start = self.formatter.output.len();
             push_name(
                 self.formatter.output,
                 name,
                 self.formatter.options.limits.max_string,
             );
+            let name_end = self.formatter.output.len();
             self.formatter.output.push_str(": ");
+            let value_start = self.formatter.output.len();
             self.child(value);
+            if self.capture_root {
+                let name = self.formatter.output[name_start..name_end].to_owned();
+                self.capture_field(name, value_start);
+            }
         }
         self
     }
@@ -381,7 +493,11 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
     /// Add a positional value.
     pub fn entry<T: RichRepr + ?Sized>(&mut self, value: &T) -> &mut Self {
         if self.begin_entry() {
+            let value_start = self.formatter.output.len();
             self.child(value);
+            if self.capture_root {
+                self.capture_field((self.shown - 1).to_string(), value_start);
+            }
         }
         self
     }
@@ -393,9 +509,16 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
         value: &V,
     ) -> &mut Self {
         if self.begin_entry() {
+            let name_start = self.formatter.output.len();
             self.child(key);
+            let name_end = self.formatter.output.len();
             self.formatter.output.push_str(": ");
+            let value_start = self.formatter.output.len();
             self.child(value);
+            if self.capture_root {
+                let name = self.formatter.output[name_start..name_end].to_owned();
+                self.capture_field(name, value_start);
+            }
         }
         self
     }
@@ -449,6 +572,7 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
             self.unknown_omissions = true;
         }
     }
+
     fn close(&mut self) {
         if self.closed {
             return;
@@ -456,10 +580,14 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
         let omitted = self.omitted > 0 || self.unknown_omissions;
         if omitted {
             self.separator();
+            let value_start = self.formatter.output.len();
             if self.hidden || self.unknown_omissions {
                 self.formatter.output.push_str("...");
             } else {
                 let _ = write!(self.formatter.output, "... +{}", self.omitted);
+            }
+            if self.capture_root {
+                self.capture_field(String::new(), value_start);
             }
         }
         let nonempty = self.shown > 0 || omitted;
@@ -484,6 +612,11 @@ impl<'f, 'a> ReprBuilder<'f, 'a> {
             GroupKind::Tuple(_) => ')',
             GroupKind::List => ']',
         });
+        if self.capture_root
+            && let Some(capture) = self.formatter.capture.as_deref_mut()
+        {
+            capture.end = Some(self.formatter.output.len());
+        }
         self.closed = true;
     }
 
@@ -830,6 +963,292 @@ impl<'a> Pretty<'a, ()> {
     }
 }
 
+/// Inspect native fields, positions, and map entries from a `RichRepr` value.
+///
+/// Field labels and values come directly from the retained structured entries;
+/// no `Debug` parsing or second representation callback is needed. The default
+/// view collapses nested field containers before visiting their children.
+/// Enable `expand_fields` to render their contents within the configured limits.
+///
+/// A callback that supplies a single root container, including through a
+/// reference or smart pointer, supplies field rows. Other output falls back to
+/// the collected representation. This is an explicit protocol, not reflection.
+pub struct RichInspect<'a, T: RichRepr + ?Sized, Storage: Borrow<T> = &'a T> {
+    pretty: RichPretty<'a, T, Storage>,
+    show_type: bool,
+    show_fields: bool,
+    expand_fields: bool,
+}
+
+impl<T: RichRepr + ?Sized, Storage: Borrow<T>> fmt::Debug for RichInspect<'_, T, Storage> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RichInspect")
+            .field("pretty", &self.pretty)
+            .field("show_type", &self.show_type)
+            .field("show_fields", &self.show_fields)
+            .field("expand_fields", &self.expand_fields)
+            .finish()
+    }
+}
+
+impl<'a, T: RichRepr + ?Sized> RichInspect<'a, T> {
+    /// Borrow a value, including an erased structured trait object.
+    #[must_use]
+    pub fn new(value: &'a T) -> Self {
+        Self::with_value(value)
+    }
+
+    /// Retain shared data and inspect its current value on each draw.
+    #[must_use]
+    pub fn shared(value: Arc<T>) -> RichInspect<'a, T, Arc<T>> {
+        RichInspect::with_value(value)
+    }
+}
+
+impl<'a, T: RichRepr + 'a> RichInspect<'a, T> {
+    /// Own non-`Clone` data for tables, layouts, and live displays.
+    #[must_use]
+    pub fn owned(value: T) -> RichInspect<'a, T, Box<T>> {
+        RichInspect::with_value(Box::new(value))
+    }
+}
+
+impl<T: RichRepr + ?Sized, Storage: Borrow<T>> RichInspect<'_, T, Storage> {
+    fn with_value(value: Storage) -> Self {
+        Self {
+            pretty: RichPretty::with_value(value),
+            show_type: true,
+            show_fields: true,
+            expand_fields: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn limits(mut self, limits: ReprLimits) -> Self {
+        self.pretty.limits = limits;
+        self
+    }
+
+    /// Limit nesting within each retained field, whose root has depth zero.
+    ///
+    /// The default collapsed view uses depth zero regardless of this setting.
+    /// With field display disabled, the limit applies to the complete value.
+    #[must_use]
+    pub const fn max_depth(mut self, depth: usize) -> Self {
+        self.pretty.limits.max_depth = depth;
+        self
+    }
+
+    /// Limit both top-level field rows and each field's container entries.
+    #[must_use]
+    pub const fn max_length(mut self, length: usize) -> Self {
+        self.pretty.limits.max_length = length;
+        self
+    }
+
+    /// Limit strings, field names, and type labels by Unicode scalar count.
+    #[must_use]
+    pub const fn max_string(mut self, length: usize) -> Self {
+        self.pretty.limits.max_string = length;
+        self
+    }
+
+    /// Share one representation-attempt budget across all retained fields.
+    #[must_use]
+    pub const fn max_nodes(mut self, nodes: usize) -> Self {
+        self.pretty.limits.max_nodes = nodes;
+        self
+    }
+
+    #[must_use]
+    pub const fn max_width(mut self, width: usize) -> Self {
+        self.pretty.width = Some(width);
+        self
+    }
+
+    #[must_use]
+    pub const fn show_type(mut self, show: bool) -> Self {
+        self.show_type = show;
+        self
+    }
+
+    #[must_use]
+    pub const fn show_fields(mut self, show: bool) -> Self {
+        self.show_fields = show;
+        self
+    }
+
+    #[must_use]
+    pub const fn expand_fields(mut self, expand: bool) -> Self {
+        self.expand_fields = expand;
+        self
+    }
+
+    fn snapshot(&self) -> InspectionSnapshot {
+        if self.show_fields {
+            collect_inspection(self.pretty.value(), self.pretty.limits, self.expand_fields)
+        } else {
+            InspectionSnapshot {
+                text: self.pretty.collect(),
+                fields: None,
+            }
+        }
+    }
+
+    fn header(&self, console: &Console) -> Text {
+        let mut type_name = String::new();
+        push_name(
+            &mut type_name,
+            self.pretty.value().rich_type_name(),
+            self.pretty.limits.max_string,
+        );
+        Text::assemble(&[
+            ("Type: ", Some(Style::new().bold())),
+            (type_name.as_str(), Some(console.get_style("inspect.class"))),
+        ])
+    }
+
+    fn field_table(
+        fields: Vec<(String, String)>,
+        console: &Console,
+        options: &ConsoleOptions,
+        highlight: bool,
+    ) -> Table<'static> {
+        let mut table = Table::new()
+            .header_style(console.get_style("table.header"))
+            .with_column(Column::new("Field"))
+            .with_column(Column::new("Value"));
+        for (name, value) in fields {
+            let name = Text::styled(name, console.get_style("inspect.attr"));
+            let mut value = Text::new(value);
+            value.preserve_whitespace = true;
+            if highlight {
+                console.apply_highlighter_to_text(options, &mut value);
+            }
+            table.add_row_cells([name, value]);
+        }
+        table
+    }
+}
+
+impl<T: RichRepr + ?Sized, Storage: Borrow<T>> Renderable for RichInspect<'_, T, Storage> {
+    fn render<'s>(&'s self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'s>> {
+        let width = self
+            .pretty
+            .width
+            .unwrap_or(options.max_width)
+            .min(options.max_width);
+        let height = options.render_height();
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let mut child_options = options.update_width(width);
+        let mut output: Vec<Segment<'static>> = Vec::new();
+        let mut remaining = height;
+
+        if self.show_type {
+            let header = self.header(console);
+            let mut header_options = child_options.clone();
+            header_options.no_wrap = Some(false);
+            header_options.overflow = Some(OverflowMethod::Fold);
+            let rendered: Vec<_> = Renderable::render(&header, console, &header_options)
+                .into_iter()
+                .map(Segment::into_owned)
+                .collect();
+            let header_height = split_lines(rendered.iter().cloned()).len();
+            output.extend(rendered);
+            remaining = remaining.saturating_sub(header_height);
+            if remaining == 0 {
+                return output;
+            }
+            output.push(Segment::line());
+        }
+
+        child_options = child_options.for_flow(remaining);
+        let snapshot = self.snapshot();
+        if let Some(fields) = snapshot.fields {
+            let table = Self::field_table(fields, console, &child_options, true);
+            output.extend(
+                Renderable::render(&table, console, &child_options)
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
+        } else {
+            output.extend(
+                self.pretty
+                    .render_collected(&snapshot.text, console, &child_options),
+            );
+        }
+        truncate_inspection_height(output, height)
+    }
+}
+
+impl<T: RichRepr + ?Sized, Storage: Borrow<T>> RichMeasure for RichInspect<'_, T, Storage> {
+    fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
+        let width = self
+            .pretty
+            .width
+            .unwrap_or(options.max_width)
+            .min(options.max_width);
+        if width == 0 {
+            return Measurement::zero();
+        }
+        let child_options = options.update_width(width);
+        let header = if self.show_type {
+            self.header(console).rich_measure(console, &child_options)
+        } else {
+            Measurement::zero()
+        };
+        let snapshot = self.snapshot();
+        let body = if let Some(fields) = snapshot.fields {
+            Self::field_table(fields, console, &child_options, false)
+                .rich_measure(console, &child_options)
+        } else {
+            self.pretty
+                .presentation(&LiteralRepr(&snapshot.text))
+                .rich_measure(console, &child_options)
+        };
+        header.union(&body).with_maximum(width)
+    }
+}
+
+fn truncate_inspection_height(
+    mut segments: Vec<Segment<'static>>,
+    height: usize,
+) -> Vec<Segment<'static>> {
+    if height == usize::MAX {
+        return segments;
+    }
+    if height == 0 {
+        return Vec::new();
+    }
+    let mut remaining = height;
+    for (index, segment) in segments.iter_mut().enumerate() {
+        if segment.is_control() {
+            continue;
+        }
+        if let Some((end, _)) = segment.text.match_indices('\n').nth(remaining - 1) {
+            if end == 0 {
+                segments.truncate(index);
+            } else {
+                segment.text = segment.text[..end].to_owned().into();
+                segments.truncate(index + 1);
+            }
+            break;
+        }
+        remaining -= segment.text.bytes().filter(|&byte| byte == b'\n').count();
+    }
+    segments
+}
+
+impl<'a> Inspect<'a, ()> {
+    /// Inspect native structured fields without requiring `Debug`.
+    #[must_use]
+    pub fn from_repr<T: RichRepr + ?Sized>(value: &'a T) -> RichInspect<'a, T> {
+        RichInspect::new(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,5 +1562,136 @@ mod tests {
             .map(|segment| segment.text.into_owned())
             .collect();
         assert_eq!(output, "[\n    1,\n    2,\n]");
+    }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn inspection_captures_positions_and_map_keys_through_forwarding() {
+        let value = Rc::new((7, [8, 9]));
+        let snapshot = collect_inspection(&value, ReprLimits::default(), false);
+        assert_eq!(
+            snapshot.fields.unwrap(),
+            [
+                ("0".to_owned(), "7".to_owned()),
+                ("1".to_owned(), "[...]".to_owned()),
+            ]
+        );
+
+        let map = BTreeMap::from([("a: b, c", vec![1, 2])]);
+        let snapshot = collect_inspection(&map, ReprLimits::default(), false);
+        assert_eq!(
+            snapshot.fields.unwrap(),
+            [("\"a: b, c\"".to_owned(), "[...]".to_owned())]
+        );
+    }
+
+    struct NestedRecord {
+        matrix: Vec<Vec<u8>>,
+    }
+
+    impl RichRepr for NestedRecord {
+        fn rich_repr(&self, f: &mut ReprFormatter<'_>) -> fmt::Result {
+            f.record("NestedRecord").field("matrix", &self.matrix).finish()
+        }
+    }
+
+    #[test]
+    fn inspection_resets_depth_at_each_field_and_keeps_native_labels() {
+        let value = NestedRecord {
+            matrix: vec![vec![1, 2], vec![3]],
+        };
+        let limits = ReprLimits {
+            max_depth: 1,
+            ..ReprLimits::default()
+        };
+        let snapshot = collect_inspection(&value, limits, true);
+        assert_eq!(
+            snapshot.fields.unwrap(),
+            [("matrix".to_owned(), "[[...], [...]]".to_owned())]
+        );
+        let limits = ReprLimits {
+            max_depth: 0,
+            ..limits
+        };
+        let snapshot = collect_inspection(&value, limits, true);
+        assert_eq!(
+            snapshot.fields.unwrap(),
+            [("matrix".to_owned(), "[...]".to_owned())]
+        );
+        assert_eq!(collect_repr(&value, limits, false), "NestedRecord { ... }");
+    }
+
+    struct MixedOutput(u8);
+
+    impl RichRepr for MixedOutput {
+        fn rich_repr(&self, f: &mut ReprFormatter<'_>) -> fmt::Result {
+            if self.0 == 0 {
+                f.debug(&0)?;
+            }
+            f.record("Mixed").field("first", &1).finish()?;
+            match self.0 {
+                1 => f.debug(&2),
+                2 => f.record("Second").field("second", &2).finish(),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn inspection_rejects_partial_or_multiple_root_groups_without_parsing() {
+        for value in [MixedOutput(0), MixedOutput(1), MixedOutput(2)] {
+            let snapshot = collect_inspection(&value, ReprLimits::default(), true);
+            assert!(snapshot.fields.is_none());
+            assert!(snapshot.text.contains("Mixed { first: 1 }"));
+        }
+    }
+
+    struct Counted<'a>(&'a Cell<usize>);
+
+    impl RichRepr for Counted<'_> {
+        fn rich_repr(&self, f: &mut ReprFormatter<'_>) -> fmt::Result {
+            self.0.set(self.0.get() + 1);
+            f.debug(&19)
+        }
+    }
+
+    struct Named<'a> {
+        value: Counted<'a>,
+    }
+
+    impl RichRepr for Named<'_> {
+        fn rich_repr(&self, f: &mut ReprFormatter<'_>) -> fmt::Result {
+            f.record("Named")
+                .field("a:\n, b", &self.value)
+                .field("hidden", &self.value)
+                .field("also hidden", &self.value)
+                .finish()
+        }
+    }
+
+    #[test]
+    fn inspection_retains_escaped_labels_and_bounded_omission_rows() {
+        let calls = Cell::new(0);
+        let value = Named {
+            value: Counted(&calls),
+        };
+        let limits = ReprLimits {
+            max_nodes: 2,
+            ..ReprLimits::default()
+        };
+        let snapshot = collect_inspection(&value, limits, true);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            snapshot.fields.unwrap(),
+            [
+                (r"a:\n, b".to_owned(), "19".to_owned()),
+                (String::new(), "... +2".to_owned()),
+            ]
+        );
     }
 }
