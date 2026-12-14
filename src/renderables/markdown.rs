@@ -1912,9 +1912,10 @@ impl Markdown {
                         TagEnd::TableCell => {
                             let mut cell = take_styled_text(&mut segments, cell_start);
                             cell.tab_size = tab_size;
-                            // Width allocation must see expanded cells, just as
-                            // wrapping does, including the active console's stops.
-                            current_row.push(cell.expand_tabs(tab_size));
+                            // Table measures tab stops without expanding them and
+                            // materializes spaces only after allocating this cell.
+                            // Keep that lazy path for headers and hidden rows too.
+                            current_row.push(cell);
                         }
                         _ => {}
                     }
@@ -2537,7 +2538,9 @@ fn render_heading<'a>(
     max_height: usize,
 ) -> Vec<Segment<'a>> {
     let tab_size = markdown_tab_size(console);
-    if max_height == usize::MAX {
+    if width == 0 {
+        // Natural rendering needs the complete title width to size its frame.
+        // Allocated headings can leave tabs for width-aware prose layout.
         expand_prose_tabs(&mut heading, 0, tab_size);
     }
     let frame_width = heading_frame_width(level, width);
@@ -2785,13 +2788,10 @@ fn wrap_prose(
         segments.truncate(start);
         return true;
     }
-    // Measuring a raw tab as a zero-width control can incorrectly take the
-    // short-line path and emit padding beyond the actual terminal allocation.
-    // Bounded layout instead expands only the visible rows through Text.
-    if max_height == usize::MAX {
-        expand_prose_tabs(segments, start, tab_size);
-    }
     if width == 0 {
+        // Natural-width output retains all spaces. With an allocated width,
+        // Text can skip discarded tab runs even for ordinary scrolling output.
+        expand_prose_tabs(segments, start, tab_size);
         return false;
     }
     let gutter_width = line_length(prefix);
@@ -2800,11 +2800,9 @@ fn wrap_prose(
         && gutter_width < width
         && prose_fits_width(&segments[start..], content_width, tab_size)
     {
-        if max_height != usize::MAX {
-            // The complete expanded run fits one visible row, so this keeps
-            // the existing short-line segment boundaries without hidden work.
-            expand_prose_tabs(segments, start, tab_size);
-        }
+        // This run fits one visible row. Expansion is bounded by its allocation
+        // and retains the existing short-line segment boundaries and styles.
+        expand_prose_tabs(segments, start, tab_size);
         return false;
     }
 

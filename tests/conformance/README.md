@@ -168,6 +168,11 @@ An inline test verifies that prose layout stops before the final clipping
 adapter. These establish the Rust viewport contract without regenerating
 Python fixtures or claiming bounded parsing and table measurement.
 
+Additional Markdown regressions cover maximum tab stops in scrolling prose,
+all heading levels, nested gutters, table headers and body cells. Cases include
+widths of one to four cells, explicit height limits, hidden table rows that affect
+measurement, and retained styles and hyperlinks. The Python fixtures are unchanged.
+
 ThemeGuard regressions in `src/console.rs` exercise out-of-order destruction,
 manual pop followed by replacement, inherited layers and replacement barriers,
 cross-thread guard movement, normal nesting, and unwind cleanup. They verify

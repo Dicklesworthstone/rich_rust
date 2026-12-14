@@ -289,8 +289,11 @@ and width constraints. Regressions compare exact native measurements and check
 a 3,000-row document whose widest cell is hidden by the allocated height, with
 different tab stops and hyperlink modes. Parsing still covers the source.
 
-Markdown expands prose tabs before measurement and wrapping, including natural
-rendering, headings, nested gutters, styled links, inline code, and table cells.
+Markdown measures tab stops without expanding them. Prose and headings use
+width-aware Text layout in both scrolling and clipped output; table cells retain
+tabs through column allocation. Hidden rows contribute measurements without
+expanded spaces. Visible styles and hyperlinks survive while discarded tab runs
+are skipped; natural-width rendering retains all spaces.
 Console tab stops apply across style boundaries; zero uses the Rich default of
 eight. Footnote labels share the parser's Unicode case-folding identity without
 changing the original source or discarding definition bodies. Public regressions

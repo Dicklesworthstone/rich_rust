@@ -3419,6 +3419,112 @@ fn bounded_markdown_headings_keep_frame_prefixes_without_hidden_tabs() {
 }
 
 #[test]
+fn scrolling_markdown_prose_skips_discarded_tab_runs() {
+    let console = Console::builder().width(18).tab_size(usize::MAX).build();
+    let reference = Console::builder().width(18).tab_size(64).build();
+    for source in [
+        "[alpha\tomega](page)",
+        "> - [界e\u{301}](page)\t**omega**\tlast",
+        "first\tsecond  \n\n**third**\t[fourth](page)",
+        "Text[^n]\tend.\n\n[^n]: [alpha\tomega](page)",
+    ] {
+        for justify in [
+            JustifyMethod::Default,
+            JustifyMethod::Center,
+            JustifyMethod::Right,
+            JustifyMethod::Full,
+        ] {
+            let markdown = Markdown::new(source).justify(justify);
+            for width in [3, 8, 18] {
+                let actual =
+                    Renderable::render(&markdown, &console, &console.options().update_width(width));
+                let expected = Renderable::render(
+                    &markdown,
+                    &reference,
+                    &reference.options().update_width(width),
+                );
+                assert_eq!(actual, expected, "{source:?} {justify:?} width={width}");
+                let plain: String = actual.iter().map(|segment| segment.text.as_ref()).collect();
+                assert!(!plain.contains('\t'));
+                assert!(plain.len() < 1024, "{plain:?}");
+                assert!(
+                    plain
+                        .lines()
+                        .all(|line| rich_rust::cells::cell_len(line) <= width)
+                );
+            }
+            assert_eq!(markdown.source(), source);
+        }
+    }
+}
+
+#[test]
+fn scrolling_markdown_headings_skip_discarded_tab_runs() {
+    let console = Console::builder().width(18).tab_size(usize::MAX).build();
+    let reference = Console::builder().width(18).tab_size(64).build();
+    for marker in ["#", "##", "###", "####", "#####", "######"] {
+        for prefix in ["", "> ", "> - "] {
+            let source = format!("{prefix}{marker} [alpha\tomega](page)");
+            let markdown = Markdown::new(source.clone());
+            for width in [1, 2, 3, 4, 5, 9, 18] {
+                let actual =
+                    Renderable::render(&markdown, &console, &console.options().update_width(width));
+                let expected = Renderable::render(
+                    &markdown,
+                    &reference,
+                    &reference.options().update_width(width),
+                );
+                assert_eq!(actual, expected, "source={source:?}, width={width}");
+                assert!(actual.iter().any(|segment| {
+                    segment
+                        .style
+                        .as_ref()
+                        .is_some_and(|style| style.link.as_deref() == Some("page"))
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn markdown_tables_allocate_columns_before_expanding_tabs() {
+    let console = Console::builder().width(18).tab_size(usize::MAX).build();
+    let reference = Console::builder().width(18).tab_size(64).build();
+    for source in [
+        "| [alpha\tomega](page) |\n| --- |\n| **first**\tlast |",
+        "> | Name |\n> | --- |\n> | [alpha\tomega](page) |\n> | tail |",
+        "| Name |\n| --- |\n| first |\n| second |\n| third |\n| fourth |\n| [alpha\tomega](page) |",
+    ] {
+        let markdown = Markdown::new(source);
+        for width in [1, 2, 3, 4, 8, 18] {
+            let options = console.options().update_width(width);
+            assert_eq!(
+                console.measure(&markdown, Some(options.clone())),
+                reference.measure(&markdown, Some(options.clone()))
+            );
+            for height in [None, Some(0), Some(1), Some(3), Some(6)] {
+                let options =
+                    height.map_or_else(|| options.clone(), |height| options.update_height(height));
+                let actual = Renderable::render(&markdown, &console, &options);
+                let expected = Renderable::render(&markdown, &reference, &options);
+                assert_eq!(
+                    actual, expected,
+                    "source={source:?}, width={width}, height={height:?}"
+                );
+                let plain: String = actual.iter().map(|segment| segment.text.as_ref()).collect();
+                assert!(!plain.contains('\t'));
+                assert!(plain.len() < 1024, "{plain:?}");
+                assert!(
+                    plain
+                        .lines()
+                        .all(|line| rich_rust::cells::cell_len(line) <= width)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn gfm_alerts_label_and_measure_each_kind_even_without_a_body() {
     let console = Console::builder().width(30).build();
     for (kind, title, color) in [

@@ -1887,10 +1887,11 @@ Natural width remains independent of an explicit height limit, and rules retain
 their available-width behavior. These are Rust composition APIs; full Python
 Markdown parity remains tracked separately.
 
-Prose tabs expand before wrapping and width measurement, including in headings,
-lists, blockquotes, links, ordinary inline code, and table cells. They use the active
-console's tab stops (eight by default); styles and hyperlinks extend across the
-expanded spaces. A zero console tab size uses the Markdown default of eight.
+Tab stops participate in width measurement without allocating their spaces.
+Prose, headings and table cells skip discarded tab runs within allocated widths,
+including ordinary scrolling output. They use the active console's tab stops
+(eight by default); styles and hyperlinks extend across retained spaces.
+A zero console tab size uses eight, and natural-width rendering retains all spaces.
 
 Footnote references share one number across Unicode case variants, so `[^NOTE]`
 and `[^note]` resolve to the same definition. Source text and definition bodies

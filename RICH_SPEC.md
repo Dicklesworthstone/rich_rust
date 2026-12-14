@@ -3331,10 +3331,14 @@ padding, borders, fixed-width and available-width behavior. Later hidden rows
 still contribute natural widths without retaining another full table body;
 parsing and the cached source events continue to cover the whole document.
 
-Markdown expands prose tabs before measuring or wrapping an inline run, retaining
-style and hyperlink boundaries across inserted spaces. The active console's tab
-size applies to prose, headings and table cells; standalone rendering and a zero
-console setting use eight-cell stops. Container prefixes retain their own width.
+Markdown measures tab stops without expanding them. Allocated prose and headings
+defer expansion to width-aware Text layout in scrolling and clipped output.
+Table cells retain tabs through column allocation, and hidden rows contribute
+measurements without expanded spaces. Discarded tab runs are skipped while
+visible styles and hyperlinks remain intact. Natural-width output retains all
+spaces. The active console's tab size applies to prose, headings and table cells;
+standalone rendering and a zero console setting use eight-cell stops. Container
+prefixes retain their own width.
 Code blocks and explicitly syntax-highlighted inline code retain their Syntax
 tab policy. Footnote labels use the parser's Unicode case folding once during
 document parsing, so references and definitions share stable numbers through
