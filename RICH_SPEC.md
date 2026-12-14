@@ -3087,7 +3087,17 @@ features (not planned) from **planned-but-not-yet-implemented** features.
 | Console export (HTML/SVG) | Implemented (Rich-style templates + optional window chrome; `export_html_with_options` / `export_svg_with_options` for advanced knobs) |
 | Password prompts | Implemented (`Prompt::password(true)`; terminal echo suppression, bounded input, exact password whitespace, hidden defaults, and release of owned raw mode). `ask_from` accepts caller-controlled buffered input and does not manage its terminal echo. |
 | Typed prompts | Implemented (`TypedPrompt<T: FromStr>`, `IntPrompt` for `i64`, and `FloatPrompt` for `f64`). Each entered value parses once; typed validation also checks exact cloned defaults. Parsing failures retry without exposing input or parser errors. Noninteractive defaults are validated without I/O; only setting a default requires `Clone + Display`. |
-| Choice prompts | Implemented (`Select`, `Choice`; defaults resolve to canonical values, unknown defaults fail before input/output, and displayed choice/default text remains literal). `Confirm` renders literal `[y/n]`, `[Y/n]`, and `[y/N]` hints alongside its optionally styled label, preserving the visible Enter default through retries. |
+| Choice prompts | Implemented. `Prompt` and `TypedPrompt` accept inline candidate strings with configurable case sensitivity and hint visibility. `Select` and `Choice` provide numbered choices; defaults resolve to canonical values, unknown defaults fail before input/output, and displayed choice/default text remains literal. `Confirm` renders literal `[y/n]`, `[Y/n]`, and `[y/N]` hints alongside its optionally styled label, preserving the visible Enter default through retries. |
+
+Inline choices constrain entered answers before validation and typed parsing.
+Matching is case-sensitive by default; optional Unicode lowercase matching
+selects the first configured spelling. Repeated `choices` calls append candidates,
+and explicitly empty choices reject entered answers. Ordinary input is trimmed;
+password input retains exact whitespace. Selected defaults bypass choice matching
+and preserve their configured identity, while custom validators still apply.
+Choice hints are literal, and hiding them does not disable validation. Password
+mode conceals candidates and defaults in hints and Debug output; built-in choice
+errors do not include the submitted value or candidate strings.
 
 `Console::input` and `input_from` read one UTF-8 line even with redirected
 output. They preserve whitespace except for one LF or CRLF and accept an

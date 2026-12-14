@@ -881,6 +881,9 @@ type PromptValidator = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 pub struct Prompt {
     label: String,
     default: Option<String>,
+    choices: Option<Vec<String>>,
+    case_sensitive: bool,
+    show_choices: bool,
     allow_empty: bool,
     show_default: bool,
     markup: bool,
@@ -891,16 +894,22 @@ pub struct Prompt {
 
 impl std::fmt::Debug for Prompt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Prompt")
-            .field("label", &self.label)
-            .field(
-                "default",
-                &self.default.as_deref().map(
-                    |value| {
-                        if self.password { "<redacted>" } else { value }
-                    },
-                ),
-            )
+        let mut debug = f.debug_struct("Prompt");
+        debug.field("label", &self.label).field(
+            "default",
+            &self
+                .default
+                .as_deref()
+                .map(|value| if self.password { "<redacted>" } else { value }),
+        );
+        if self.password {
+            debug.field("choices", &self.choices.as_ref().map(|_| "<redacted>"));
+        } else {
+            debug.field("choices", &self.choices);
+        }
+        debug
+            .field("case_sensitive", &self.case_sensitive)
+            .field("show_choices", &self.show_choices)
             .field("allow_empty", &self.allow_empty)
             .field("show_default", &self.show_default)
             .field("markup", &self.markup)
@@ -918,6 +927,9 @@ impl Prompt {
         Self {
             label: label.into(),
             default: None,
+            choices: None,
+            case_sensitive: true,
+            show_choices: true,
             allow_empty: false,
             show_default: true,
             markup: true,
@@ -931,6 +943,45 @@ impl Prompt {
     #[must_use]
     pub fn default(mut self, default: impl Into<String>) -> Self {
         self.default = Some(default.into());
+        self
+    }
+
+    /// Restrict entered responses to these literal strings.
+    ///
+    /// Repeated calls add choices in order. Matching is case-sensitive by
+    /// default; [`Self::case_sensitive(false)`](Self::case_sensitive) returns the
+    /// first matching choice with its configured spelling. Ordinary input is
+    /// trimmed at both ends for matching; passwords retain exact whitespace.
+    /// Validators receive the selected choice, and rejected input re-prompts.
+    ///
+    /// Like Python Rich, selecting an explicit default bypasses the choices;
+    /// unlike Python Rich, the configured validator still checks that default.
+    /// An empty list rejects all entered responses but still permits a default.
+    #[must_use]
+    pub fn choices<I, C>(mut self, choices: I) -> Self
+    where
+        I: IntoIterator<Item = C>,
+        C: Into<String>,
+    {
+        self.choices
+            .get_or_insert_with(Vec::new)
+            .extend(choices.into_iter().map(Into::into));
+        self
+    }
+
+    /// Match choices with exact case (the default) or Unicode lowercase forms.
+    /// Case-insensitive matches return the first configured choice's spelling.
+    #[must_use]
+    pub const fn case_sensitive(mut self, case_sensitive: bool) -> Self {
+        self.case_sensitive = case_sensitive;
+        self
+    }
+
+    /// Show literal choices beside the prompt label (enabled by default).
+    /// Password prompts never display choices, regardless of this setting.
+    #[must_use]
+    pub const fn show_choices(mut self, show_choices: bool) -> Self {
+        self.show_choices = show_choices;
         self
     }
 
@@ -959,7 +1010,8 @@ impl Prompt {
     ///
     /// Passwords retain their leading and trailing whitespace. Defaults are
     /// never displayed in this mode, including when `show_default(true)` is set,
-    /// and are redacted from this prompt's Debug representation.
+    /// and are redacted from this prompt's Debug representation. Configured
+    /// choices are also hidden from both the prompt and Debug output.
     ///
     /// [`Self::ask`] requires a terminal for secret input and never falls back to
     /// an echoing reader. Enter submits, Backspace removes one Unicode scalar,
@@ -1112,6 +1164,22 @@ impl Prompt {
         if value.is_empty() && !self.allow_empty && !uses_default {
             return Err("Input required.".to_string());
         }
+        let value = if !uses_default && let Some(choices) = &self.choices {
+            let input = if self.password { value } else { value.trim() };
+            let choice = if self.case_sensitive {
+                choices.iter().find(|choice| choice.as_str() == input)
+            } else {
+                let input_lower = input.to_lowercase();
+                choices
+                    .iter()
+                    .find(|choice| choice.to_lowercase() == input_lower)
+            };
+            choice
+                .map(String::as_str)
+                .ok_or_else(|| "Please select one of the available options.".to_string())?
+        } else {
+            value
+        };
         if let Some(validator) = &self.validator {
             validator(value)?;
         }
@@ -1120,6 +1188,20 @@ impl Prompt {
 
     fn print_prompt(&self, console: &Console, raw_mode: bool) -> io::Result<()> {
         let mut suffix = Text::new("");
+        if self.show_choices
+            && !self.password
+            && let Some(choices) = &self.choices
+            && !choices.is_empty()
+        {
+            suffix.append(" [");
+            for (index, choice) in choices.iter().enumerate() {
+                if index != 0 {
+                    suffix.append("/");
+                }
+                suffix.append(choice);
+            }
+            suffix.append("]");
+        }
         if self.show_default
             && !self.password
             && let Some(default) = &self.default
@@ -1245,6 +1327,41 @@ impl<T> TypedPrompt<T> {
             value,
             clone_value: T::clone,
         });
+        self
+    }
+
+    /// Restrict entered responses to literal strings, as with [`Prompt::choices`].
+    ///
+    /// A matching choice is parsed once through [`FromStr`], then checked by the
+    /// typed validator. Case-insensitive matches parse the canonical choice's
+    /// spelling, without parsing the submitted spelling first. This differs
+    /// from Python Rich's parse/check/reparse order and avoids duplicate parser
+    /// side effects. Choices impose no additional trait bounds on T.
+    ///
+    /// Selected defaults bypass choice matching and parsing. Their exact cloned
+    /// values still pass through the typed validator, even when their display
+    /// text is absent from the choices or cannot be parsed.
+    #[must_use]
+    pub fn choices<I, C>(mut self, choices: I) -> Self
+    where
+        I: IntoIterator<Item = C>,
+        C: Into<String>,
+    {
+        self.prompt = self.prompt.choices(choices);
+        self
+    }
+
+    /// Set the choice matching policy described by [`Prompt::case_sensitive`].
+    #[must_use]
+    pub const fn case_sensitive(mut self, case_sensitive: bool) -> Self {
+        self.prompt.case_sensitive = case_sensitive;
+        self
+    }
+
+    /// Show literal choices beside the label. Password choices stay hidden.
+    #[must_use]
+    pub const fn show_choices(mut self, show_choices: bool) -> Self {
+        self.prompt.show_choices = show_choices;
         self
     }
 

@@ -1403,6 +1403,34 @@ fn read_port(console: &Console) -> Result<u16, PromptError> {
 }
 ```
 
+String and typed prompts can also accept a fixed set of inline choices:
+
+```rust
+use rich_rust::prelude::*;
+
+fn read_environment(console: &Console) -> Result<String, PromptError> {
+    Prompt::new("Environment")
+        .choices(["Development", "Production"])
+        .case_sensitive(false)
+        .default("Development")
+        .ask(console)
+}
+
+fn read_service_port(console: &Console) -> Result<i64, PromptError> {
+    IntPrompt::new("Port").choices(["80", "443"]).default(443).ask(console)
+}
+```
+
+Choices are input strings, even for typed prompts, and match case-sensitively by
+default. Case-insensitive matching uses Unicode lowercase forms and returns the
+first matching choice's configured spelling before validation or typed parsing.
+Typed answers still parse once. Repeated `.choices(...)` calls append candidates;
+an explicitly empty choice set rejects entered answers. `.show_choices(false)`
+hides the literal `[Development/Production]` hint without removing validation.
+Selecting a default bypasses choice matching and preserves the configured value,
+while custom validators still apply. Password prompts preserve exact whitespace
+and hide candidate/default hints and their Debug values.
+
 All prompt families return `PromptError::Io` if displaying a question, choice,
 or validation message fails. They stop before consuming the next response;
 partial output may already be visible. Password prompts also restore any raw

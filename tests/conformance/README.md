@@ -192,6 +192,14 @@ are covered. Four `password_prompt_terminal` PTY scenarios supply no response an
 verify terminal restoration after failed output, including caller-owned raw mode.
 These are Rust I/O and terminal-lifecycle contracts; Python fixtures are unchanged.
 
+The twelve tests in `tests/prompt_choices.rs` exercise inline choices on string
+and typed prompts: Unicode case matching and canonical spellings, literal and
+hidden hints, one typed parse per accepted candidate, minimal generic bounds,
+exact selected defaults, custom validation, password whitespace and concealment,
+empty candidates, and input/output failures without consuming the next response.
+They establish the public Rust behavior without changing Python fixtures or
+claiming complete Python prompt-output parity.
+
 Status regressions in `tests/e2e_interactive.rs` check styled and literal
 messages, links, semantic spinner themes, explicit styles, manual refresh,
 stop/restart, concurrent updates and output failures. Spinner regressions in
