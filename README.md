@@ -688,11 +688,17 @@ console.print_renderable(&bar);
 
 Standalone bars adapt to their allocated width, including inside narrow panels.
 They keep the percentage or a visible bar ahead of long descriptions and optional
-transfer metrics. Styled Unicode descriptions and links survive cropping; tabs
-and newlines flatten to one row. Count advances saturate instead of overflowing,
-unrepresentable ETA estimates return `None`, and updating a completed bar below
-its total returns it to active progress. Count-based completion uses exact
-integers, even when adjacent large counts have the same floating-point representation.
+transfer metrics. Styled Unicode descriptions and links survive cropping; line
+breaks flatten to one row, and tab expansion materializes only the visible prefix
+and overflow lookahead. Finished-message strings use the rendering Console's tab
+settings; description Text retains its configured tab size.
+
+Known zero totals start complete. `update` and `update_bytes` maintain the same
+count, so ordinary and byte-specific advances can be mixed. `total_bytes` retains
+that count and immediately recalculates the percentage and completion state;
+increasing the total can reopen a completed transfer. Count advances saturate,
+unrepresentable ETA estimates return `None`, and completion uses exact integers,
+even when adjacent large counts have the same floating-point representation.
 
 Through `Console`, bars and built-in progress columns resolve their `bar.*` and
 `progress.*` defaults from the active theme on every render. Explicit component
@@ -758,7 +764,8 @@ Default rows reserve complete counts and percentages before allocating space to
 the description. If the counts cannot fit, they show a complete percentage;
 rows one to three cells wide use a small bar. Unknown totals show the complete
 count or a spinner when that count cannot fit. Narrow panels therefore keep
-useful status without cropping digits into a different count.
+useful status without cropping digits into a different count. Description
+normalization uses its final allocation, including for extreme tab stops.
 
 ### Custom Columns and Tracking
 

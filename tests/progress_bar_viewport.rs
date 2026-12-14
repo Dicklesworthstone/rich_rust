@@ -691,6 +691,166 @@ fn responsive_descriptions_keep_unicode_spans_and_hyperlinks() {
 }
 
 #[test]
+fn progress_labels_skip_hidden_tab_runs_in_default_and_configured_displays() {
+    use std::sync::Arc;
+
+    use rich_rust::renderables::progress::{DescriptionColumn, TaskFieldColumn};
+
+    let console = console(80).shared();
+    let link = "https://example.com/transfer";
+    let mut description =
+        Text::styled("界e\u{301}\tHIDDEN\r\nTAIL", Style::new().bold().link(link));
+    description.tab_size = usize::MAX;
+    description.stylize(0, 1, Style::new().underline());
+    let mut bar = ProgressBar::new().description(description.clone());
+    bar.set_progress(0.5);
+    let progress = Progress::new(console.clone());
+    let task = progress.add_task(description.clone(), Some(100));
+    progress.update(task, 50).unwrap();
+
+    for width in [0, 1, 2, 3, 4, 8, 16, 32, 80] {
+        let options = console.options().update_width(width).update_height(1);
+        for segments in [
+            bar.render(width),
+            Renderable::render(&progress, &console, &options),
+        ] {
+            let output = plain(&segments);
+            if width == 0 {
+                assert_eq!(output, "");
+                continue;
+            }
+            assert_single_bounded_row(&output, width);
+            assert!(!output.contains("HIDDEN"));
+            assert!(!output.contains("TAIL"));
+            if width >= 4 {
+                assert!(output.contains("50%"), "width={width}: {output:?}");
+            }
+            for segment in segments
+                .iter()
+                .filter(|segment| segment.text.contains('界'))
+            {
+                let style = segment.style.as_ref().unwrap();
+                assert!(
+                    style
+                        .attributes
+                        .contains(Attributes::BOLD | Attributes::UNDERLINE)
+                );
+                assert_eq!(style.link.as_deref(), Some(link));
+            }
+        }
+    }
+
+    // Configured columns use Table's existing bounded text path. Both task
+    // descriptions and fields must remain safe when replacing default rows.
+    progress.set_field(task, "file", description).unwrap();
+    progress.set_columns(vec![
+        Arc::new(DescriptionColumn),
+        Arc::new(TaskFieldColumn::new("file")),
+    ]);
+    for width in [1, 8, 32, 80] {
+        let options = console.options().update_width(width).update_height(1);
+        let output = plain(&Renderable::render(&progress, &console, &options));
+        assert_single_bounded_row(&output, width);
+        assert!(!output.contains("HIDDEN"));
+        assert!(!output.contains("TAIL"));
+    }
+
+    progress.reset_columns();
+    let panel = Panel::default().with_renderable(progress);
+    let output = console.export_renderable_text(&panel);
+    assert!(output.contains("50%"));
+    assert!(output.lines().all(|line| cell_len(line) <= 80));
+    assert!(!output.contains("HIDDEN"));
+}
+
+#[test]
+fn bounded_progress_labels_retain_exact_styled_normalization_across_resizes() {
+    let base = Style::new()
+        .color_str("red")
+        .unwrap()
+        .link("https://example.com/source");
+    let first = Style::new().underline();
+    let middle = Style::new().italic();
+    let last = Style::new().bold().link("https://example.com/last");
+    let mut source = Text::styled("界e\u{301}\t中\r\nZ\tQ", base.clone());
+    source.tab_size = 4;
+    source.stylize(0, 1, first.clone());
+    source.stylize(3, 5, middle.clone());
+    source.stylize(8, 10, last.clone());
+
+    // The first tab starts at cell 3 and the second at cell 8. CRLF contributes
+    // one plain space; explicit source spans map to the expanded positions.
+    let mut expanded = Text::styled("界e\u{301} 中 Z    Q", base);
+    expanded.stylize(0, 1, first);
+    expanded.stylize(3, 5, middle);
+    expanded.stylize(7, 12, last);
+
+    let mut source_bar = ProgressBar::new().description(source.clone());
+    let mut expanded_bar = ProgressBar::new().description(expanded.clone());
+    source_bar.set_progress(0.5);
+    expanded_bar.set_progress(0.5);
+    let console = console(80).shared();
+    let source_progress = Progress::new(console.clone());
+    let expanded_progress = Progress::new(console.clone());
+    let source_task = source_progress.add_task(source, Some(100));
+    let expanded_task = expanded_progress.add_task(expanded, Some(100));
+    source_progress.update(source_task, 50).unwrap();
+    expanded_progress.update(expanded_task, 50).unwrap();
+
+    let styled_characters = |segments: &[Segment<'_>]| {
+        segments
+            .iter()
+            .flat_map(|segment| {
+                segment
+                    .text
+                    .chars()
+                    .map(move |character| (character, segment.style.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    for width in [80, 1, 2, 3, 4, 8, 12, 32, 80] {
+        assert_eq!(
+            styled_characters(&source_bar.render(width)),
+            styled_characters(&expanded_bar.render(width)),
+            "standalone width={width}"
+        );
+        let options = console.options().update_width(width).update_height(1);
+        assert_eq!(
+            styled_characters(&Renderable::render(&source_progress, &console, &options)),
+            styled_characters(&Renderable::render(&expanded_progress, &console, &options)),
+            "shared width={width}"
+        );
+    }
+}
+
+#[test]
+fn finished_progress_messages_use_active_console_tab_stops() {
+    let mut bar = ProgressBar::new().finished_message("界\tDone");
+    bar.finish();
+    assert_eq!(bar.render_plain(80), "✓ 界      Done\n");
+    for (tab_size, expected) in [(4, "✓ 界  Done\n"), (0, "✓ 界 Done\n")] {
+        let console = Console::builder()
+            .force_terminal(false)
+            .width(80)
+            .tab_size(tab_size)
+            .file(Box::new(std::io::sink()))
+            .build();
+        assert_eq!(console.export_renderable_text(&bar), expected);
+    }
+    let console = Console::builder()
+        .force_terminal(false)
+        .width(12)
+        .tab_size(usize::MAX)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let output = console.export_renderable_text(&bar);
+    assert_single_bounded_row(&output, 12);
+    assert!(output.starts_with("✓ 界"));
+    assert!(output.ends_with("...\n"));
+    assert!(!output.contains("Done"));
+}
+
+#[test]
 fn finished_messages_obey_the_available_width() {
     let mut bar = ProgressBar::new().finished_message("Downloaded 界界 files successfully");
     bar.finish();
@@ -734,6 +894,101 @@ fn updating_completed_bars_reopens_the_live_progress_display() {
     assert!(bytes.render_plain(80).contains("Finished"));
     bytes.update_bytes(25);
     assert_reopened(&bytes);
+}
+
+#[test]
+fn zero_totals_complete_empty_bars_and_downloads_without_an_update() {
+    for mut bar in [
+        ProgressBar::with_total(0),
+        ProgressBar::for_download(0),
+        ProgressBar::new().total_bytes(0),
+    ] {
+        assert!(bar.is_finished());
+        assert_eq!(bar.progress(), 1.0);
+        assert_eq!(bar.eta(), None);
+        assert!(bar.render_plain(80).contains("100%"));
+        bar.update(0);
+        assert!(bar.is_finished());
+        bar.advance(1);
+        assert!(bar.is_finished());
+        assert_eq!(bar.progress(), 1.0);
+        bar = bar.finished_message("Nothing to transfer");
+        assert_eq!(bar.render_plain(80), "✓ Nothing to transfer\n");
+    }
+
+    let progress = Progress::new(console(80).shared());
+    let task = progress.add_task("Empty", Some(0));
+    let snapshot = progress.task(task).unwrap();
+    assert!(snapshot.finished);
+    assert_eq!(snapshot.completed, 0);
+    assert_eq!(snapshot.percentage(), 100.0);
+}
+
+#[test]
+fn changing_download_totals_reconciles_completion_without_losing_counts() {
+    let mut bar = ProgressBar::for_download(100).finished_message("Finished");
+    bar.update_bytes(100);
+    assert!(bar.is_finished());
+    for (total, fraction, finished) in [
+        (200, 0.5, false),
+        (50, 1.0, true),
+        (0, 1.0, true),
+        (400, 0.25, false),
+    ] {
+        bar = bar.total_bytes(total);
+        assert_eq!(bar.total_bytes_value(), Some(total));
+        assert_eq!(bar.transferred_bytes(), 100);
+        assert_eq!(bar.progress(), fraction);
+        assert_eq!(bar.is_finished(), finished);
+        assert_eq!(bar.render_plain(80).contains("Finished"), finished);
+    }
+
+    // Generic count updates and byte-specific updates describe the same work
+    // once a byte total is configured, including subsequent advances.
+    bar.update(40);
+    assert_eq!(bar.transferred_bytes(), 40);
+    assert_eq!(bar.progress(), 0.1);
+    bar.advance_bytes(10);
+    assert_eq!(bar.transferred_bytes(), 50);
+    assert_eq!(bar.progress(), 0.125);
+    bar.advance(50);
+    assert_eq!(bar.transferred_bytes(), 100);
+    assert_eq!(bar.progress(), 0.25);
+    assert!(bar.render_plain(100).contains("100 bytes/400 bytes"));
+
+    let mut late_total = ProgressBar::new();
+    late_total.update_bytes(25);
+    late_total = late_total.total_bytes(100);
+    assert_eq!(late_total.transferred_bytes(), 25);
+    assert_eq!(late_total.progress(), 0.25);
+
+    let mut converted = ProgressBar::with_total(200);
+    converted.update(50);
+    converted = converted.total_bytes(100);
+    assert_eq!(converted.transferred_bytes(), 50);
+    assert_eq!(converted.progress(), 0.5);
+
+    let mut count_total = ProgressBar::with_total(100);
+    count_total.update_bytes(25);
+    assert_eq!(count_total.transferred_bytes(), 25);
+    assert_eq!(count_total.progress(), 0.25);
+    count_total.advance(5);
+    count_total.advance_bytes(5);
+    assert_eq!(count_total.transferred_bytes(), 35);
+    assert_eq!(count_total.progress(), 0.35);
+    count_total = count_total.total_bytes(200);
+    assert_eq!(count_total.transferred_bytes(), 35);
+    assert_eq!(count_total.progress(), 0.175);
+
+    // Exact integer completion survives a denominator change near u64::MAX.
+    converted.update_bytes(u64::MAX - 1);
+    converted = converted.total_bytes(u64::MAX);
+    assert_eq!(converted.transferred_bytes(), u64::MAX - 1);
+    assert!(!converted.is_finished());
+    assert!(converted.progress() < 1.0);
+    converted.advance(1);
+    assert_eq!(converted.transferred_bytes(), u64::MAX);
+    assert!(converted.is_finished());
 }
 
 #[test]

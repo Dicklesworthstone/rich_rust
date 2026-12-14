@@ -3155,7 +3155,7 @@ or exact Python scoped-lifetime parity.
 The following were previously listed as Phase 2+ items and are **now implemented**
 in `rich_rust` (some behind feature flags):
 
-- Progress bars & spinners (`renderables::progress`): standalone bars prioritize visible progress within allocated cells, preserve styled descriptions and links, and bound optional fields and finished messages. Counters saturate, count-based completion uses exact integer comparisons, and ETA conversion handles out-of-range estimates without panicking.
+- Progress bars & spinners (`renderables::progress`): standalone bars prioritize visible progress within allocated cells, preserve styled descriptions and links, and bound optional fields and finished messages. Known zero totals start complete. Count and byte updates share accounting; changing a byte total retains the count and immediately recomputes completion, reopening work when appropriate. Counters saturate, count-based completion uses exact integer comparisons, and ETA conversion handles out-of-range estimates without panicking.
 - Emoji code replacement (`:name:`) and `Emoji` renderable (`emoji`, `renderables::emoji`)
 - Syntax highlighting (feature `syntax`, `renderables::syntax`): source tabs/newlines reach the lexer before display formatting; common indentation can be removed with `dedent(true)` without renumbering excerpts. Unit, E2E, and unchanged Python reference cases cover these behaviors.
 - Markdown rendering (feature `markdown`, `renderables::markdown`): configurable block/inline code themes and an inline lexer when `syntax` is also enabled; explicit block styles overlay highlighted code and padding. Code blocks reserve padding before wrapping and preserve source characters, literal spaces, blank rows, and four-cell tab stops. Markdown-only builds retain styled-text fallback with the same block geometry. All-feature and Markdown-only E2E suites pass. Narrow fenced-code wrapping intentionally corrects Python Rich 13.9.4 source loss; the original fixture is retained alongside an independently generated strict plain/ANSI reference.
@@ -3403,7 +3403,13 @@ before assigning description width. If the full status cannot fit, the row uses
 a complete percentage; widths of one to three cells use a determinate bar.
 Unknown-total rows retain the complete count or replace it with a spinner when
 the count cannot fit. Descriptions flatten CR/LF and tabs, retain styled Unicode
-spans and hyperlinks, and stay within the allocated cell width.
+spans and hyperlinks, and stay within the allocated cell width. Standalone bars
+and default shared rows normalize only the needed source prefix, then expand
+tabs through Text's visible-row cursor. One overflowing character is retained
+for final cropping or ellipsis. Explicit description tab sizes remain effective;
+zero uses one-cell stops. Plain finished-message strings use the rendering
+Console's tab setting, with the same zero fallback. Stored task descriptions
+and snapshots retain their complete source Text.
 
 Console-rendered bars resolve `bar.complete`, `bar.finished`, `bar.back`, and
 `bar.pulse` at render time. Built-in text, spinner, time, file-size, download, and

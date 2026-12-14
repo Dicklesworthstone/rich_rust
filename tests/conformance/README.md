@@ -249,11 +249,17 @@ specify active and scoped Console themes, explicit empty style overrides,
 standalone palettes, metadata retention, the custom `render_with_console` hook,
 unlocked callbacks, and exact integer completion for task bars.
 
-The 17 public API cases in `tests/progress_bar_viewport.rs` cover standalone
+The public API cases in `tests/progress_bar_viewport.rs` cover standalone
 viewport/numeric behavior and shared rows that retain complete counts or use a
 percentage, tiny bar, or unknown-total spinner. They also check wide-format
-stability, semantic styles, Unicode descriptions and links, and narrow Panels.
-These Rust regressions do not alter Python fixture expectations.
+stability, semantic styles, Unicode descriptions and links, narrow Panels,
+maximum-size tab stops, exact styled CRLF/tab normalization across resizes, and
+Console tab settings for finished messages. Completion regressions exercise
+empty totals, changing denominators, mixed count/byte updates, builder ordering,
+and exact integer completion near `u64::MAX`. The inline
+`progress_labels_bound_tab_materialization_to_the_viewport` case checks the
+intermediate label size using a moderate tab stop. These Rust regressions do not
+alter Python fixture expectations.
 
 `src/renderables/progress/tracking.rs` exercises consumed items, short transfers,
 buffered/vectored I/O, seeks, errors, interruptions, task removal, counter overflow,

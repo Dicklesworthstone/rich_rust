@@ -899,14 +899,17 @@ impl ProgressBar {
     }
 
     /// Create a progress bar with a known total.
+    /// A zero total is already complete.
     #[must_use]
     pub fn with_total(total: u64) -> Self {
-        Self {
+        let mut bar = Self {
             total: Some(total),
             show_eta: true,
             start_time: Some(Instant::now()),
             ..Self::default()
-        }
+        };
+        bar.update(0);
+        bar
     }
 
     /// Set the bar width.
@@ -1024,21 +1027,22 @@ impl ProgressBar {
     /// Update progress with current/total counts.
     ///
     /// Updating below the known total clears the finished state.
+    /// Count and byte update methods refer to the same completed work, so this
+    /// also updates the byte count if file-transfer metrics are displayed.
     pub fn update(&mut self, current: u64) {
         self.current = current;
+        self.transferred_bytes = current;
         self.set_count_progress(current, self.total);
     }
 
     fn set_count_progress(&mut self, current: u64, total: Option<u64>) {
-        if let Some(total) = total
-            && total > 0
-        {
+        if let Some(total) = total {
             self.is_finished = current >= total;
-            #[allow(clippy::cast_precision_loss)]
-            let fraction = (current as f64) / (total as f64);
             self.completed = if self.is_finished {
                 1.0
             } else {
+                #[allow(clippy::cast_precision_loss)]
+                let fraction = (current as f64) / (total as f64);
                 // Large adjacent integers can round to the same f64. Keep an
                 // incomplete count below 100% despite that loss of precision.
                 fraction.min(f64::from_bits(1.0_f64.to_bits() - 1))
@@ -1118,7 +1122,8 @@ impl ProgressBar {
 
     /// Create a progress bar for file transfers with a known total size.
     ///
-    /// This automatically enables file size display and transfer speed.
+    /// This automatically enables file size display and transfer speed. An
+    /// empty transfer is already complete.
     ///
     /// # Example
     ///
@@ -1130,7 +1135,7 @@ impl ProgressBar {
     /// ```
     #[must_use]
     pub fn for_download(total_bytes: u64) -> Self {
-        Self {
+        let mut bar = Self {
             total_bytes: Some(total_bytes),
             total: Some(total_bytes),
             show_file_size: true,
@@ -1139,14 +1144,20 @@ impl ProgressBar {
             show_eta: true,
             start_time: Some(Instant::now()),
             ..Self::default()
-        }
+        };
+        bar.update_bytes(0);
+        bar
     }
 
     /// Set the total bytes for file transfer progress.
+    ///
+    /// Retain the current count and recompute completion immediately. Increasing
+    /// the total can reopen a completed transfer; a zero total completes it.
     #[must_use]
     pub fn total_bytes(mut self, bytes: u64) -> Self {
         self.total_bytes = Some(bytes);
         self.total = Some(bytes);
+        self.update(self.current);
         self
     }
 
@@ -1178,11 +1189,10 @@ impl ProgressBar {
 
     /// Update the transferred bytes and recalculate progress.
     ///
-    /// Updating below the known total clears the finished state.
+    /// Updating below the known total clears the finished state. A total set by
+    /// [`Self::with_total`] is also used when byte display is not configured yet.
     pub fn update_bytes(&mut self, bytes: u64) {
-        self.transferred_bytes = bytes;
-        self.current = bytes;
-        self.set_count_progress(bytes, self.total_bytes);
+        self.update(bytes);
     }
 
     /// Advance the transferred bytes by a delta, saturating at `u64::MAX`.
@@ -1312,7 +1322,11 @@ impl ProgressBar {
             let message = if available_width == 1 {
                 "✓".to_string()
             } else {
-                let mut message = Self::single_line_text(&Text::new(msg));
+                let mut message = Text::new(msg);
+                if let Some(console) = console {
+                    message.tab_size = console.tab_size();
+                }
+                let mut message = Self::single_line_text(&message, available_width - 2);
                 message.truncate(available_width - 2, OverflowMethod::Ellipsis, false);
                 format!("✓ {}", message.plain())
             };
@@ -1322,7 +1336,10 @@ impl ProgressBar {
             ];
         }
 
-        let mut description = self.description.as_ref().map(Self::single_line_text);
+        let mut description = self
+            .description
+            .as_ref()
+            .map(|text| Self::single_line_text(text, available_width));
         if let Some(description) = &mut description {
             description.set_style(
                 progress_style(None, console, "progress.description", "none")
@@ -1575,27 +1592,72 @@ impl ProgressBar {
         (bar_width, show_brackets, status)
     }
 
-    /// Normalize a label without discarding its base style or span metadata.
-    fn single_line_text(text: &Text) -> Text {
-        if !text.plain().contains(['\r', '\n']) {
-            return text.expand_tabs(text.tab_size.max(1));
+    /// Normalize only the prefix needed for one row, retaining one overflow
+    /// character for the caller's final ellipsis and all visible span metadata.
+    fn single_line_text(text: &Text, width: usize) -> Text {
+        if width == 0 {
+            return text.blank_copy();
         }
 
-        let mut line = text.blank_copy();
-        let mut start = 0;
+        // Every tab occupies at least one cell. This lower bound lets us
+        // discard an offscreen source suffix before normalizing its newlines
+        // or cloning it. Actual tab expansion uses Text's visible-row cursor.
+        let mut source_end = 0;
+        let mut minimum_width = 0usize;
+        let mut line_breaks = false;
         let mut previous_cr = false;
         for (index, character) in text.plain().chars().enumerate() {
-            if matches!(character, '\r' | '\n') {
-                line.append_text(&text.slice(start, index));
-                if character != '\n' || !previous_cr {
-                    line.append(" ");
+            let cells = match character {
+                '\r' | '\n' => {
+                    line_breaks = true;
+                    usize::from(character != '\n' || !previous_cr)
                 }
-                start = index + 1;
-            }
+                '\t' => 1,
+                _ => crate::cells::get_character_cell_size(character),
+            };
+            minimum_width = minimum_width.saturating_add(cells);
+            source_end = index + 1;
             previous_cr = character == '\r';
+            if minimum_width > width {
+                break;
+            }
         }
-        line.append_text(&text.slice(start, text.len()));
-        line.expand_tabs(text.tab_size.max(1))
+
+        let mut normalized = if line_breaks {
+            let mut line = text.blank_copy();
+            let mut start = 0;
+            let mut previous_cr = false;
+            for (index, character) in text.plain().chars().take(source_end).enumerate() {
+                if matches!(character, '\r' | '\n') {
+                    line.append_text(&text.slice(start, index));
+                    if character != '\n' || !previous_cr {
+                        line.append(" ");
+                    }
+                    start = index + 1;
+                }
+                previous_cr = character == '\r';
+            }
+            line.append_text(&text.slice(start, source_end));
+            Cow::Owned(line)
+        } else if source_end == text.len() {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(text.slice(0, source_end))
+        };
+        if normalized.tab_size == 0 {
+            normalized.to_mut().tab_size = 1;
+        }
+        normalized
+            .wrap_visible(
+                width,
+                1,
+                crate::text::JustifyMethod::Left,
+                OverflowMethod::Crop,
+                true,
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| text.blank_copy())
     }
 
     /// Render the progress bar as a plain string.
@@ -2502,11 +2564,6 @@ impl ProgressDisplay {
         if width == 0 {
             return Vec::new();
         }
-        let mut description = ProgressBar::single_line_text(&task.description);
-        description.set_style(
-            progress_style(None, console, "progress.description", "none")
-                .combine(task.description.style()),
-        );
         let status = task.total.map_or_else(
             || Text::new(task.completed.to_string()),
             |total| {
@@ -2543,6 +2600,11 @@ impl ProgressDisplay {
                 .saturating_sub(1)
                 .min(width / 3)
         };
+        let mut description = ProgressBar::single_line_text(&task.description, description_budget);
+        description.set_style(
+            progress_style(None, console, "progress.description", "none")
+                .combine(task.description.style()),
+        );
         description.truncate(description_budget, OverflowMethod::Ellipsis, false);
         let description_width = description.cell_len();
         let mut row: Vec<_> = if description_width > 0 {
@@ -3031,6 +3093,22 @@ mod tests {
     use crate::style::Attributes;
     use crate::theme::Theme;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn progress_labels_bound_tab_materialization_to_the_viewport() {
+        let mut text = Text::new("界\tHIDDEN");
+        // A moderate stop makes the pre-fix failure safe to run. The public
+        // viewport regression also covers a maximum-size stop.
+        text.tab_size = 16_384;
+        let visible = ProgressBar::single_line_text(&text, 8);
+        assert!(
+            visible.cell_len() <= 9,
+            "eight-cell label materialized {} cells",
+            visible.cell_len()
+        );
+        // Retain one overflow cell so later layout can still add an ellipsis.
+        assert_eq!(visible.plain(), "界       ");
+    }
 
     #[derive(Clone, Default)]
     struct ProgressOutput(Arc<Mutex<Vec<u8>>>);
