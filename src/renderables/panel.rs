@@ -11,7 +11,7 @@ use crate::renderables::Renderable;
 use crate::segment::{Segment, adjust_line_length, line_length, split_lines};
 use crate::style::Style;
 use crate::text::{JustifyMethod, OverflowMethod, Text};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 
 use super::padding::PaddingDimensions;
 
@@ -245,6 +245,10 @@ impl<'a> Panel<'a> {
 
     /// Set the title.
     ///
+    /// Captions occupy one border row: controls become spaces and tabs use
+    /// terminal-cell stops (a zero tab size selects eight). Styles and links
+    /// are preserved when the caption is normalized or clipped.
+    ///
     /// Passing a `&str` uses `Text::new()` and does **NOT** parse markup.
     /// For styled titles, pass a pre-styled `Text` (e.g. from
     /// [`crate::markup::render_or_plain`]).
@@ -280,6 +284,10 @@ impl<'a> Panel<'a> {
     }
 
     /// Set the subtitle.
+    ///
+    /// Captions occupy one border row: controls become spaces and tabs use
+    /// terminal-cell stops (a zero tab size selects eight). Styles and links
+    /// are preserved when the caption is normalized or clipped.
     ///
     /// Passing a `&str` uses `Text::new()` and does **NOT** parse markup.
     /// For styled subtitles, pass a pre-styled `Text` (e.g. from
@@ -337,7 +345,7 @@ impl<'a> Panel<'a> {
             .iter()
             .chain(&self.subtitle)
             .filter(|caption| !caption.is_empty())
-            .map(|caption| caption.cell_len().saturating_add(6))
+            .map(|caption| caption_cell_width(caption).saturating_add(6))
             .fold(content_width, usize::max)
     }
 
@@ -718,15 +726,14 @@ impl<'a> Panel<'a> {
             } else {
                 inner_width.saturating_sub(2)
             };
-            let title_text = if inner_width >= 2 {
-                if title.cell_len() > max_text_width {
-                    truncate_text_to_width(title, max_text_width)
+            let title_text = prepare_caption(
+                title,
+                if inner_width >= 2 {
+                    max_text_width
                 } else {
-                    title.clone()
-                }
-            } else {
-                truncate_text_to_width(title, inner_width)
-            };
+                    inner_width
+                },
+            );
 
             let title_width = title_text.cell_len();
             if inner_width < 2 {
@@ -839,15 +846,14 @@ impl<'a> Panel<'a> {
             } else {
                 inner_width.saturating_sub(2)
             };
-            let subtitle_text = if inner_width >= 2 {
-                if subtitle.cell_len() > max_text_width {
-                    truncate_text_to_width(subtitle, max_text_width)
+            let subtitle_text = prepare_caption(
+                subtitle,
+                if inner_width >= 2 {
+                    max_text_width
                 } else {
-                    subtitle.clone()
-                }
-            } else {
-                truncate_text_to_width(subtitle, inner_width)
-            };
+                    inner_width
+                },
+            );
 
             let subtitle_width = subtitle_text.cell_len();
             if inner_width < 2 {
@@ -1075,11 +1081,70 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
     }
 }
 
-/// Truncate a Text object to a maximum cell width with ellipsis.
-fn truncate_text_to_width(text: &Text, max_width: usize) -> Text {
-    let mut truncated = text.clone();
-    truncated.truncate(max_width, OverflowMethod::Ellipsis, false);
-    truncated
+/// Measure normalized captions without allocating expanded tab stops.
+fn caption_cell_width(text: &Text) -> usize {
+    let tab_size = if text.tab_size == 0 { 8 } else { text.tab_size };
+    text.plain().chars().fold(0usize, |column, character| {
+        column.saturating_add(if character == '\t' {
+            tab_size - column % tab_size
+        } else if character.is_control() {
+            1
+        } else {
+            crate::cells::get_character_cell_size(character)
+        })
+    })
+}
+
+/// Lay out one border row, retaining only the visible prefix and lookahead.
+fn prepare_caption(text: &Text, max_width: usize) -> Text {
+    let mut normalized = if text
+        .plain()
+        .chars()
+        .any(|character| character.is_control() && character != '\t')
+    {
+        let mut normalized = text.blank_copy();
+        normalized.append(
+            &text
+                .plain()
+                .chars()
+                .map(|character| {
+                    if character.is_control() && character != '\t' {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .collect::<String>(),
+        );
+        // Replacement is one character for one character, so span offsets
+        // remain valid until the shared Text path expands styled tabs.
+        for span in text.spans() {
+            normalized.stylize(span.start, span.end, span.style.clone());
+        }
+        Cow::Owned(normalized)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if normalized.tab_size == 0 {
+        normalized.to_mut().tab_size = 8;
+    }
+    let mut visible = normalized
+        .wrap_visible_with_remainder(
+            max_width,
+            1,
+            JustifyMethod::Left,
+            OverflowMethod::Crop,
+            true,
+            text.style(),
+        )
+        .0
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| normalized.blank_copy());
+    // The shared bounded path retains one overflow character. Keep the
+    // established ellipsis behavior without expanding a potentially huge tab.
+    visible.truncate(max_width, OverflowMethod::Ellipsis, false);
+    visible
 }
 
 /// Create a panel with content that fits (doesn't expand).
@@ -1575,9 +1640,9 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_text_to_width() {
+    fn test_prepare_caption_preserves_ellipsis() {
         let text = Text::new("Hello World");
-        let truncated = truncate_text_to_width(&text, 5);
+        let truncated = prepare_caption(&text, 5);
         assert_eq!(truncated.plain(), "He...");
     }
 

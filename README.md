@@ -523,6 +523,12 @@ let panel = Panel::from_text("Important message here")
 console.print_renderable(&panel);
 ```
 
+Panel titles and subtitles stay within a single border row. Newlines and other
+control characters become spaces, and tabs use terminal cell stops while
+preserving styled spans and hyperlinks. Fitting panels measure that same caption
+geometry; narrow panels clip it with an ellipsis. Even very large tab settings
+expand only the visible prefix.
+
 ### 5. Print a Rule
 
 ```rust

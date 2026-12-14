@@ -2318,6 +2318,15 @@ impl Renderable for Padding {
 
 ### 10.3 Panel Data Structure
 
+Rust Panel titles and subtitles occupy a single border row. Non-tab control
+characters become spaces without changing their source character coordinates.
+Tabs expand at terminal-cell stops, using the caption's tab size (zero selects
+eight). Natural width measurement applies the same rules with saturating
+arithmetic. Rendering materializes only the available caption prefix and its
+clipping lookahead, preserving styles and hyperlinks through the existing
+ellipsis behavior. Caption controls cannot create extra panel rows or invalidate
+the enclosing Layout/Live geometry. Content rows retain their ordinary layout.
+
 ```rust
 struct Panel {
     renderable: Box<dyn Renderable>,

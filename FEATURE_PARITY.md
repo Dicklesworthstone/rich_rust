@@ -104,6 +104,14 @@ borrowed segments, print options, cycle-break results and Live ownership.
 
 ## Renderables (Structured Output)
 
+Panel titles and subtitles remain within one border row. Caption measurement and
+rendering share control-character normalization and terminal-cell tab stops;
+tab expansion is bounded by the available caption width. Styles and hyperlinks
+survive normalization, Unicode clipping and ellipsis. Public `panel_captions`
+regressions cover all alignments, repeated resizing, fitting Panel/Table/Layout
+composition, zero dimensions and extreme tab sizes without changing Python
+fixtures. These regressions await runtime validation after executor failures.
+
 Table and column highlighter settings apply to visible text cells. The Table
 unit tests exercise scoped theme changes, linked cells, header and footer
 overrides, and propagation of layout and highlighting options to measured
