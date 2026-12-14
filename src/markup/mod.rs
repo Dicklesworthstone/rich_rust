@@ -5,11 +5,12 @@
 
 use regex::Regex;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
 use crate::style::Style;
-use crate::text::Text;
+use crate::text::{Span, Text};
 
 /// Error type for markup parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +96,13 @@ fn encode_style(mut style: Style) -> Result<String, MarkupEncodeError> {
 }
 
 pub(crate) fn encode(text: &Text) -> Result<String, MarkupEncodeError> {
+    if text
+        .spans()
+        .iter()
+        .any(|span| span.style_definition().is_some())
+    {
+        return encode_deferred(text);
+    }
     let mut markup = String::with_capacity(text.plain().len());
     let mut active_tag = String::new();
     let mut run_start = 0;
@@ -123,6 +131,120 @@ pub(crate) fn encode(text: &Text) -> Result<String, MarkupEncodeError> {
         markup.push_str(&escape_before_tag(tail));
         markup.push_str("[/]");
     }
+    Ok(markup)
+}
+
+fn encode_span(span: &Span) -> Result<String, MarkupEncodeError> {
+    let Some(definition) = span.style_definition() else {
+        return encode_style(span.style.clone());
+    };
+    if !definition.is_empty()
+        && (!definition
+            .starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '#' | '@'))
+            || definition.contains(['[', ']'])
+            || parse_tag(definition).parameters.is_some())
+    {
+        return Err(MarkupEncodeError::Style);
+    }
+    let mut tag = definition.to_owned();
+    let overlay = encode_style(span.style_overlay().cloned().unwrap_or_default())?;
+    if !overlay.is_empty() {
+        if !tag.is_empty() {
+            tag.push(' ');
+        }
+        tag.push_str(&overlay);
+    }
+    Ok(tag)
+}
+
+/// Encode ordered layers rather than their concrete fallback. Reopening the
+/// differing suffix of the tag stack preserves crossing spans and precedence.
+fn encode_deferred(text: &Text) -> Result<String, MarkupEncodeError> {
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let base = encode_style(text.style().clone())?;
+    let mut events: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    events.entry(0).or_default();
+    events.entry(text.len()).or_default();
+    for (index, span) in text.spans().iter().enumerate() {
+        let end = span.end.min(text.len());
+        if span.start < end {
+            events.entry(span.start).or_default().push((index, true));
+            events.entry(end).or_default().push((index, false));
+        }
+    }
+    let mut markup = String::with_capacity(text.plain().len());
+    let mut active: Vec<usize> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut span_tags: Vec<Option<String>> = vec![None; text.spans().len()];
+    let mut remaining = text.plain();
+    let mut char_pos = 0;
+    let mut byte_pos = 0;
+    let mut run_start = 0;
+    for (position, changes) in events {
+        if position > char_pos {
+            let bytes = if position == text.len() {
+                remaining.len()
+            } else {
+                remaining
+                    .char_indices()
+                    .nth(position - char_pos)
+                    .map_or(remaining.len(), |(offset, _)| offset)
+            };
+            remaining = &remaining[bytes..];
+            byte_pos += bytes;
+            char_pos = position;
+        }
+        for &(index, start) in &changes {
+            if !start {
+                active.retain(|&current| current != index);
+            }
+        }
+        for (index, start) in changes {
+            if start {
+                let insertion = active.partition_point(|&current| current < index);
+                active.insert(insertion, index);
+            }
+        }
+        let mut next_tags = Vec::new();
+        if position < text.len() {
+            if !base.is_empty() {
+                next_tags.push(base.clone());
+            }
+            for &index in &active {
+                let tag = if let Some(tag) = &span_tags[index] {
+                    tag.clone()
+                } else {
+                    let tag = encode_span(&text.spans()[index])?;
+                    span_tags[index] = Some(tag.clone());
+                    tag
+                };
+                if !tag.is_empty() {
+                    next_tags.push(tag);
+                }
+            }
+        }
+        if tags != next_tags {
+            markup.push_str(&escape_before_tag(&text.plain()[run_start..byte_pos]));
+            let shared = tags
+                .iter()
+                .zip(&next_tags)
+                .take_while(|(left, right)| left == right)
+                .count();
+            for _ in shared..tags.len() {
+                markup.push_str("[/]");
+            }
+            for tag in &next_tags[shared..] {
+                markup.push('[');
+                markup.push_str(tag);
+                markup.push(']');
+            }
+            tags = next_tags;
+            run_start = byte_pos;
+        }
+    }
+    markup.push_str(&escape(&text.plain()[run_start..]));
     Ok(markup)
 }
 
@@ -225,6 +347,9 @@ fn parse_tag(content: &str) -> Tag {
 
 /// Render markup string to a Text object.
 ///
+/// Tag definitions are retained for resolution by the active console at render
+/// time. Standalone text rendering uses the built-in style parser as a fallback.
+///
 /// # Examples
 ///
 /// ```ignore
@@ -233,7 +358,7 @@ fn parse_tag(content: &str) -> Tag {
 /// let text = render("[bold]Hello[/] [red]World[/]").unwrap();
 /// ```
 pub fn render(markup: &str) -> Result<Text, MarkupError> {
-    render_with_style_resolver(markup, |definition| {
+    render_markup_deferred(markup, false, |definition| {
         Style::parse(definition).unwrap_or_else(|_| Style::new())
     })
 }
@@ -241,7 +366,8 @@ pub fn render(markup: &str) -> Result<Text, MarkupError> {
 /// Render markup string to a Text object using a custom style resolver.
 ///
 /// The resolver is given the normalized tag name (see [`Style::normalize`]) and
-/// must return the style to apply to that tag.
+/// must return the style to apply to that tag. Styles are fixed at parsing time;
+/// later theme changes do not reinterpret the resulting spans.
 pub fn render_with_style_resolver<F>(markup: &str, resolve_style: F) -> Result<Text, MarkupError>
 where
     F: Fn(&str) -> Style,
@@ -269,6 +395,23 @@ pub(crate) fn render_markup(
     markup: &str,
     emoji: bool,
     resolve_style: impl Fn(&str) -> Style,
+) -> Result<Text, MarkupError> {
+    render_markup_impl(markup, emoji, resolve_style, false)
+}
+
+pub(crate) fn render_markup_deferred(
+    markup: &str,
+    emoji: bool,
+    resolve_style: impl Fn(&str) -> Style,
+) -> Result<Text, MarkupError> {
+    render_markup_impl(markup, emoji, resolve_style, true)
+}
+
+fn render_markup_impl(
+    markup: &str,
+    emoji: bool,
+    resolve_style: impl Fn(&str) -> Style,
+    deferred: bool,
 ) -> Result<Text, MarkupError> {
     // Optimization: if no '[', return plain text
     if !markup.contains('[') {
@@ -322,7 +465,21 @@ pub(crate) fn render_markup(
     for (start, end, tag) in tags {
         let end = end.unwrap_or(text.len());
         if start < end {
-            text.stylize(start, end, tag_to_style_with_resolver(&tag, &resolve_style));
+            let style = tag_to_style_with_resolver(&tag, &resolve_style);
+            if deferred {
+                let (definition, overlay) = if let Some(url) = &tag.parameters
+                    && let Some(prefix) = link_prefix(&tag.name)
+                {
+                    (prefix.to_owned(), Style::new().link(url))
+                } else {
+                    (tag.name, Style::null())
+                };
+                text.add_span(Span::with_deferred_style(
+                    start, end, definition, style, overlay,
+                ));
+            } else {
+                text.stylize(start, end, style);
+            }
         }
     }
 
@@ -407,6 +564,120 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn themed_characters(text: &Text, console: &crate::console::Console) -> Vec<(char, Style)> {
+        text.render_with_console(console, "")
+            .into_iter()
+            .flat_map(|segment| {
+                let style = segment.style.unwrap_or_default();
+                segment
+                    .text
+                    .chars()
+                    .map(|ch| (ch, style.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deferred_markup_re_resolves_names_while_explicit_resolvers_are_snapshots() {
+        use crate::console::Console;
+        use crate::theme::Theme;
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let resolver = |_: &str| {
+            calls.set(calls.get() + 1);
+            Style::parse("bold red").unwrap()
+        };
+        let markup = "[notice link=https://Example.test/A?q=ABC]x[/]";
+        let deferred = render_markup_deferred(markup, false, resolver).unwrap();
+        let eager = render_with_style_resolver(markup, resolver).unwrap();
+        assert_eq!(calls.get(), 2);
+        let fallback = eager.render("")[0].style.clone();
+        assert_eq!(deferred.render("")[0].style, fallback);
+        let console = Console::new();
+        let guard = console.use_theme(
+            Theme::from_style_definitions([("notice", "green")], true).unwrap(),
+            true,
+        );
+        let green = console.get_style("notice").color;
+        assert_eq!(themed_characters(&deferred, &console)[0].1.color, green);
+        assert_eq!(eager.render_with_console(&console, "")[0].style, fallback);
+        let mut frozen = deferred.clone();
+        frozen.resolve_styles(&console);
+        drop(guard);
+
+        let _replacement = console.use_theme(
+            Theme::from_style_definitions([("other", "blue")], false).unwrap(),
+            false,
+        );
+        let missing = &themed_characters(&deferred, &console)[0].1;
+        assert!(missing.color.is_none());
+        assert_eq!(missing.link.as_deref(), Some("https://Example.test/A?q=ABC"));
+        assert_eq!(themed_characters(&frozen, &console)[0].1.color, green);
+        assert_eq!(eager.render_with_console(&console, "")[0].style, fallback);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn markup_round_trip_retains_crossing_names_links_and_concrete_overlays() {
+        use crate::console::Console;
+        use crate::style::Attributes;
+        use crate::theme::Theme;
+
+        let mut text = render(
+            r"[outer link=https://Example.test/A?q=ABC]A\[x][inner]界[/outer link] B[/inner]",
+        )
+        .unwrap();
+        text.set_style(Style::new().underline());
+        text.stylize(1, 6, Style::new().not(Attributes::BOLD));
+        let encoded = text.to_markup().unwrap();
+        assert!(encoded.contains("outer link=https://Example.test/A?q=ABC"));
+        assert!(encoded.contains("[inner]"));
+        let decoded = render(&encoded).unwrap();
+        assert_eq!(decoded.plain(), "A[x]界 B");
+        let console = Console::new();
+        for (outer, inner) in [("bold red", "green"), ("italic blue", "bold yellow")] {
+            let _guard = console.use_theme(
+                Theme::from_style_definitions([("outer", outer), ("inner", inner)], true).unwrap(),
+                true,
+            );
+            assert_eq!(
+                themed_characters(&decoded, &console),
+                themed_characters(&text, &console),
+                "{encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_markup_encoding_preserves_literals_at_every_span_boundary() {
+        use crate::console::Console;
+        use crate::theme::Theme;
+
+        let console = Console::new();
+        let _guard = console.use_theme(
+            Theme::from_style_definitions([("notice", "bold red")], true).unwrap(),
+            true,
+        );
+        for plain in [r"\\[bold]", r"[/]\\", "界[🦀]\\"] {
+            for start in 0..=plain.chars().count() {
+                for end in start..=plain.chars().count() {
+                    let mut source = Text::new(plain);
+                    source.stylize_named(start, end, "notice");
+                    let encoded = source.to_markup().unwrap();
+                    let decoded = render(&encoded).unwrap();
+                    assert_eq!(decoded.plain(), plain, "{encoded:?}");
+                    assert_eq!(
+                        themed_characters(&decoded, &console),
+                        themed_characters(&source, &console),
+                        "{encoded:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_render_plain() {

@@ -180,7 +180,7 @@ impl Rule {
             // Each replacement occupies one source character, retaining
             // Unicode span coordinates before tabs are expanded.
             for span in title.spans() {
-                normalized.stylize(span.start, span.end, span.style.clone());
+                normalized.add_span(span.clone());
             }
             Cow::Owned(normalized)
         } else {
@@ -243,7 +243,11 @@ impl Rule {
                 .saturating_add(right_pad);
 
             if title_total_width > width {
-                segments.extend(title.render("").into_iter().map(Segment::into_owned));
+                segments.extend(
+                    super::render_prepared_text(&title, console)
+                        .into_iter()
+                        .map(Segment::into_owned),
+                );
                 segments.push(Segment::line());
                 return segments;
             }
@@ -268,7 +272,11 @@ impl Rule {
                     Some(title.style().clone()),
                 ));
             }
-            segments.extend(title.render("").into_iter().map(Segment::into_owned));
+            segments.extend(
+                super::render_prepared_text(&title, console)
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
             if right_pad > 0 {
                 segments.push(Segment::new(
                     " ".repeat(right_pad),

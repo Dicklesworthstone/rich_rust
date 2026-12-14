@@ -103,6 +103,14 @@ pub trait Renderable {
     fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>>;
 }
 
+/// Emit prepared text after layout, preserving the standalone style fallback.
+fn render_prepared_text<'a>(text: &'a Text, console: Option<&Console>) -> Vec<Segment<'a>> {
+    console.map_or_else(
+        || text.render(""),
+        |console| text.render_with_console(console, ""),
+    )
+}
+
 pub mod align;
 pub mod columns;
 pub mod constrain;
@@ -335,7 +343,11 @@ impl Renderable for Json {
                 if rows != 0 {
                     output.push(Segment::line());
                 }
-                output.extend(line.render("").into_iter().map(Segment::into_owned));
+                output.extend(
+                    render_prepared_text(&line, Some(console))
+                        .into_iter()
+                        .map(Segment::into_owned),
+                );
                 rows += 1;
                 if rows == height {
                     return output;

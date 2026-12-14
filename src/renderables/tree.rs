@@ -805,14 +805,12 @@ impl<'a> Tree<'a> {
             );
         }
 
-        // Resolve the label's overlapping spans before prepending an icon so
-        // that its base style and hyperlinks remain confined to the label.
-        for segment in text.render("") {
-            let mut style = segment.style.unwrap_or_default();
-            if let Some(highlight) = &self.highlight_style {
-                style = style.combine(highlight);
-            }
-            label.append_styled(segment.text.as_ref(), style);
+        // Keep deferred label spans intact until visible rows are emitted.
+        // append_text confines the label's own base and links to its content.
+        let label_start = label.len();
+        label.append_text(text);
+        if let Some(highlight) = &self.highlight_style {
+            label.stylize(label_start, label.len(), highlight.clone());
         }
         if node.has_children() && !node.is_expanded() {
             label.append_styled(" [...]", styles.guide.clone());
@@ -875,7 +873,7 @@ impl<'a> Tree<'a> {
                                 line.pad(content_width, label.justify);
                             }
                         }
-                        line.render("")
+                        line.render_with_console(state.console, "")
                             .into_iter()
                             .map(Segment::into_owned)
                             .collect()

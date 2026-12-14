@@ -411,7 +411,7 @@ impl<'a> Panel<'a> {
                     None,
                     height,
                     height_limit,
-                    console.safe_box(),
+                    console,
                     lines.clone(),
                 );
             }
@@ -424,7 +424,7 @@ impl<'a> Panel<'a> {
                         None,
                         height,
                         height_limit,
-                        console.safe_box(),
+                        console,
                         Vec::new(),
                     );
                 }
@@ -495,7 +495,7 @@ impl<'a> Panel<'a> {
             Some(width),
             height,
             height_limit,
-            console.safe_box(),
+            console,
             lines,
         )
     }
@@ -506,10 +506,10 @@ impl<'a> Panel<'a> {
         measured_width: Option<usize>,
         height: Option<usize>,
         height_limit: usize,
-        default_safe: bool,
+        console: &Console,
         mut content_lines: Vec<Vec<Segment<'s>>>,
     ) -> Vec<Segment<'s>> {
-        let box_chars = self.effective_box(default_safe);
+        let box_chars = self.effective_box(console.safe_box());
         let max_content_width = content_lines
             .iter()
             .map(|line| line_length(line))
@@ -541,7 +541,7 @@ impl<'a> Panel<'a> {
                     Some(self.border_style.clone()),
                 )]
             } else {
-                self.render_top_border(box_chars, inner_width)
+                self.render_top_border(box_chars, inner_width, console)
             };
             top.push(Segment::line());
             return top;
@@ -607,7 +607,7 @@ impl<'a> Panel<'a> {
         let mut segments = Vec::new();
 
         // Top border with optional title
-        segments.extend(self.render_top_border(box_chars, inner_width));
+        segments.extend(self.render_top_border(box_chars, inner_width, console));
         segments.push(Segment::line());
         let mut remaining = height_limit - 1;
 
@@ -709,7 +709,7 @@ impl<'a> Panel<'a> {
 
         // Bottom border with optional subtitle
         if remaining > 0 {
-            segments.extend(self.render_bottom_border(box_chars, inner_width));
+            segments.extend(self.render_bottom_border(box_chars, inner_width, console));
             segments.push(Segment::line());
         }
 
@@ -717,7 +717,12 @@ impl<'a> Panel<'a> {
     }
 
     /// Render the top border with optional title.
-    fn render_top_border(&self, box_chars: &BoxChars, inner_width: usize) -> Vec<Segment<'static>> {
+    fn render_top_border(
+        &self,
+        box_chars: &BoxChars,
+        inner_width: usize,
+        console: &Console,
+    ) -> Vec<Segment<'static>> {
         let border_style = Some(self.border_style.clone());
         if let Some(title) = &self.title {
             let mut segments = Vec::new();
@@ -743,7 +748,7 @@ impl<'a> Panel<'a> {
                 ));
                 segments.extend(
                     title_text
-                        .render("")
+                        .render_with_console(console, "")
                         .into_iter()
                         .map(super::super::segment::Segment::into_owned),
                 );
@@ -795,7 +800,7 @@ impl<'a> Panel<'a> {
             segments.push(Segment::new(" ", border_style.clone()));
             segments.extend(
                 title_text
-                    .render("")
+                    .render_with_console(console, "")
                     .into_iter()
                     .map(super::super::segment::Segment::into_owned),
             );
@@ -832,6 +837,7 @@ impl<'a> Panel<'a> {
         &self,
         box_chars: &BoxChars,
         inner_width: usize,
+        console: &Console,
     ) -> Vec<Segment<'static>> {
         let mut segments = Vec::new();
 
@@ -859,7 +865,7 @@ impl<'a> Panel<'a> {
             if inner_width < 2 {
                 segments.extend(
                     subtitle_text
-                        .render("")
+                        .render_with_console(console, "")
                         .into_iter()
                         .map(super::super::segment::Segment::into_owned),
                 );
@@ -898,7 +904,7 @@ impl<'a> Panel<'a> {
                 segments.push(Segment::new(" ", Some(subtitle_text.style().clone())));
                 segments.extend(
                     subtitle_text
-                        .render("")
+                        .render_with_console(console, "")
                         .into_iter()
                         .map(super::super::segment::Segment::into_owned),
                 );
@@ -1060,7 +1066,7 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
                 measured_width,
                 height,
                 height_limit,
-                console.safe_box(),
+                console,
                 Vec::new(),
             );
         }
@@ -1075,7 +1081,7 @@ impl<R: Renderable> Renderable for RenderablePanel<'_, R> {
             measured_width,
             height,
             height_limit,
-            console.safe_box(),
+            console,
             lines,
         )
     }
@@ -1119,7 +1125,7 @@ fn prepare_caption(text: &Text, max_width: usize) -> Text {
         // Replacement is one character for one character, so span offsets
         // remain valid until the shared Text path expands styled tabs.
         for span in text.spans() {
-            normalized.stylize(span.start, span.end, span.style.clone());
+            normalized.add_span(span.clone());
         }
         Cow::Owned(normalized)
     } else {

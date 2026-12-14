@@ -1450,7 +1450,11 @@ impl ProgressBar {
             if bar_width > 0 || !suffix.is_empty() {
                 description.append(" ");
             }
-            segments.extend(description.render("").into_iter().map(Segment::into_owned));
+            segments.extend(
+                super::render_prepared_text(&description, console)
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
         }
 
         // Render the bar
@@ -1631,7 +1635,13 @@ impl ProgressBar {
                 if matches!(character, '\r' | '\n') {
                     line.append_text(&text.slice(start, index));
                     if character != '\n' || !previous_cr {
+                        let replacement = line.len();
                         line.append(" ");
+                        for span in text.spans() {
+                            if span.start <= index && index < span.end {
+                                line.add_span(span.with_range(replacement, replacement + 1));
+                            }
+                        }
                     }
                     start = index + 1;
                 }
@@ -2608,8 +2618,7 @@ impl ProgressDisplay {
         description.truncate(description_budget, OverflowMethod::Ellipsis, false);
         let description_width = description.cell_len();
         let mut row: Vec<_> = if description_width > 0 {
-            description
-                .render("")
+            super::render_prepared_text(&description, console)
                 .into_iter()
                 .map(Segment::into_owned)
                 .collect()
@@ -3108,6 +3117,33 @@ mod tests {
         );
         // Retain one overflow cell so later layout can still add an ellipsis.
         assert_eq!(visible.plain(), "界       ");
+    }
+
+    #[test]
+    fn progress_label_normalization_preserves_deferred_styles_on_replaced_newlines() {
+        let text = Text::from_markup("[message]A\r\nB[/]").unwrap();
+        let normalized = ProgressBar::single_line_text(&text, 10);
+        assert_eq!(normalized.plain(), "A B");
+
+        for definition in [
+            "red link https://example.org/task",
+            "blue link https://example.org/task",
+        ] {
+            let console = Console::builder()
+                .theme(Theme::from_style_definitions([("message", definition)], true).unwrap())
+                .build();
+            let segments = normalized.render_with_console(&console, "");
+            let expected = Style::parse(definition).unwrap();
+            assert_eq!(
+                segments.iter().map(|segment| segment.text.as_ref()).collect::<String>(),
+                "A B"
+            );
+            assert!(
+                segments
+                    .iter()
+                    .all(|segment| segment.style.as_ref() == Some(&expected))
+            );
+        }
     }
 
     #[derive(Clone, Default)]

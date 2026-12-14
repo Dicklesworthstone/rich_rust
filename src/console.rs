@@ -2109,7 +2109,10 @@ impl Console {
     }
 
     /// Convert a string to styled text using the console's markup, emoji and
-    /// highlighter settings. The returned text is ready to compose or store.
+    /// highlighter settings. Markup definitions remain available for later
+    /// rendering with another active theme; the current styles are retained
+    /// as the fallback for standalone rendering. The returned text is ready
+    /// to compose or store.
     /// Layout, the print terminator and the overall print style apply at print time.
     #[must_use]
     pub fn render_str(&self, content: &str, options: &PrintOptions) -> Text {
@@ -2122,8 +2125,10 @@ impl Console {
             }
         };
         let mut text = if parse_markup {
-            markup::render_markup(content, self.emoji, |definition| self.get_style(definition))
-                .unwrap_or_else(|_| plain())
+            markup::render_markup_deferred(content, self.emoji, |definition| {
+                self.get_style(definition)
+            })
+            .unwrap_or_else(|_| plain())
         } else {
             plain()
         };

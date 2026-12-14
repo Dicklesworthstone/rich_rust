@@ -1635,6 +1635,7 @@ impl<'a> Table<'a> {
                 &styles.title,
                 self.title_justify,
                 segments.remaining_height(),
+                context.console,
             ));
             segments.push(Segment::line());
         }
@@ -1684,6 +1685,7 @@ impl<'a> Table<'a> {
                     &header_overrides,
                     RowLevel::HeadRow,
                     segments.remaining_height(),
+                    context.console,
                 ));
                 segments.push(Segment::line());
             }
@@ -1766,6 +1768,7 @@ impl<'a> Table<'a> {
                     &overrides,
                     RowLevel::Row,
                     segments.remaining_height(),
+                    context.console,
                 ));
                 segments.push(Segment::line());
             }
@@ -1851,6 +1854,7 @@ impl<'a> Table<'a> {
                     &footer_overrides,
                     RowLevel::FootRow,
                     segments.remaining_height(),
+                    context.console,
                 ));
                 segments.push(Segment::line());
             }
@@ -1888,6 +1892,7 @@ impl<'a> Table<'a> {
                 &styles.caption,
                 self.caption_justify,
                 segments.remaining_height(),
+                context.console,
             ));
             segments.push(Segment::line());
         }
@@ -1979,6 +1984,7 @@ impl<'a> Table<'a> {
         cell_overrides: &[Option<Style>],
         row_level: RowLevel,
         height: usize,
+        console: Option<&Console>,
     ) -> Vec<Segment<'static>> {
         let mut segments = Vec::new();
         let (_, padding_slots) = self.decoration_counts(widths.len());
@@ -2071,8 +2077,7 @@ impl<'a> Table<'a> {
                     line.set_style(combined_style.clone());
                 }
 
-                let segs: Vec<Segment<'static>> = line
-                    .render("")
+                let segs: Vec<Segment<'static>> = super::render_prepared_text(&line, console)
                     .into_iter()
                     .map(Segment::into_owned)
                     .collect();
@@ -2195,6 +2200,7 @@ impl<'a> Table<'a> {
                 cell_overrides,
                 row_level,
                 1,
+                None,
             ));
             segments.push(Segment::line());
         }
@@ -2208,6 +2214,7 @@ impl<'a> Table<'a> {
         style: &Style,
         justify: JustifyMethod,
         height: usize,
+        console: Option<&Console>,
     ) -> Vec<Segment<'static>> {
         if width == 0 {
             return Vec::new();
@@ -2241,7 +2248,11 @@ impl<'a> Table<'a> {
             }
             line.truncate(width, overflow, false);
             line.pad(width, justify);
-            segments.extend(line.render("").into_iter().map(Segment::into_owned));
+            segments.extend(
+                super::render_prepared_text(&line, console)
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
         }
         segments
     }

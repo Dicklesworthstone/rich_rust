@@ -269,7 +269,11 @@ impl<T: Debug + ?Sized, Storage: Borrow<T>> Pretty<'_, T, Storage> {
             if idx > 0 {
                 segments.push(Segment::line());
             }
-            segments.extend(line.render("").into_iter().map(Segment::into_owned));
+            segments.extend(
+                line.render_with_console(console, "")
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
         }
         segments
     }

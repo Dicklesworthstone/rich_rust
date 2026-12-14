@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Add, AddAssign, Range};
+use std::sync::Arc;
 
 use crate::ansi::AnsiDecoder;
 use crate::cells::cell_len;
@@ -60,14 +61,26 @@ pub struct SplitOptions {
 /// Spans use character indices (not byte indices) to define regions
 /// of styled text within a `Text` object. Spans can overlap, with
 /// later spans taking precedence during rendering.
+///
+/// Construct spans with [`Self::new`] or [`Self::named`]. Named spans retain
+/// their definition until rendering; their public `style` is the concrete
+/// fallback used without a console. Use a separate concrete span to overlay
+/// attributes on a named style.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     /// Start character index (inclusive).
     pub start: usize,
     /// End character index (exclusive).
     pub end: usize,
-    /// Style to apply to this span.
+    /// Concrete style, or the standalone fallback for a named style.
     pub style: Style,
+    deferred: Option<Arc<DeferredStyle>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeferredStyle {
+    definition: String,
+    overlay: Style,
 }
 
 impl Span {
@@ -78,6 +91,76 @@ impl Span {
             start: start.min(end),
             end: end.max(start),
             style,
+            deferred: None,
+        }
+    }
+
+    /// Create a span whose style definition is resolved by the rendering console.
+    ///
+    /// Without a console, the built-in parser supplies its concrete fallback.
+    /// Names absent from both the parser and the active theme have an empty style.
+    #[must_use]
+    pub fn named(start: usize, end: usize, definition: impl Into<String>) -> Self {
+        let definition = Style::normalize(&definition.into());
+        let fallback = Style::parse(&definition).unwrap_or_else(|_| Style::new());
+        Self::with_deferred_style(start, end, definition, fallback, Style::null())
+    }
+
+    pub(crate) fn with_deferred_style(
+        start: usize,
+        end: usize,
+        definition: String,
+        fallback: Style,
+        overlay: Style,
+    ) -> Self {
+        Self {
+            start: start.min(end),
+            end: end.max(start),
+            style: fallback,
+            deferred: Some(Arc::new(DeferredStyle {
+                definition,
+                overlay,
+            })),
+        }
+    }
+
+    /// Get the deferred definition, if this is a named span.
+    #[must_use]
+    pub fn style_definition(&self) -> Option<&str> {
+        self.deferred.as_ref().map(|style| style.definition.as_str())
+    }
+
+    pub(crate) fn style_overlay(&self) -> Option<&Style> {
+        self.deferred.as_ref().map(|style| &style.overlay)
+    }
+
+    /// Resolve this span against the console's current theme.
+    ///
+    /// A missing name does not reuse an earlier console's fallback. Explicit
+    /// `link=` markup overlays apply after resolving the named definition.
+    #[must_use]
+    pub fn resolved_style(&self, console: &Console) -> Style {
+        self.deferred.as_ref().map_or_else(
+            || self.style.clone(),
+            |style| {
+                let resolved = if style.definition.is_empty() {
+                    Style::null()
+                } else {
+                    console.get_style(&style.definition)
+                };
+                resolved.combine(&style.overlay)
+            },
+        )
+    }
+
+    /// Copy the span to a new range, preserving its deferred definition.
+    #[must_use]
+    pub fn with_range(&self, start: usize, end: usize) -> Self {
+        Self {
+            start: start.min(end),
+            end: end.max(start),
+            style: self.style.clone(),
+            deferred: self.deferred.clone(),
         }
     }
 
@@ -96,11 +179,10 @@ impl Span {
     /// Right-adjust span by offset, clamped to max.
     #[must_use]
     pub fn move_right(&self, offset: usize, max: usize) -> Self {
-        Self {
-            start: (self.start + offset).min(max),
-            end: (self.end + offset).min(max),
-            style: self.style.clone(),
-        }
+        self.with_range(
+            self.start.saturating_add(offset).min(max),
+            self.end.saturating_add(offset).min(max),
+        )
     }
 
     /// Split span at a relative offset.
@@ -109,29 +191,20 @@ impl Span {
     /// and right starts there.
     #[must_use]
     pub fn split(&self, offset: usize) -> (Self, Self) {
-        let split_point = self.start + offset;
+        let split_point = self.start.saturating_add(offset).min(self.end);
         (
-            Self {
-                start: self.start,
-                end: split_point.min(self.end),
-                style: self.style.clone(),
-            },
-            Self {
-                start: split_point.min(self.end),
-                end: self.end,
-                style: self.style.clone(),
-            },
+            self.with_range(self.start, split_point),
+            self.with_range(split_point, self.end),
         )
     }
 
     /// Adjust span to be relative to a new start position.
     #[must_use]
     pub fn adjust(&self, offset: usize) -> Self {
-        Self {
-            start: self.start.saturating_sub(offset),
-            end: self.end.saturating_sub(offset),
-            style: self.style.clone(),
-        }
+        self.with_range(
+            self.start.saturating_sub(offset),
+            self.end.saturating_sub(offset),
+        )
     }
 }
 
@@ -542,8 +615,10 @@ impl Default for FromAnsiOptions {
 impl Text {
     /// Parse Rich markup into styled text, preserving literal emoji shortcodes.
     ///
-    /// Style tags use the built-in style parser. For named theme styles, use
-    /// [`crate::markup::render_with_style_resolver`] with a Console's resolver.
+    /// Style definitions are retained and resolved against the active console
+    /// when rendered. Standalone [`Self::render`] uses the built-in parser's
+    /// fallback. [`crate::markup::render_with_style_resolver`] instead fixes
+    /// styles at parsing time with an explicit resolver.
     ///
     /// # Errors
     ///
@@ -552,10 +627,12 @@ impl Text {
         crate::markup::render(markup)
     }
 
-    /// Encode the text and its effective styles as a Rich markup string.
+    /// Encode the text and its style definitions as a Rich markup string.
     ///
     /// Parsing the result with [`Self::from_markup`] preserves the characters
-    /// and the combined colors, attributes, and hyperlink at each character.
+    /// and ordered style definitions. Concrete colors, attributes, and links
+    /// are encoded as equivalent markup; deferred names remain deferred.
+    /// A named span's earlier console-specific fallback is not serialized.
     /// The original span boundaries, wrapping settings, and print terminator
     /// belong to the `Text` object and are not part of the markup.
     ///
@@ -691,6 +768,29 @@ impl Text {
         &self.spans
     }
 
+    /// Append a span, preserving its definition and clamping its range to the text.
+    pub fn add_span(&mut self, mut span: Span) {
+        span.start = span.start.min(self.length);
+        span.end = span.end.min(self.length);
+        if !span.is_empty() {
+            self.spans.push(span);
+        }
+    }
+
+    /// Freeze named spans to the console's current styles in place.
+    ///
+    /// Normal rendering resolves names without changing the text. Use this when
+    /// a concrete style snapshot is needed, including before handing spans to
+    /// code that only retains their `style` field.
+    pub fn resolve_styles(&mut self, console: &Console) {
+        for span in &mut self.spans {
+            if span.deferred.is_some() {
+                span.style = span.resolved_style(console);
+                span.deferred = None;
+            }
+        }
+    }
+
     /// Get the character length.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -752,7 +852,10 @@ impl Text {
         if !other.style.is_null()
             && other.style != Style::default()
             && !other.spans.first().is_some_and(|span| {
-                span.start == 0 && span.end == other.length && span.style == other.style
+                span.start == 0
+                    && span.end == other.length
+                    && span.deferred.is_none()
+                    && span.style == other.style
             })
         {
             self.spans
@@ -770,6 +873,17 @@ impl Text {
         if clamped_start < clamped_end {
             self.spans
                 .push(Span::new(clamped_start, clamped_end, style));
+        }
+    }
+
+    /// Apply a deferred style definition to a character range.
+    ///
+    /// The active console resolves this name at rendering time, including when
+    /// a theme overrides a built-in style such as `red`.
+    pub fn stylize_named(&mut self, start: usize, end: usize, definition: impl Into<String>) {
+        let end = end.min(self.length);
+        if start < end {
+            self.spans.push(Span::named(start, end, definition));
         }
     }
 
@@ -958,7 +1072,7 @@ impl Text {
             let new_end = span.end.min(clamped_end) - clamped_start;
 
             if new_start < new_end {
-                spans.push(Span::new(new_start, new_end, span.style.clone()));
+                spans.push(span.with_range(new_start, new_end));
             }
         }
 
@@ -1128,10 +1242,9 @@ impl Text {
                 if start >= span.end {
                     break;
                 }
-                lines[index].spans.push(Span::new(
+                lines[index].spans.push(span.with_range(
                     span.start.saturating_sub(start),
                     span.end.min(end) - start,
-                    span.style.clone(),
                 ));
             }
         }
@@ -1211,7 +1324,7 @@ impl Text {
             let new_end = char_map.partition_point(|&old| old < span.end);
 
             if new_start < new_end {
-                new_spans.push(Span::new(new_start, new_end, span.style.clone()));
+                new_spans.push(span.with_range(new_start, new_end));
             }
         }
 
@@ -1367,7 +1480,7 @@ impl Text {
             let new_end = positions[end];
 
             if new_start < new_end {
-                new_spans.push(Span::new(new_start, new_end, span.style.clone()));
+                new_spans.push(span.with_range(new_start, new_end));
             }
         }
 
@@ -1385,9 +1498,29 @@ impl Text {
         }
     }
 
-    /// Render text to segments.
+    /// Render text to segments using concrete standalone fallback styles.
+    ///
+    /// Use [`Self::render_with_console`] to resolve retained theme names.
     #[must_use]
     pub fn render<'a>(&'a self, end: &'a str) -> Vec<Segment<'a>> {
+        self.render_resolved(end, None)
+    }
+
+    /// Render text to segments with names resolved against the active console.
+    ///
+    /// The text retains its definitions for subsequent renders under other
+    /// themes. This method emits the supplied text without wrapping; the
+    /// [`Renderable`] implementation applies console layout first.
+    #[must_use]
+    pub fn render_with_console<'a>(
+        &'a self,
+        console: &Console,
+        end: &'a str,
+    ) -> Vec<Segment<'a>> {
+        self.render_resolved(end, Some(console))
+    }
+
+    fn render_resolved<'a>(&'a self, end: &'a str, console: Option<&Console>) -> Vec<Segment<'a>> {
         if self.spans.is_empty() {
             let mut segments = Vec::with_capacity(
                 usize::from(!self.plain.is_empty()) + usize::from(!end.is_empty()),
@@ -1412,6 +1545,7 @@ impl Text {
         let mut result = Vec::with_capacity(self.spans.len() + 2);
         let mut active_spans: Vec<usize> = Vec::with_capacity(self.spans.len());
         let mut style_cache: HashMap<u64, Style> = HashMap::with_capacity(self.spans.len() + 1);
+        let mut resolved_spans = HashMap::new();
         let mut pos = 0;
         let mut remaining = self.plain();
 
@@ -1431,7 +1565,12 @@ impl Text {
                 };
                 let (text_slice, rest) = remaining.split_at(end_byte);
                 remaining = rest;
-                let style = self.compute_style(&active_spans, &mut style_cache);
+                let style = self.compute_style(
+                    &active_spans,
+                    &mut style_cache,
+                    console,
+                    &mut resolved_spans,
+                );
                 result.push(Segment::new(text_slice, Some(style)));
                 pos = event_pos;
             }
@@ -1463,7 +1602,12 @@ impl Text {
 
         // Emit remaining text
         if !remaining.is_empty() {
-            let style = self.compute_style(&active_spans, &mut style_cache);
+            let style = self.compute_style(
+                &active_spans,
+                &mut style_cache,
+                console,
+                &mut resolved_spans,
+            );
             result.push(Segment::new(remaining, Some(style)));
         }
 
@@ -1476,7 +1620,13 @@ impl Text {
     }
 
     /// Compute combined style from active spans.
-    fn compute_style(&self, active_spans: &[usize], cache: &mut HashMap<u64, Style>) -> Style {
+    fn compute_style(
+        &self,
+        active_spans: &[usize],
+        cache: &mut HashMap<u64, Style>,
+        console: Option<&Console>,
+        resolved_spans: &mut HashMap<usize, Style>,
+    ) -> Style {
         // Create cache key
         let cache_key = self.hash_spans(active_spans);
 
@@ -1487,7 +1637,14 @@ impl Text {
         let mut combined = self.style.clone();
         for &span_idx in active_spans {
             if let Some(span) = self.spans.get(span_idx) {
-                combined = combined.combine(&span.style);
+                let style = if let Some(console) = console.filter(|_| span.deferred.is_some()) {
+                    &*resolved_spans
+                        .entry(span_idx)
+                        .or_insert_with(|| span.resolved_style(console))
+                } else {
+                    &span.style
+                };
+                combined = combined.combine(style);
             }
         }
 
@@ -1597,7 +1754,7 @@ impl Text {
                 let start = characters.partition_point(|&(_, index)| index < span.start);
                 let end = characters.partition_point(|&(_, index)| index < span.end);
                 if start < end {
-                    row.spans.push(Span::new(start, end, span.style.clone()));
+                    row.spans.push(span.with_range(start, end));
                 }
             }
             if cursor.wrap_words {
@@ -1652,11 +1809,11 @@ impl Text {
         let word_width = words.iter().map(Self::cell_len).sum::<usize>();
         let gaps = words.len().saturating_sub(1);
         let extra = width.saturating_sub(word_width.saturating_add(gaps));
-        let style_at = |offset: usize| {
+        let spans_at = |offset: usize| {
             self.spans
                 .iter()
                 .filter(|span| span.start <= offset && offset < span.end)
-                .fold(self.style.clone(), |style, span| style.combine(&span.style))
+                .collect::<Vec<_>>()
         };
 
         let mut justified = self.blank_copy();
@@ -1667,26 +1824,61 @@ impl Text {
             }
             let left = &ranges[index];
             let right = &ranges[index + 1];
-            let left_style = if left.is_empty() {
-                self.style.clone()
+            let left_spans = if left.is_empty() {
+                Vec::new()
             } else {
-                style_at(left.end - 1)
+                spans_at(left.end - 1)
             };
-            let right_style = if right.is_empty() {
-                self.style.clone()
+            let right_spans = if right.is_empty() {
+                Vec::new()
             } else {
-                style_at(right.start)
-            };
-            // Extend a shared style (including hyperlinks) across a gap only
-            // when both adjacent words agree. Mixed styles use the base style.
-            let gap_style = if left_style == right_style {
-                left_style
-            } else {
-                self.style.clone()
+                spans_at(right.start)
             };
             // Rich distributes remainder cells from the rightmost gap.
             let spaces = 1 + extra / gaps + usize::from(index >= gaps - extra % gaps);
-            justified.append_styled(&" ".repeat(spaces), gap_style);
+            let padding = " ".repeat(spaces);
+            if left_spans
+                .iter()
+                .chain(&right_spans)
+                .any(|span| span.deferred.is_some())
+            {
+                // Equal concrete fallbacks do not imply equal named styles.
+                // Preserve matching layer definitions until the active theme
+                // is known, including literal overlays and their precedence.
+                let same_layers = left_spans.len() == right_spans.len()
+                    && left_spans.iter().zip(&right_spans).all(|(left, right)| {
+                        match (&left.deferred, &right.deferred) {
+                            (Some(left), Some(right)) => left == right,
+                            (None, None) => left.style == right.style,
+                            _ => false,
+                        }
+                    });
+                let start = justified.len();
+                justified.append(&padding);
+                if same_layers {
+                    // The current console resolves matching names identically;
+                    // standalone rendering uses the left word's fallback.
+                    for span in left_spans {
+                        justified.spans.push(span.with_range(start, justified.len()));
+                    }
+                }
+            } else {
+                let combined = |spans: Vec<&Span>| {
+                    spans.into_iter().fold(self.style.clone(), |style, span| {
+                        style.combine(&span.style)
+                    })
+                };
+                let left_style = combined(left_spans);
+                let right_style = combined(right_spans);
+                // Extend a shared concrete style, including hyperlinks, only
+                // when both adjacent words agree. Otherwise retain the base.
+                let gap_style = if left_style == right_style {
+                    left_style
+                } else {
+                    self.style.clone()
+                };
+                justified.append_styled(&padding, gap_style);
+            }
         }
         *self = justified;
     }
@@ -1888,7 +2080,7 @@ impl Text {
 }
 
 impl Renderable for Text {
-    fn render<'a>(&'a self, _console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
+    fn render<'a>(&'a self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'a>> {
         let width = options.max_width;
         let height = options.render_height();
         if width == 0 || height == 0 {
@@ -1904,7 +2096,7 @@ impl Renderable for Text {
                     && self.cell_len() <= width
                     && matches!(justify, JustifyMethod::Default | JustifyMethod::Left)
                 {
-                    return self.render("");
+                    return self.render_with_console(console, "");
                 }
                 let mut text = self.clone();
                 text.justify = justify;
@@ -1935,7 +2127,11 @@ impl Renderable for Text {
             if index > 0 {
                 segments.push(Segment::line());
             }
-            segments.extend(line.render("").into_iter().map(Segment::into_owned));
+            segments.extend(
+                line.render_with_console(console, "")
+                    .into_iter()
+                    .map(Segment::into_owned),
+            );
         }
         // Flow containers discard the empty row after a final terminator.
         // Terminate an actual retained blank row at a clipped boundary so it
@@ -1992,6 +2188,170 @@ impl From<String> for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn themed_characters(text: &Text, console: &Console) -> Vec<(char, Style)> {
+        text.render_with_console(console, "")
+            .into_iter()
+            .flat_map(|segment| {
+                let style = segment.style.unwrap_or_default();
+                segment
+                    .text
+                    .chars()
+                    .map(|ch| (ch, style.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deferred_styles_survive_unicode_edits_rows_and_span_movement() {
+        use crate::style::Attributes;
+        use crate::theme::Theme;
+
+        let url = "https://Example.test/Build?q=ABC";
+        let mut source =
+            Text::from_markup(&format!("[notice link={url}]aß\t界\nZ[/]")).unwrap();
+        source.set_style(Style::new().underline());
+        source.stylize(1, 2, Style::new().italic());
+        let expanded = source.to_uppercase().expand_tabs(4);
+        assert_eq!(expanded.plain(), "ASS 界\nZ");
+        let mut pieces = vec![expanded.slice(1, 5), source.to_lowercase()];
+        pieces.extend(expanded.split_lines());
+        pieces.extend(expanded.divide(&[1, 5]));
+        pieces.extend(expanded.wrap(3));
+        pieces.extend(expanded.wrap_visible(
+            3,
+            2,
+            JustifyMethod::Left,
+            OverflowMethod::Fold,
+            false,
+        ));
+        let joined = Text::new("").join(&pieces);
+        pieces.push(joined);
+
+        let console = Console::new();
+        for definition in ["bold red", "green"] {
+            let theme = Theme::from_style_definitions([("notice", definition)], true).unwrap();
+            let _guard = console.use_theme(theme, true);
+            let expected = console.get_style("notice");
+            for piece in &pieces {
+                for (_, style) in themed_characters(piece, &console) {
+                    assert_eq!(style.color, expected.color, "{:?}", piece.plain());
+                    assert_eq!(style.link.as_deref(), Some(url), "{:?}", piece.plain());
+                    assert!(style.attributes.contains(Attributes::UNDERLINE));
+                }
+            }
+            for (ch, style) in themed_characters(&expanded, &console) {
+                if ch == 'S' {
+                    assert!(style.attributes.contains(Attributes::ITALIC));
+                }
+            }
+
+            let (_, right) = source.spans()[0].split(3);
+            let mut moved = Text::new("....");
+            moved.add_span(right.adjust(3).move_right(1, 4));
+            let styles = themed_characters(&moved, &console);
+            assert!(styles[0].1.link.is_none());
+            for (_, style) in &styles[1..] {
+                assert_eq!(style.color, expected.color);
+                assert_eq!(style.link.as_deref(), Some(url));
+            }
+        }
+        assert_eq!(source.spans()[0].style_definition(), Some("notice"));
+    }
+
+    #[test]
+    fn full_justification_retains_named_layers_without_equating_empty_fallbacks() {
+        use crate::theme::Theme;
+
+        let console = Console::new();
+        for (left, right) in [("red", "green"), ("blue", "yellow")] {
+            let theme =
+                Theme::from_style_definitions([("first", left), ("second", right)], true)
+                    .unwrap();
+            let _guard = console.use_theme(theme, true);
+            for (markup, shared) in [
+                ("[first]aa[/] [second]bb[/] tail", false),
+                ("[first]aa[/] [first]bb[/] tail", true),
+            ] {
+                let mut text = Text::from_markup(markup).unwrap();
+                text.justify = JustifyMethod::Full;
+                let rows = text.wrap(6);
+                assert_eq!(rows[0].plain(), "aa  bb");
+                let characters = themed_characters(&rows[0], &console);
+                assert_eq!(characters[0].1.color, console.get_style("first").color);
+                let gap = &characters[2..4];
+                for (_, style) in gap {
+                    let expected = shared.then(|| console.get_style("first").color).flatten();
+                    assert_eq!(style.color, expected);
+                }
+                let rendered = Renderable::render(
+                    &text,
+                    &console,
+                    &console.options().update_dimensions(6, 1),
+                );
+                let expected = rows[0].render_with_console(&console, "");
+                assert_eq!(rendered, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn appended_named_span_keeps_its_concrete_base_under_theme_replacement() {
+        use crate::style::Attributes;
+        use crate::theme::Theme;
+
+        let mut child = Text::from_markup("[bold red]x[/]").unwrap();
+        child.set_style(Style::parse("bold red").unwrap());
+        let mut parent = Text::new("");
+        parent.append_text(&child);
+        let console = Console::new();
+        let theme = Theme::from_style_definitions([("bold red", "green")], true).unwrap();
+        let _guard = console.use_theme(theme, true);
+        let expected = themed_characters(&child, &console);
+        assert!(expected[0].1.attributes.contains(Attributes::BOLD));
+        assert_eq!(themed_characters(&parent, &console), expected);
+    }
+
+    #[test]
+    fn full_justification_ignores_historical_fallbacks_for_matching_names() {
+        use crate::console::PrintOptions;
+        use crate::theme::Theme;
+
+        let console = Console::builder().highlight(false).build();
+        let prepare = |definition: &str, word: &str| {
+            let _guard = console.use_theme(
+                Theme::from_style_definitions([("notice", definition)], true).unwrap(),
+                true,
+            );
+            console.render_str(&format!("[notice]{word}[/]"), &PrintOptions::default())
+        };
+        let left = prepare("red", "aa");
+        let right = prepare("green", "bb");
+        assert_ne!(left.spans()[0].style, right.spans()[0].style);
+        let mut joined = Text::new(" ").join([&left, &right]);
+        joined.append(" tail");
+        joined.justify = JustifyMethod::Full;
+        let rows = joined.wrap(6);
+        assert_eq!(rows[0].plain(), "aa  bb");
+
+        let _guard = console.use_theme(
+            Theme::from_style_definitions([("notice", "blue")], true).unwrap(),
+            true,
+        );
+        let expected = console.get_style("notice").color;
+        for (_, style) in themed_characters(&rows[0], &console) {
+            assert_eq!(style.color, expected);
+        }
+        let rendered = Renderable::render(
+            &joined,
+            &console,
+            &console.options().update_dimensions(6, 1),
+        );
+        assert!(rendered.iter().all(|segment| {
+            segment.style.as_ref().is_some_and(|style| style.color == expected)
+        }));
+    }
 
     #[test]
     fn full_justification_matches_python_rich_wrapped_lines() {
