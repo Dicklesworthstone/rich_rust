@@ -675,6 +675,8 @@ pub struct Console {
     color_system: Option<ColorSystem>,
     /// Force terminal mode.
     force_terminal: Option<bool>,
+    /// Override automatic animation and prompt behavior independently of ANSI support.
+    force_interactive: Option<bool>,
     /// Tab expansion size.
     tab_size: usize,
     /// Buffer output for export.
@@ -729,6 +731,7 @@ impl std::fmt::Debug for Console {
         f.debug_struct("Console")
             .field("color_system", &self.color_system)
             .field("force_terminal", &self.force_terminal)
+            .field("force_interactive", &self.force_interactive)
             .field("tab_size", &self.tab_size)
             .field("record", &self.record.load(Ordering::Relaxed))
             .field("markup", &self.markup)
@@ -779,6 +782,7 @@ impl Console {
         Self {
             color_system: None,
             force_terminal: None,
+            force_interactive: None,
             tab_size: 8,
             record: AtomicBool::new(false),
             markup: true,
@@ -1157,10 +1161,22 @@ impl Console {
         terminal::is_dumb_terminal()
     }
 
-    /// Check if the console is interactive (TTY and not dumb).
+    /// Check whether interactive updates are enabled.
+    ///
+    /// By default this requires a terminal that is not dumb. An explicit
+    /// [`ConsoleBuilder::force_interactive`] setting overrides that decision
+    /// independently of terminal capabilities and color support.
     #[must_use]
     pub fn is_interactive(&self) -> bool {
-        self.is_terminal() && !self.is_dumb_terminal()
+        self.force_interactive
+            .unwrap_or_else(|| self.is_terminal() && !self.is_dumb_terminal())
+    }
+
+    /// Line-oriented prompts have historically accepted dumb terminals. Keep
+    /// that automatic behavior while sharing an explicit interactivity policy
+    /// with animations. Password input still checks the actual stdin terminal.
+    pub(crate) fn should_prompt(&self) -> bool {
+        self.force_interactive.unwrap_or_else(|| self.is_terminal())
     }
 
     pub(crate) fn push_render_hook(&self, hook: Arc<dyn RenderHook>) {
@@ -1266,10 +1282,14 @@ impl Console {
         // Cleanup bypasses user hooks and is attempted even after a failed
         // final write. Keep the writer locked so a new session cannot have its
         // cursor or alternate screen undone by this session's cleanup.
-        for segment in cleanup {
-            let cleanup_result = self.write_segments_raw(&mut *file, &[segment], true);
-            if result.is_ok() {
-                result = cleanup_result;
+        // An explicit noninteractive policy never initialized terminal controls.
+        // Preserve the existing cleanup behavior when the policy is automatic.
+        if self.force_interactive != Some(false) {
+            for segment in cleanup {
+                let cleanup_result = self.write_segments_raw(&mut *file, &[segment], true);
+                if result.is_ok() {
+                    result = cleanup_result;
+                }
             }
         }
         drop(file);
@@ -1300,7 +1320,7 @@ impl Console {
     }
 
     fn write_terminal_control(&self, segment: Segment<'static>) -> io::Result<()> {
-        if !self.is_interactive() {
+        if !self.is_interactive() || !self.is_terminal() || self.is_dumb_terminal() {
             return Ok(());
         }
         let Some(segments) = self.route_scoped_output(vec![segment], false) else {
@@ -1350,7 +1370,7 @@ impl Console {
                 std::ptr::eq(frame.console, self) && frame.kind == OutputScopeKind::Capture
             })
         });
-        if !self.is_interactive() || capturing {
+        if !self.is_interactive() || !self.is_terminal() || self.is_dumb_terminal() || capturing {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "screen requires an interactive output outside scoped capture",
@@ -3615,6 +3635,7 @@ pub struct ConsoleBuilder {
     record: bool,
     color_system: ColorSystemSetting,
     force_terminal: Option<bool>,
+    force_interactive: Option<bool>,
     tab_size: Option<usize>,
     markup: Option<bool>,
     emoji: Option<bool>,
@@ -3634,6 +3655,7 @@ impl std::fmt::Debug for ConsoleBuilder {
             .field("record", &self.record)
             .field("color_system", &self.color_system)
             .field("force_terminal", &self.force_terminal)
+            .field("force_interactive", &self.force_interactive)
             .field("tab_size", &self.tab_size)
             .field("markup", &self.markup)
             .field("emoji", &self.emoji)
@@ -3691,6 +3713,23 @@ impl ConsoleBuilder {
     #[must_use]
     pub fn force_terminal(mut self, force: bool) -> Self {
         self.force_terminal = Some(force);
+        self
+    }
+
+    /// Enable or disable interactive behavior independently of terminal styling.
+    ///
+    /// By default, animations require a terminal that is not dumb. Set this to
+    /// `false` to keep styled output while disabling Live/Status animation and
+    /// making Prompt, Select, and Confirm return their defaults without reading
+    /// input. Without a default, those prompts return `NotInteractive`.
+    ///
+    /// Setting this to `true` enables interactive updates and prompts, including
+    /// prompts using a supplied reader. It does not enable colors, change
+    /// [`Console::is_terminal`], or make protected password input accept a
+    /// nonterminal stdin. Terminal controls still require terminal support.
+    #[must_use]
+    pub fn force_interactive(mut self, force: bool) -> Self {
+        self.force_interactive = Some(force);
         self
     }
 
@@ -3776,6 +3815,7 @@ impl ConsoleBuilder {
         *console.record.get_mut() = self.record;
 
         console.force_terminal = self.force_terminal;
+        console.force_interactive = self.force_interactive;
         match self.color_system {
             ColorSystemSetting::Auto => {
                 if let Some(ft) = self.force_terminal {

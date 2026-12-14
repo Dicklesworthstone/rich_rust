@@ -416,3 +416,381 @@ fn multiple_print_calls_on_no_color_console() {
         );
     }
 }
+
+#[test]
+fn interactivity_override_is_independent_of_terminal_and_color_settings() {
+    // Rich 13.9.4 Console.__init__ gives an explicit force_interactive value
+    // precedence over its automatic TTY/non-dumb decision.
+    for terminal in [false, true] {
+        let automatic = Console::builder().force_terminal(terminal).build();
+        assert_eq!(
+            automatic.is_interactive(),
+            terminal && !automatic.is_dumb_terminal()
+        );
+        for interactive in [false, true] {
+            for color in [false, true] {
+                let buf = Arc::new(Mutex::new(Vec::new()));
+                let builder = Console::builder()
+                    .force_interactive(!interactive)
+                    .force_terminal(terminal)
+                    .force_interactive(interactive)
+                    .color_system(ColorSystem::Standard)
+                    .highlight(false)
+                    .file(Box::new(BufferWriter(Arc::clone(&buf))));
+                let console = if color { builder } else { builder.no_color() }.build();
+                assert_eq!(console.is_interactive(), interactive);
+                assert_eq!(console.is_terminal(), terminal);
+                assert_eq!(console.options().is_terminal, terminal);
+                assert_eq!(console.is_color_enabled(), color);
+                console.print_styled("styled", Style::new().bold());
+                let rendered = output(&buf);
+                assert_eq!(rendered.contains("\x1b[1m"), color, "{rendered:?}");
+                assert!(rendered.contains("styled"));
+            }
+        }
+    }
+}
+
+#[test]
+fn noninteractive_terminal_keeps_styles_and_only_final_live_output() {
+    use rich_rust::interactive::Status;
+    use rich_rust::live::{Live, LiveOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let console = Console::builder()
+        .force_terminal(true)
+        .force_interactive(false)
+        .color_system(ColorSystem::Standard)
+        .record(true)
+        .highlight(false)
+        .width(40)
+        .file(Box::new(BufferWriter(Arc::clone(&buf))))
+        .build()
+        .shared();
+    let renders = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&renders);
+    let live = Live::with_options(
+        Arc::clone(&console),
+        LiveOptions {
+            auto_refresh: true,
+            redirect_stdout: false,
+            redirect_stderr: false,
+            ..LiveOptions::default()
+        },
+    )
+    .get_renderable(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Box::new(Text::styled(
+            "finished",
+            Style::new().bold().link("https://example.com/result"),
+        ))
+    });
+    live.start(true).unwrap();
+    live.refresh().unwrap();
+    console.try_print("[red]diagnostic[/]").unwrap();
+    assert_eq!(renders.load(Ordering::SeqCst), 0);
+    assert_eq!(console.export_recorded_text(false, false), "diagnostic\n");
+    live.stop().unwrap();
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+
+    let status = Status::new(&console, Text::styled("working", Style::new().italic())).unwrap();
+    status.update("next");
+    status.refresh().unwrap();
+    status.stop().unwrap();
+    assert_eq!(
+        console.export_recorded_text(false, false),
+        "diagnostic\nfinished\nworking\n"
+    );
+    status.start().unwrap();
+    status.stop().unwrap();
+    assert_eq!(
+        console.export_recorded_text(false, false),
+        "diagnostic\nfinished\nworking\nnext\n"
+    );
+    let rendered = output(&buf);
+    assert!(rendered.contains("\x1b[31m"), "{rendered:?}");
+    assert!(rendered.contains("https://example.com/result"));
+    for control in ["\x1b[?25", "\x1b[?1049", "\x1b[2K", "\r"] {
+        assert!(!rendered.contains(control), "{rendered:?}");
+    }
+    assert_eq!(
+        console.screen(true).err().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn noninteractive_terminal_prompts_use_defaults_without_reading() {
+    use rich_rust::interactive::{Choice, Confirm, IntPrompt, Prompt, PromptError, Select};
+
+    struct Unreadable;
+    impl std::io::Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("a disabled prompt must not read input");
+        }
+    }
+    impl std::io::BufRead for Unreadable {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            panic!("a disabled prompt must not inspect input");
+        }
+        fn consume(&mut self, _: usize) {
+            panic!("a disabled prompt must not consume input");
+        }
+    }
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let console = Console::builder()
+        .force_interactive(false)
+        .force_terminal(true)
+        .color_system(ColorSystem::TrueColor)
+        .file(Box::new(BufferWriter(Arc::clone(&buf))))
+        .build();
+    let mut reader = Unreadable;
+    assert_eq!(
+        Prompt::new("Name")
+            .choices(["Grace"])
+            .default("Ada")
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        "Ada"
+    );
+    assert_eq!(
+        IntPrompt::new("Count")
+            .choices(["1", "2"])
+            .default(42)
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        Select::new("Mode")
+            .choices([Choice::with_label("fast", "Quick"), Choice::new("safe")])
+            .default("QUICK")
+            .ask_from(&console, &mut reader)
+            .unwrap(),
+        "fast"
+    );
+    assert!(
+        Confirm::new("Continue")
+            .default(true)
+            .ask_from(&console, &mut reader)
+            .unwrap()
+    );
+    assert_eq!(
+        Prompt::new("Password")
+            .password(true)
+            .default("configured")
+            .ask(&console)
+            .unwrap(),
+        "configured"
+    );
+    assert!(matches!(
+        Prompt::new("Validated default")
+            .choices(["safe"])
+            .default("configured")
+            .validate(|_| Err("default rejected".to_string()))
+            .ask_from(&console, &mut reader),
+        Err(PromptError::Validation(message)) if message == "default rejected"
+    ));
+    assert!(matches!(
+        Prompt::new("Name")
+            .choices(["Ada"])
+            .ask_from(&console, &mut reader),
+        Err(PromptError::NotInteractive)
+    ));
+    assert!(matches!(
+        IntPrompt::new("Count").ask_from(&console, &mut reader),
+        Err(PromptError::NotInteractive)
+    ));
+    assert!(matches!(
+        Select::new("Mode")
+            .choices([Choice::new("safe")])
+            .ask_from(&console, &mut reader),
+        Err(PromptError::NotInteractive)
+    ));
+    assert!(matches!(
+        Confirm::new("Continue").ask_from(&console, &mut reader),
+        Err(PromptError::NotInteractive)
+    ));
+    assert!(output(&buf).is_empty());
+}
+
+#[test]
+fn forced_interactive_nonterminal_prompts_accept_provided_readers() {
+    use rich_rust::interactive::{Choice, Confirm, IntPrompt, Prompt, Select};
+    use std::io::Cursor;
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let console = Console::builder()
+        .force_terminal(false)
+        .force_interactive(true)
+        .no_color()
+        .file(Box::new(BufferWriter(Arc::clone(&buf))))
+        .build();
+    assert!(console.is_interactive());
+    assert!(!console.is_terminal());
+    assert_eq!(
+        Prompt::new("Name")
+            .choices(["Ada", "Grace"])
+            .case_sensitive(false)
+            .ask_from(&console, &mut Cursor::new(b"invalid\n aDA \n"))
+            .unwrap(),
+        "Ada"
+    );
+    assert_eq!(
+        IntPrompt::new("Count")
+            .ask_from(&console, &mut Cursor::new(b"invalid\n7\n"))
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        Select::new("Mode")
+            .choices([Choice::new("fast"), Choice::new("safe")])
+            .ask_from(&console, &mut Cursor::new(b"2\n"))
+            .unwrap(),
+        "safe"
+    );
+    assert!(
+        !Confirm::new("Continue")
+            .ask_from(&console, &mut Cursor::new(b"no\n"))
+            .unwrap()
+    );
+    let rendered = output(&buf);
+    assert!(rendered.contains("Name"));
+    assert!(rendered.contains("Please select one of the available options."));
+    assert!(rendered.contains("Please enter a valid value."));
+    assert!(rendered.contains("2. safe"));
+    assert!(!rendered.contains('\x1b'), "{rendered:?}");
+}
+
+#[test]
+fn interactivity_override_preserves_terminal_capability_checks() {
+    use rich_rust::interactive::{Prompt, PromptError};
+    use std::io::{Cursor, IsTerminal};
+    use std::process::{Command, Stdio};
+
+    const PROBE: &str = "RICH_RUST_INTERACTIVITY_CAPABILITIES";
+    if std::env::var_os(PROBE).is_some() {
+        let dumb = rich_rust::terminal::is_dumb_terminal();
+        for terminal in [false, true] {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let console = Console::builder()
+                .force_terminal(terminal)
+                .force_interactive(true)
+                .no_color()
+                .file(Box::new(BufferWriter(Arc::clone(&buf))))
+                .build();
+            assert!(console.is_interactive());
+            assert!(!console.is_color_enabled());
+            console.clear();
+            console.show_cursor(false).unwrap();
+            console.show_cursor(true).unwrap();
+            console.set_title("title");
+            if terminal && !dumb {
+                assert!(output(&buf).contains("\x1b[2J"));
+                console.screen(true).unwrap().finish().unwrap();
+            } else {
+                assert!(output(&buf).is_empty(), "{:?}", output(&buf));
+                assert_eq!(
+                    console.screen(true).err().unwrap().kind(),
+                    std::io::ErrorKind::Unsupported
+                );
+            }
+        }
+
+        // The default prompt behavior continues to support line input on dumb TTYs.
+        let automatic = Console::builder()
+            .force_terminal(true)
+            .no_color()
+            .file(Box::new(std::io::sink()))
+            .build();
+        assert_eq!(automatic.is_interactive(), !dumb);
+        assert_eq!(
+            Prompt::new("Name")
+                .ask_from(&automatic, &mut Cursor::new(b"Ada\n"))
+                .unwrap(),
+            "Ada"
+        );
+
+        // Forcing either output flag never removes the real-stdin password check.
+        assert!(!std::io::stdin().is_terminal());
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let console = Console::builder()
+            .force_terminal(true)
+            .force_interactive(true)
+            .file(Box::new(BufferWriter(Arc::clone(&buf))))
+            .build();
+        assert!(matches!(
+            Prompt::new("Password").password(true).ask(&console),
+            Err(PromptError::NotInteractive)
+        ));
+        assert!(output(&buf).is_empty());
+        return;
+    }
+
+    for term in ["xterm-256color", "dumb", "unknown"] {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interactivity_override_preserves_terminal_capability_checks",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .env("TERM", term)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "TERM={term}: {}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn noninteractive_terminal_paging_uses_console_output() {
+    use rich_rust::interactive::Pager;
+    use std::process::{Command, Stdio};
+
+    const PROBE: &str = "RICH_RUST_INTERACTIVITY_PAGER";
+    if std::env::var_os(PROBE).is_some() {
+        let console = Console::builder()
+            .force_terminal(true)
+            .force_interactive(false)
+            .color_system(ColorSystem::Standard)
+            .highlight(false)
+            .build();
+        let pager = Pager::new().command("echo unexpected-pager-command");
+        pager.show(&console, "raw fallback\n").unwrap();
+        pager
+            .page(&console, |console| {
+                console.print("[bold]styled fallback[/]")
+            })
+            .unwrap();
+        return;
+    }
+
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "noninteractive_terminal_paging_uses_console_output",
+            "--nocapture",
+        ])
+        .env(PROBE, "1")
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    let rendered = String::from_utf8(child.stdout).unwrap();
+    assert!(rendered.contains("raw fallback\n"), "{rendered:?}");
+    assert!(rendered.contains("\x1b[1mstyled fallback"), "{rendered:?}");
+    assert!(
+        !rendered.contains("unexpected-pager-command"),
+        "{rendered:?}"
+    );
+}

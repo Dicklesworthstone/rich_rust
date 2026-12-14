@@ -700,7 +700,7 @@ impl Drop for Status {
 /// Errors returned by prompt operations.
 #[derive(Debug)]
 pub enum PromptError {
-    /// Prompt requires an interactive console but `Console::is_interactive()` is false.
+    /// Prompt input is disabled by the console policy or automatic terminal detection.
     NotInteractive,
     /// Input stream reached EOF without yielding a value.
     Eof,
@@ -1120,7 +1120,7 @@ impl Prompt {
         mut read_line: impl FnMut() -> Result<String, PromptError>,
         mut process: impl FnMut(&str, bool) -> Result<T, String>,
     ) -> Result<T, PromptError> {
-        if !console.is_terminal() {
+        if !console.should_prompt() {
             let default = self.default.as_deref().ok_or(PromptError::NotInteractive)?;
             return self
                 .process_response(default, true, &mut process)
@@ -1703,7 +1703,10 @@ impl Pager {
     ///
     /// Returns the console writer's error if fallback output fails.
     pub fn show(&self, console: &Console, content: &str) -> io::Result<()> {
-        if console.uses_standard_stream() && console.is_terminal() && !console.is_capturing_prints()
+        if console.uses_standard_stream()
+            && console.is_terminal()
+            && console.should_prompt()
+            && !console.is_capturing_prints()
         {
             let (command, args) = self.resolve_command();
             if spawn_pager(console, &command, &args, content).is_ok() {
@@ -1728,7 +1731,10 @@ impl Pager {
                 segment.style = None;
             }
         }
-        if console.uses_standard_stream() && console.is_terminal() && !console.is_capturing_prints()
+        if console.uses_standard_stream()
+            && console.is_terminal()
+            && console.should_prompt()
+            && !console.is_capturing_prints()
         {
             let (command, args) = self.resolve_command();
             let content = console.encode_to_string(&segments);
@@ -2045,7 +2051,7 @@ impl Select {
             })
             .transpose()?;
 
-        if !console.is_terminal() {
+        if !console.should_prompt() {
             return default
                 .map(|choice| choice.value.clone())
                 .ok_or(PromptError::NotInteractive);
@@ -2219,7 +2225,7 @@ impl Confirm {
         console: &Console,
         mut input: PromptInput<'_>,
     ) -> Result<bool, PromptError> {
-        if !console.is_terminal() {
+        if !console.should_prompt() {
             return self.default.ok_or(PromptError::NotInteractive);
         }
 

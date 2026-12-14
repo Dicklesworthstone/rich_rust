@@ -1163,6 +1163,7 @@ impl StdioRedirectLease {
     fn reserve(console: &Console, options: &LiveOptions) -> io::Result<Option<Arc<Self>>> {
         if (!options.redirect_stdout && !options.redirect_stderr)
             || !console.is_interactive()
+            || !console.is_terminal()
             || !console.uses_standard_stream()
         {
             return Ok(None);
@@ -1941,6 +1942,56 @@ mod tests {
         live.stop().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(buffer.text(), "log\nfinal");
+    }
+
+    #[test]
+    fn test_forced_interactivity_on_nonterminal_never_reserves_stdio() {
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "RICH_RUST_TEST_NONTERMINAL_INTERACTIVE_CAPTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "live::tests::test_forced_interactivity_on_nonterminal_never_reserves_stdio",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+
+        // Isolate the process-wide reservation from parallel tests. An active
+        // owner exercises the policy before physical terminal probes, which
+        // must otherwise report that its capture pipes are not terminals.
+        for owned in [false, true] {
+            *lock_recover(&STDIO_REDIRECT_OWNED) = owned;
+            for stderr in [false, true] {
+                let console = Console::builder()
+                    .stderr(stderr)
+                    .force_terminal(false)
+                    .force_interactive(true)
+                    .no_color()
+                    .build();
+                assert!(console.is_interactive());
+                assert!(!console.is_terminal());
+                assert!(console.uses_standard_stream());
+                assert!(matches!(
+                    StdioRedirectLease::reserve(&console, &LiveOptions::default()),
+                    Ok(None)
+                ));
+                assert_eq!(*lock_recover(&STDIO_REDIRECT_OWNED), owned);
+            }
+        }
+        *lock_recover(&STDIO_REDIRECT_OWNED) = false;
     }
 
     #[test]

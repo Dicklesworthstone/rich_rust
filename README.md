@@ -371,6 +371,25 @@ should receive terminal formatting. These options preserve its destination:
 Live never captures process stdout/stderr for a custom writer, and paged reports
 go through that writer with normal recording and capture behavior.
 
+Use `.force_interactive(false)` to keep terminal styling while disabling live
+animation and input. This is useful for unattended commands that still write to
+a terminal:
+
+```rust
+let console = Console::builder()
+    .force_terminal(true)
+    .force_interactive(false)
+    .build();
+```
+
+Live emits its final nontransient snapshot, Status prints once per start,
+prompts return validated defaults without reading, and Pager writes through the
+Console. Prompts without defaults return `PromptError::NotInteractive`.
+`.force_interactive(true)` explicitly enables interactive updates and supplied
+prompt readers. It does not change terminal or color detection, enable terminal
+controls on a nonterminal writer, or bypass the real-stdin password check.
+Without an override, automatic behavior is unchanged.
+
 ### 2. Print Styled Text
 
 ```rust

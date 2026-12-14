@@ -1144,6 +1144,7 @@ struct Console {
     // Configuration
     color_system: Option<ColorSystem>,  // None = auto-detect
     force_terminal: Option<bool>,       // Force terminal mode
+    force_interactive: Option<bool>,    // Override animation and prompt policy
     tab_size: usize,                    // Tab expansion (default 8)
     record: bool,                       // Buffer output for export
     markup: bool,                       // Parse markup by default
@@ -1198,6 +1199,17 @@ colors, attributes, and hyperlinks; it does not change terminal status.
 The last explicit `no_color()` or `color_system(...)` choice wins, regardless
 of `force_terminal(...)` call ordering. Automatic detection respects a nonempty
 `NO_COLOR`; explicit color systems retain precedence over detection.
+
+`ConsoleBuilder::force_interactive(bool)` overrides animation and prompt policy
+independently of terminal/color detection. With `false`, Live skips intermediate
+frames and workers, nontransient final output retains styling, Status prints once
+per start, prompts validate defaults without reading, and Pager uses ordinary
+Console output. Missing prompt defaults return `NotInteractive`. Explicitly
+disabled interaction emits no Live cursor cleanup commands. With `true`, supplied
+prompt readers and interactive updates are enabled; terminal controls and Live
+stdio capture still require terminal output, and hidden password input still
+requires real terminal stdin. Without an override, animations require a non-dumb
+terminal while existing line-oriented prompts continue to accept dumb terminals.
 
 Structured control segments are encoded only for terminal Consoles. Built-in
 clear, clear-line, title, bell, cursor, and alternate-screen helpers additionally
