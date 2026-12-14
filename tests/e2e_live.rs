@@ -4016,6 +4016,56 @@ fn test_live_proxy_capture_preserves_wrapped_styles_without_touching_the_sink() 
     );
 }
 
+#[test]
+fn live_proxies_preserve_progress_styles_and_links_through_wrapping_and_capture() {
+    let buffer = SharedBuffer::new();
+    let console = Console::builder()
+        .force_terminal(false)
+        .width(8)
+        .markup(false)
+        .highlight(false)
+        .file(Box::new(buffer.clone()))
+        .build()
+        .shared();
+    let live = Live::with_options(Arc::clone(&console), lifecycle_options());
+    let source = "\x1b]8;;https://example.org/progress\x07\x1b[31m0%\r界abcdef\x1b[32m%\nnext\n\x1b]8;;\x1b\\\x1b[0mold\rplain";
+    for mut proxy in [live.stdout_proxy(), live.stderr_proxy()] {
+        let segments = console.capture_segments(|_| {
+            for byte in source.as_bytes().chunks(1) {
+                proxy.write_all(byte).unwrap();
+            }
+            proxy.flush().unwrap();
+            proxy.write_all(b"tail\n").unwrap();
+            proxy.finish().unwrap();
+        });
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(plain, "界abcdef\n%\nnext\nplain\ntail\n");
+        for segment in segments
+            .iter()
+            .filter(|segment| !segment.text.trim().is_empty())
+        {
+            let style = segment.style.as_ref();
+            let expected_color = match segment.text.as_ref() {
+                "界abcdef" => Some(Color::from_ansi(1)),
+                "%" | "next" => Some(Color::from_ansi(2)),
+                "plain" | "tail" => None,
+                unexpected => panic!("unexpected visible segment {unexpected:?}"),
+            };
+            assert_eq!(style.and_then(|style| style.color.clone()), expected_color);
+            assert_eq!(
+                style.and_then(|style| style.link.as_deref()),
+                expected_color
+                    .as_ref()
+                    .map(|_| "https://example.org/progress")
+            );
+        }
+    }
+    assert!(buffer.contents().is_empty());
+}
+
 // =============================================================================
 // Terminal Control Code Emission Tests
 // =============================================================================

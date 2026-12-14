@@ -19,8 +19,9 @@ use crate::text::Text;
 /// Decode arbitrarily fragmented bytes from a terminal or subprocess into styled lines.
 ///
 /// Each LF (including CRLF) emits one [`Text`] with its separator removed. Other
-/// carriage returns select the most recent progress update on the same line, as
-/// in [`AnsiDecoder::decode_line`]. Styles and hyperlinks carry across lines.
+/// carriage returns select the most recent progress update on the same line.
+/// Styles and hyperlinks from overwritten updates still apply to later text,
+/// including subsequent lines. A trailing CR retains the current update.
 /// Give stdout and stderr their own decoder when reading independent streams.
 ///
 /// [`Self::push`] calls the consumer as each line completes, retaining at most
@@ -57,7 +58,7 @@ impl AnsiStreamDecoder {
         for part in bytes.split_inclusive(|&byte| byte == b'\n') {
             self.control_strings.extend(part, &mut self.buffer);
             if let Some(line) = self.buffer.strip_suffix(b"\n") {
-                let text = self.decoder.decode_line(&stream_line(line));
+                let text = self.decoder.decode_progress_line(&stream_line(line));
                 self.buffer.clear();
                 emit(text);
             }
@@ -91,7 +92,9 @@ impl AnsiStreamDecoder {
         if self.buffer.is_empty() {
             return None;
         }
-        let text = self.decoder.decode_line(&stream_line(&self.buffer));
+        let text = self
+            .decoder
+            .decode_progress_line(&stream_line(&self.buffer));
         self.buffer.clear();
         Some(text)
     }
@@ -333,9 +336,31 @@ impl AnsiDecoder {
         // Python's decoder uses `Style.null()` as the "no style" baseline.
         text.set_style(Style::null());
 
+        self.decode_fragment(line, Some(&mut text));
+        text
+    }
+
+    // A progress update replaces text, not the terminal's current SGR or OSC 8
+    // state. Consume overwritten fragments without allocating their Text spans.
+    // Keep decode_line's Python-compatible prefix-dropping behavior separate.
+    fn decode_progress_line(&mut self, line: &str) -> Text {
+        let line = if let Some((prefix, visible)) = line.rsplit_once('\r') {
+            for overwritten in prefix.split('\r') {
+                self.decode_fragment(overwritten, None);
+            }
+            visible
+        } else {
+            line
+        };
+        self.decode_visible_line(line)
+    }
+
+    fn decode_fragment(&mut self, line: &str, mut text: Option<&mut Text>) {
         let mut rest = line;
         while let Some((plain, after_esc)) = rest.split_once('\x1b') {
-            self.append_plain(&mut text, plain);
+            if let Some(text) = text.as_deref_mut() {
+                self.append_plain(text, plain);
+            }
             rest = match scan_escape(after_esc) {
                 EscapeSequence::Sgr(params, tail) => {
                     self.apply_sgr(params);
@@ -349,9 +374,9 @@ impl AnsiDecoder {
                 EscapeSequence::Incomplete => "",
             };
         }
-        self.append_plain(&mut text, rest);
-
-        text
+        if let Some(text) = text {
+            self.append_plain(text, rest);
+        }
     }
 
     /// Decode a buffered line only when its final escape sequence is complete.
@@ -373,7 +398,7 @@ impl AnsiDecoder {
             };
         }
         self.control_strings = control_strings;
-        Some(self.decode_visible_line(line))
+        Some(self.decode_progress_line(line))
     }
 
     fn append_plain(&self, text: &mut Text, plain: &str) {
@@ -781,6 +806,92 @@ mod tests {
         assert_eq!(tail.plain(), "tail��");
         assert_eq!(tail.spans()[0].style.color, Some(Color::from_ansi(1)));
         assert!(decoder.finish().is_none());
+    }
+
+    #[test]
+    fn stream_progress_keeps_style_and_link_changes_from_overwritten_updates() {
+        let link = "https://example.org/progress";
+        let cases = [
+            ("\x1b[31m0%\r100%\nnext\n", Some(1), None),
+            ("\x1b[34m\n\x1b[0m0%\r100%\nnext\n", None, None),
+            (
+                "\x1b]8;;https://example.org/progress\x070%\r100%\nnext\n",
+                None,
+                Some(link),
+            ),
+            (
+                "\x1b]8;;https://example.org/progress\x07\n\x1b]8;;\x070%\r100%\nnext\n",
+                None,
+                None,
+            ),
+            (
+                "\x1b[31m\x1b]8;;https://example.org/progress\x1b\\0%\r\x1b[32m50%\r100%\r\nnext\n",
+                Some(2),
+                Some(link),
+            ),
+        ];
+        for (source, color, link) in cases {
+            for chunk_size in 1..=source.len() {
+                let mut decoder = AnsiStreamDecoder::new();
+                let mut lines = Vec::new();
+                for chunk in source.as_bytes().chunks(chunk_size) {
+                    decoder.push(chunk, |line| lines.push(line));
+                }
+                let lines = &lines[lines.len() - 2..];
+                assert_eq!(lines[0].plain(), "100%");
+                assert_eq!(lines[1].plain(), "next");
+                for line in lines {
+                    for segment in line.render("") {
+                        let style = segment.style.as_ref();
+                        assert_eq!(
+                            style.and_then(|style| style.color.clone()),
+                            color.map(Color::from_ansi),
+                            "{source:?} split into {chunk_size}-byte chunks"
+                        );
+                        assert_eq!(style.and_then(|style| style.link.as_deref()), link);
+                    }
+                }
+                assert!(decoder.finish().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn stream_progress_flush_is_transactional_and_finish_resolves_the_last_update() {
+        let mut decoder = AnsiStreamDecoder::new();
+        decoder.push(b"\x1b[34mprior\n", |_| {});
+        let original = decoder.decoder.style.clone();
+        decoder.push(b"\x1b[0mold\r\x1b[31mcurrent\x1b[", |_| {
+            panic!("unterminated update")
+        });
+        assert!(decoder.flush().is_none());
+        assert_eq!(decoder.decoder.style, original);
+        decoder.push(b"1m bold", |_| panic!("unterminated update"));
+        let text = decoder.flush().unwrap();
+        assert_eq!(text.plain(), "current bold");
+        assert_eq!(text.spans()[0].style.color, Some(Color::from_ansi(1)));
+        assert!(!text.spans()[0].style.attributes.contains(Attributes::BOLD));
+        assert!(text.spans()[1].style.attributes.contains(Attributes::BOLD));
+        assert!(decoder.flush().is_none());
+
+        decoder.push(
+            b"\x1b[0mold\r\x1b]8;;https://example.org\x07middle\rfinal\x1b[",
+            |_| panic!("unterminated update"),
+        );
+        assert!(decoder.flush().is_none());
+        let final_line = decoder.finish().unwrap();
+        assert_eq!(final_line.plain(), "final");
+        assert_eq!(
+            final_line.spans()[0].style.link.as_deref(),
+            Some("https://example.org")
+        );
+        assert!(final_line.spans()[0].style.color.is_none());
+        assert!(decoder.finish().is_none());
+
+        // The complete-input decoder retains its documented Rich behavior.
+        let legacy = AnsiDecoder::new().decode_line("\x1b[31mold\rfinal");
+        assert_eq!(legacy.plain(), "final");
+        assert!(legacy.spans().is_empty());
     }
 
     #[test]
