@@ -36,6 +36,7 @@
 //! - **[`renderables::ProgressBar`]**: Visual progress indicators
 //! - **[`renderables::Rule`]**: Horizontal divider lines
 //! - **[`renderables::Columns`]**: Multi-column text layout
+//! - **[`repr::RichPretty`]**: Bounded structured representations for custom types
 //!
 //! ## Markup Syntax
 //!
@@ -180,6 +181,7 @@ pub mod markup;
 pub mod measure;
 pub mod protocol;
 pub mod renderables;
+pub mod repr;
 pub mod segment;
 pub mod style;
 pub mod sync;
@@ -232,6 +234,7 @@ pub mod prelude {
         Tree, TreeGuides, TreeNode, VerticalAlign, VerticalAlignMethod, align_text, inspect,
         install_panic_hook, print_exception,
     };
+    pub use crate::repr::{ReprFormatter, ReprLimits, RichPretty, RichRepr};
     pub use crate::segment::{
         ControlCode, ControlType, Segment, escape_control_codes, strip_control_codes,
     };
@@ -262,6 +265,7 @@ pub use logging::RichLogger;
 #[cfg(feature = "tracing")]
 pub use logging::RichTracingLayer;
 pub use renderables::{Layout, LayoutSplitter, Region, Screen, SharedLayout, Styled};
+pub use repr::{ReprFormatter, ReprLimits, RichPretty, RichRepr};
 pub use segment::Segment;
 pub use style::{Attributes, Style};
 pub use text::{Span, Text};
