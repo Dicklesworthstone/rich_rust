@@ -122,7 +122,7 @@ impl TreeStyle {
 ///
 /// Renderable labels may be owned or borrowed. Cloning a node shares its
 /// renderable label, while cloning its text labels and child structure.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TreeNode<'a> {
     /// The label for this node.
     label: TreeLabel<'a>,
@@ -142,6 +142,38 @@ pub struct TreeNode<'a> {
     icon_style: TreeStyle,
 }
 
+impl Clone for TreeNode<'_> {
+    fn clone(&self) -> Self {
+        // Retain one partially cloned parent per level rather than one Rust
+        // call frame. Completed branches keep their original display order.
+        let mut pending = vec![(self.children.iter(), self.clone_without_children())];
+        loop {
+            if let Some(child) = pending.last_mut().expect("active clone frame").0.next() {
+                pending.push((child.children.iter(), child.clone_without_children()));
+            } else {
+                let (_, node) = pending.pop().expect("active clone frame");
+                if let Some((_, parent)) = pending.last_mut() {
+                    parent.children.push(node);
+                } else {
+                    return node;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TreeNode<'_> {
+    fn drop(&mut self) {
+        // Detach descendants before dropping each node, so Vec's normal drop
+        // cannot recurse through a deeply nested application tree.
+        let mut pending = std::mem::take(&mut self.children);
+        pending.reverse();
+        while let Some(mut node) = pending.pop() {
+            pending.extend(node.children.drain(..).rev());
+        }
+    }
+}
+
 impl<T: Into<Text>> From<T> for TreeNode<'_> {
     fn from(label: T) -> Self {
         Self::new(label)
@@ -149,6 +181,19 @@ impl<T: Into<Text>> From<T> for TreeNode<'_> {
 }
 
 impl<'a> TreeNode<'a> {
+    fn clone_without_children(&self) -> Self {
+        Self {
+            label: self.label.clone(),
+            style: self.style.clone(),
+            guide_style: self.guide_style.clone(),
+            children: Vec::with_capacity(self.children.len()),
+            expanded: self.expanded,
+            icon: self.icon.clone(),
+            ascii_icon: self.ascii_icon.clone(),
+            icon_style: self.icon_style.clone(),
+        }
+    }
+
     /// Create a new tree node with a label.
     ///
     /// Passing a `&str` uses `Text::new()` and does **NOT** parse markup.
@@ -421,20 +466,9 @@ impl<'a> TreeNode<'a> {
                 if self.has_children() && !self.is_expanded() {
                     plain.push_str(" [...]");
                 }
-                let expanded = Text::new(plain).expand_tabs(text.tab_size);
-                let maximum = expanded
-                    .plain()
-                    .split('\n')
-                    .map(crate::cells::cell_len)
-                    .max()
-                    .unwrap_or(0);
-                let minimum = expanded
-                    .plain()
-                    .split_whitespace()
-                    .map(crate::cells::cell_len)
-                    .max()
-                    .unwrap_or(maximum);
-                Measurement::new(minimum, maximum).with_maximum(options.max_width)
+                let mut label = Text::new(plain);
+                label.tab_size = text.tab_size;
+                label.natural_measurement().with_maximum(options.max_width)
             }
             TreeLabel::Renderable(_) | TreeLabel::Measurable(_) => {
                 let icon_width = self
@@ -490,6 +524,7 @@ struct TreeRenderState<'a> {
     remaining_height: usize,
 }
 
+#[derive(Clone)]
 struct TreeStyles {
     label: Style,
     guide: Style,
@@ -514,6 +549,14 @@ impl TreeStyles {
 struct AncestorGuide {
     has_more_siblings: bool,
     style: Style,
+}
+
+struct TreeRenderBranch<'tree, 'data> {
+    children: std::iter::Enumerate<std::slice::Iter<'tree, TreeNode<'data>>>,
+    child_count: usize,
+    depth: usize,
+    styles: TreeStyles,
+    prefix_len: usize,
 }
 
 impl Default for Tree<'_> {
@@ -725,14 +768,14 @@ impl<'a> Tree<'a> {
         };
 
         if self.show_root {
-            self.render_node(&self.root, &[], true, 0, &styles, &mut state);
+            self.render_branch(&self.root, true, &styles, &mut state);
         } else if self.root.is_expanded() {
             // A hidden root still supplies inherited styles to its children.
             let styles = styles.for_node(&self.root, console);
             let children = &self.root.children;
             for (i, child) in children.iter().enumerate() {
                 let is_last = i == children.len() - 1;
-                self.render_node(child, &[], is_last, 0, &styles, &mut state);
+                self.render_branch(child, is_last, &styles, &mut state);
                 if state.remaining_height == 0 {
                     break;
                 }
@@ -786,13 +829,23 @@ impl<'a> Tree<'a> {
     ) -> Vec<Vec<Segment<'static>>> {
         match &node.label {
             TreeLabel::Text(text) => {
+                if state
+                    .options
+                    .is_some_and(|options| prefix_width >= options.max_width)
+                {
+                    return vec![Vec::new()];
+                }
                 let mut label = self.node_label(node, text, styles, state);
                 let lines = if let Some(options) = state.options {
                     label.overflow = options.overflow.unwrap_or(label.overflow);
                     label.no_wrap = options.no_wrap.unwrap_or(label.no_wrap);
                     label.justify = options.justify.unwrap_or(label.justify);
                     let width = options.max_width.saturating_sub(prefix_width);
-                    if width == 0 || state.remaining_height == usize::MAX {
+                    let bounded_tabs = label.no_wrap
+                        && label.overflow != crate::text::OverflowMethod::Ignore
+                        && label.tab_size > 0
+                        && label.plain().contains('\t');
+                    if state.remaining_height == usize::MAX && !bounded_tabs {
                         label.wrap(width)
                     } else {
                         label.wrap_visible(
@@ -935,11 +988,65 @@ impl<'a> Tree<'a> {
         Segment::new(guide.to_owned(), Some(style))
     }
 
-    /// Render a single node and its children recursively.
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "tree depth will never exceed isize::MAX"
-    )]
+    /// Walk one branch with a shared ancestor prefix and one frame per level.
+    /// Siblings are scheduled on demand so a height limit never queues a whole
+    /// hidden subtree or copies every ancestor for each pending node.
+    fn render_branch(
+        &self,
+        node: &TreeNode<'_>,
+        is_last: bool,
+        inherited: &TreeStyles,
+        state: &mut TreeRenderState<'_>,
+    ) {
+        let mut prefix = Vec::new();
+        let mut pending: Vec<TreeRenderBranch<'_, '_>> = Vec::new();
+        let mut next = Some((node, is_last, 0usize, inherited.clone()));
+        while let Some((node, is_last, depth, inherited)) = next {
+            if state.remaining_height == 0 {
+                break;
+            }
+            let styles = self.render_node(node, &prefix, is_last, depth, &inherited, state);
+            if state.remaining_height == 0 {
+                break;
+            }
+            let at_depth_limit =
+                usize::try_from(self.max_depth).is_ok_and(|maximum| depth >= maximum);
+            if node.is_expanded() && !node.children.is_empty() && !at_depth_limit {
+                let prefix_len = prefix.len();
+                if !(self.show_root && depth == 0) {
+                    prefix.push(AncestorGuide {
+                        has_more_siblings: !is_last,
+                        style: inherited.guide,
+                    });
+                }
+                pending.push(TreeRenderBranch {
+                    children: node.children.iter().enumerate(),
+                    child_count: node.children.len(),
+                    depth: depth.saturating_add(1),
+                    styles,
+                    prefix_len,
+                });
+            }
+
+            next = None;
+            while let Some(branch) = pending.last_mut() {
+                if let Some((index, child)) = branch.children.next() {
+                    next = Some((
+                        child,
+                        index + 1 == branch.child_count,
+                        branch.depth,
+                        branch.styles.clone(),
+                    ));
+                    break;
+                }
+                let prefix_len = branch.prefix_len;
+                pending.pop();
+                prefix.truncate(prefix_len);
+            }
+        }
+    }
+
+    /// Render one node, retaining only guides that can reach the viewport.
     fn render_node(
         &self,
         node: &TreeNode<'_>,
@@ -948,15 +1055,22 @@ impl<'a> Tree<'a> {
         depth: usize,
         inherited: &TreeStyles,
         state: &mut TreeRenderState<'_>,
-    ) {
-        // Check depth limit
-        if state.remaining_height == 0 || (self.max_depth >= 0 && depth as isize > self.max_depth) {
-            return;
-        }
-
+    ) -> TreeStyles {
         let styles = inherited.for_node(node, state.console);
-        let mut ancestor_prefix = Vec::with_capacity(prefix_stack.len());
-        for ancestor in prefix_stack {
+        let has_branch = depth > 0 || !self.show_root;
+        let branch_guides = Self::guides_for_style(state.guides, &inherited.guide);
+        let guide_width = crate::cells::cell_len(branch_guides.branch());
+        let prefix_width = prefix_stack
+            .len()
+            .saturating_add(usize::from(has_branch))
+            .saturating_mul(guide_width);
+        let visible_ancestors = state.options.map_or(prefix_stack.len(), |options| {
+            prefix_stack
+                .len()
+                .min(options.max_width.div_ceil(guide_width))
+        });
+        let mut ancestor_prefix = Vec::with_capacity(visible_ancestors);
+        for ancestor in prefix_stack.iter().take(visible_ancestors) {
             let guides = Self::guides_for_style(state.guides, &ancestor.style);
             let guide = if ancestor.has_more_siblings {
                 guides.vertical()
@@ -966,17 +1080,6 @@ impl<'a> Tree<'a> {
             ancestor_prefix.push(Self::guide_segment(guide, &ancestor.style, &styles.label));
         }
 
-        let has_branch = depth > 0 || !self.show_root;
-        let branch_guides = Self::guides_for_style(state.guides, &inherited.guide);
-        let prefix_width = ancestor_prefix
-            .iter()
-            .map(Segment::cell_length)
-            .sum::<usize>()
-            + if has_branch {
-                crate::cells::cell_len(branch_guides.branch())
-            } else {
-                0
-            };
         let lines = self.render_label_lines(node, prefix_width, &styles, state);
 
         for (index, line) in lines.into_iter().enumerate() {
@@ -999,32 +1102,7 @@ impl<'a> Tree<'a> {
             state.remaining_height -= 1;
         }
 
-        // Render children if expanded
-        if node.is_expanded() {
-            let children = &node.children;
-            let mut new_prefix_stack = prefix_stack.to_vec();
-            if !(self.show_root && depth == 0) {
-                new_prefix_stack.push(AncestorGuide {
-                    has_more_siblings: !is_last,
-                    style: inherited.guide.clone(),
-                });
-            }
-
-            for (i, child) in children.iter().enumerate() {
-                let child_is_last = i == children.len() - 1;
-                self.render_node(
-                    child,
-                    &new_prefix_stack,
-                    child_is_last,
-                    depth + 1,
-                    &styles,
-                    state,
-                );
-                if state.remaining_height == 0 {
-                    break;
-                }
-            }
-        }
+        styles
     }
 
     /// Render the tree as a plain string.

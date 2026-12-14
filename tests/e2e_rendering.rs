@@ -66,6 +66,232 @@ fn has_bold_ansi(output: &str) -> bool {
     })
 }
 
+// Stack overflow aborts the process rather than unwinding. Keep these public
+// Tree operations in bounded children so a regression cannot kill the suite.
+fn check_deep_tree_operation(operation: &str, test_name: &str) {
+    const DEPTH: usize = 4096;
+    if std::env::var("RICH_RUST_DEEP_TREE_OPERATION").as_deref() == Ok(operation) {
+        let operation = operation.to_owned();
+        // Initialize the Console's shared theme on the normal test stack.
+        let console = Console::builder()
+            .width(12)
+            .file(Box::new(std::io::sink()))
+            .build();
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut node = TreeNode::new("leaf");
+                for _ in 0..DEPTH {
+                    node = TreeNode::new("node").child(node);
+                }
+                let tree = Tree::new(node).guides(TreeGuides::Ascii);
+                match operation.as_str() {
+                    "clone" => {
+                        let copy = tree.clone();
+                        let mut node = copy.root();
+                        for _ in 0..DEPTH {
+                            assert_eq!(node.children_nodes().len(), 1);
+                            node = &node.children_nodes()[0];
+                        }
+                        assert_eq!(node.label().unwrap().plain(), "leaf");
+                        // Exercise destruction independently in its own case.
+                        std::mem::forget(copy);
+                        std::mem::forget(tree);
+                    }
+                    "render" => {
+                        let output = console.export_renderable_text(&tree);
+                        let rows: Vec<_> = output.lines().collect();
+                        assert_eq!(rows.len(), DEPTH + 1);
+                        assert_eq!(rows[0], "node");
+                        assert_eq!(rows[1], "`-- node");
+                        assert_eq!(rows[2], "    `-- node");
+                        assert!(rows[4..].iter().all(|row| *row == "            "));
+                        std::mem::forget(tree);
+                    }
+                    "drop" => drop(tree),
+                    other => panic!("unknown tree operation {other}"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        return;
+    }
+
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env("RICH_RUST_DEEP_TREE_OPERATION", operation)
+        .env("RUST_BACKTRACE", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("deep tree {operation} did not finish before the deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut error = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(status.success(), "deep tree {operation} failed: {error}");
+}
+
+#[test]
+fn e2e_deep_tree_clone() {
+    check_deep_tree_operation("clone", "e2e_deep_tree_clone");
+}
+
+#[test]
+fn e2e_deep_tree_render() {
+    check_deep_tree_operation("render", "e2e_deep_tree_render");
+}
+
+#[test]
+fn e2e_deep_tree_drop() {
+    check_deep_tree_operation("drop", "e2e_deep_tree_drop");
+}
+
+#[test]
+fn e2e_tree_tabbed_labels_measure_and_crop_without_expanding_hidden_spaces() {
+    use rich_rust::measure::{Measurement, RichMeasure};
+    use rich_rust::text::OverflowMethod;
+
+    let console = Console::builder()
+        .width(8)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let mut label = Text::styled("界\tEND", Style::new().italic());
+    label.tab_size = usize::MAX;
+    label.no_wrap = true;
+    label.overflow = OverflowMethod::Ellipsis;
+    label.stylize(0, 2, Style::new().bold().link("https://example.org/label"));
+    let tree = Tree::with_label(label.clone());
+    assert_eq!(
+        tree.rich_measure(&console, &console.options()),
+        Measurement::new(3, 8)
+    );
+    assert_eq!(console.export_renderable_text(&tree), "界   ...\n");
+
+    for width in [1, 2, 3, 8, 16] {
+        for no_wrap in [false, true] {
+            for overflow in [
+                OverflowMethod::Fold,
+                OverflowMethod::Crop,
+                OverflowMethod::Ellipsis,
+            ] {
+                let mut huge = label.clone();
+                huge.no_wrap = no_wrap;
+                huge.overflow = overflow;
+                let mut reference = huge.clone();
+                reference.tab_size = 128;
+                let huge = Tree::with_label(huge).child(TreeNode::new("child"));
+                let reference = Tree::with_label(reference).child(TreeNode::new("child"));
+                let options = rich_rust::console::ConsoleOptions {
+                    max_width: width,
+                    ..console.options()
+                };
+                assert_eq!(
+                    Renderable::render(&huge, &console, &options),
+                    Renderable::render(&reference, &console, &options),
+                    "width={width} no_wrap={no_wrap} overflow={overflow:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn e2e_tree_clones_share_labels_and_release_edited_subtrees_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Label {
+        name: &'static str,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Label {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Renderable for Label {
+        fn render<'a>(
+            &'a self,
+            _console: &Console,
+            _options: &rich_rust::console::ConsoleOptions,
+        ) -> Vec<Segment<'a>> {
+            vec![Segment::styled(
+                self.name,
+                Style::new().bold().link("https://example.org/tree"),
+            )]
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let label = |name| Label {
+        name,
+        drops: Arc::clone(&drops),
+    };
+    let mut tree = Tree::from_renderable(label("root"))
+        .guides(TreeGuides::Ascii)
+        .child(
+            TreeNode::from_renderable(label("branch"))
+                .child(TreeNode::from_renderable(label("leaf"))),
+        )
+        .child(TreeNode::from_renderable(label("sibling")));
+    let copy = tree.clone();
+    drop(tree.root_mut().children_mut().remove(0));
+    drop(tree);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    let console = Console::builder()
+        .width(24)
+        .file(Box::new(std::io::sink()))
+        .build();
+    let segments = Renderable::render(&copy, &console, &console.options());
+    let plain: String = segments
+        .iter()
+        .map(|segment| segment.text.as_ref())
+        .collect();
+    assert_eq!(plain, "root\n+-- branch\n|   `-- leaf\n`-- sibling\n");
+    for name in ["root", "branch", "leaf", "sibling"] {
+        let style = segments
+            .iter()
+            .find(|segment| segment.text == name)
+            .unwrap()
+            .style
+            .as_ref()
+            .unwrap();
+        assert!(
+            style
+                .attributes
+                .contains(rich_rust::style::Attributes::BOLD)
+        );
+        assert_eq!(style.link.as_deref(), Some("https://example.org/tree"));
+    }
+    drop(segments);
+    drop(copy);
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
+}
+
 mod rule_composition {
     use super::*;
     use rich_rust::cells::cell_len;

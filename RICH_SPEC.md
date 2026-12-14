@@ -5850,4 +5850,20 @@ including custom highlighters, styles and terminators.
 
 ---
 
+## Appendix C: Rust Rendering Bounds
+
+### Tree traversal and ownership
+
+Tree rendering, cloning and descendant cleanup traverse iteratively rather than
+recursing on the thread stack. Clone preserves display order and independent
+child vectors while retaining shared ownership of renderable labels. Rendering
+keeps one traversal frame per active level, schedules siblings on demand, and
+materializes only guide segments that intersect an allocated width. Height and
+depth limits still suppress hidden label callbacks. Text-label measurement uses
+tab-stop arithmetic without constructing spaces, and cropped nonwrapping labels
+use the visible-row Text path. Natural-width output and user label/Debug callbacks
+retain their existing allocation and execution behavior.
+
+---
+
 *Specification extracted from Python Rich v13.x source code, 2026-01-17*

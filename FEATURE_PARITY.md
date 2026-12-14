@@ -583,6 +583,14 @@ Python Rich conformance fixture harness (51 cases).
 
 ---
 
+Tree rendering, cloning and subtree cleanup use explicit traversal stacks.
+The `e2e_deep_tree_*` subprocess regressions exercise 4,096 levels on a 128 KiB
+thread stack. Additional public tests cover cloned branch ownership, shared
+renderable destruction, exact styled output after edits, and maximum-size tab
+stops in measured and nonwrapping labels. Allocated views retain only visible
+guides; natural-width output still retains its full geometry. Custom label
+callbacks and Debug implementations remain outside these traversal bounds.
+
 Tree node styles now inherit beneath explicit label and renderable styles, with
 independent per-branch guides retained on ancestor and continuation prefixes.
 `test_tree_inherited_styles_match_python_13_9_4` checks independently rendered

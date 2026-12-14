@@ -22,6 +22,12 @@ reference cases use [Python Rich 13.9.4, commit `43d3b047`](https://github.com/T
   count for side-by-side placement; `equal_width(true).expand(true)` spacing
   retains the established Rust behavior.
 
+Tree lifecycle regressions in `tests/e2e_rendering.rs` run rendering, cloning and
+cleanup of a 4,096-level tree on a small thread stack in bounded subprocesses.
+Public cases also check shared-label destruction after branch edits and exact
+styled output with maximum-size tab stops. These specify Rust traversal and
+resource behavior; the existing Tree Python fixtures are unchanged.
+
 The ReprHighlighter regressions in `src/highlighter.rs` specify literal delimiter
 ranges, Unicode string boundaries, and themed Console/Pretty/RichLogger output.
 JsonHighlighter cases specify complete-string tokenization, escaped key endings,

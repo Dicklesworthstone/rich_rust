@@ -892,6 +892,12 @@ and tables, and render them using the enclosing console and available width.
 `tree.render_with_width(width)` provides bounded rendering with a default console
 when working directly with segments.
 
+Rendering, cloning, and dropping a deeply nested tree use explicit traversal
+stacks. Narrow views retain only visible guide segments. Text-label measurement
+does not expand tab spaces, and cropped nonwrapping labels materialize only their
+visible prefix. Clones keep independent branch structure while sharing owned or
+borrowed renderable labels.
+
 `Tree::style` and `TreeNode::style` set an inherited base style for labels;
 explicit label spans and child-renderable styles take precedence. Each node's
 `guide_style` controls the branches leading to its children, including their
