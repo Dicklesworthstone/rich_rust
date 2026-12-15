@@ -38,6 +38,14 @@ it does not validate or reformat input. These cases supplement the existing
 `text/highlighter_repr` and parsed-JSON fixtures without replacing them or
 claiming complete upstream highlighter parity.
 
+`tests/deferred_theme_styles.rs` and inline Text/markup regressions specify reuse
+of prepared names across consoles, scoped themes, composed renderables, Unicode
+transforms, markup round trips, recording, and explicit fixed snapshots. Inline
+highlighter cases specify retheming previously highlighted text and preserving
+undefined semantic captures until a later theme supplies them. Concrete styles
+and ANSI styles remain fixed; standalone text uses cached fallbacks. These Rust
+contracts supplement the existing named-theme fixtures without replacing them.
+
 ISO8601Highlighter regressions compare exact ordered named spans against
 independently extracted Python Rich 13.9.4 expectations for 24 supported forms,
 both with and without the optional final LF. Additional cases cover numeric
@@ -254,6 +262,9 @@ Composition cases retain literal task data, metadata, links, scoped themes,
 component style overrides, and Unicode cell padding/cropping. Repeated and empty
 fields, internal marker collisions, optional highlighters, multiple live task
 updates, narrow widths, and final noninteractive output are also covered.
+The `returned_template_text_*` cases reuse one prepared cell with different
+themes, retaining nested template names beneath field base/spans, explicit
+negative attributes, hyperlinks, Unicode precision/padding and missing values.
 These tests specify the documented Rust format subset without claiming a
 complete implementation of Python's format language.
 

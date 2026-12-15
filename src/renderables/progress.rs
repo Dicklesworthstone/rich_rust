@@ -3135,7 +3135,10 @@ mod tests {
             let segments = normalized.render_with_console(&console, "");
             let expected = Style::parse(definition).unwrap();
             assert_eq!(
-                segments.iter().map(|segment| segment.text.as_ref()).collect::<String>(),
+                segments
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .collect::<String>(),
                 "A B"
             );
             assert!(

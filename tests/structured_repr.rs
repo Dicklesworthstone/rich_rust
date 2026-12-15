@@ -184,7 +184,10 @@ fn structured_repr_distinguishes_a_value_from_its_first_field() {
 
     impl RichRepr for Envelope {
         fn rich_repr(&self, formatter: &mut ReprFormatter<'_>) -> fmt::Result {
-            formatter.record("Envelope").field("value", &self.0).finish()
+            formatter
+                .record("Envelope")
+                .field("value", &self.0)
+                .finish()
         }
     }
 
@@ -208,7 +211,10 @@ fn structured_repr_composes_borrowed_trait_objects_under_active_themes() {
 
     impl RichRepr for Borrowed<'_> {
         fn rich_repr(&self, formatter: &mut ReprFormatter<'_>) -> fmt::Result {
-            formatter.record("Borrowed").field("name", &self.name).finish()
+            formatter
+                .record("Borrowed")
+                .field("name", &self.name)
+                .finish()
         }
     }
 
@@ -266,7 +272,11 @@ fn structured_repr_shared_values_stay_live_inside_layouts() {
         &value,
     ))));
     assert_send_sync(&layout);
-    let console = Console::builder().width(40).height(5).highlight(false).build();
+    let console = Console::builder()
+        .width(40)
+        .height(5)
+        .highlight(false)
+        .build();
     assert!(console.export_renderable_text(&layout).contains("1001"));
 
     value.value.store(2002, Ordering::SeqCst);
@@ -322,7 +332,10 @@ fn structured_inspect_collapses_children_before_visiting_nested_values() {
 
     impl RichRepr for Record {
         fn rich_repr(&self, formatter: &mut ReprFormatter<'_>) -> fmt::Result {
-            formatter.record("Record").field("values", &self.values).finish()
+            formatter
+                .record("Record")
+                .field("values", &self.values)
+                .finish()
         }
     }
 
@@ -467,7 +480,10 @@ fn structured_inspect_borrowed_fields_follow_active_theme_and_compose() {
 
     impl RichRepr for Borrowed<'_> {
         fn rich_repr(&self, formatter: &mut ReprFormatter<'_>) -> fmt::Result {
-            formatter.record("Borrowed").field("message", self.0).finish()
+            formatter
+                .record("Borrowed")
+                .field("message", self.0)
+                .finish()
         }
 
         fn rich_type_name(&self) -> &'static str {
@@ -535,7 +551,11 @@ fn structured_inspect_shared_and_owned_values_remain_live_in_layouts() {
     let inspect = rich_rust::repr::RichInspect::shared(Arc::clone(&value)).show_type(false);
     let layout = SharedLayout::new(Layout::from_renderable(inspect));
     assert_send_sync(&layout);
-    let console = Console::builder().width(60).height(12).highlight(false).build();
+    let console = Console::builder()
+        .width(60)
+        .height(12)
+        .highlight(false)
+        .build();
     assert!(console.export_renderable_text(&layout).contains("7001"));
 
     value.value.store(7002, Ordering::SeqCst);

@@ -127,7 +127,9 @@ impl Span {
     /// Get the deferred definition, if this is a named span.
     #[must_use]
     pub fn style_definition(&self) -> Option<&str> {
-        self.deferred.as_ref().map(|style| style.definition.as_str())
+        self.deferred
+            .as_ref()
+            .map(|style| style.definition.as_str())
     }
 
     pub(crate) fn style_overlay(&self) -> Option<&Style> {
@@ -777,6 +779,17 @@ impl Text {
         }
     }
 
+    /// Insert a span beneath existing spans, preserving its deferred definition.
+    ///
+    /// The range is clamped to the text. The base style remains below this span.
+    pub fn add_span_before(&mut self, mut span: Span) {
+        span.start = span.start.min(self.length);
+        span.end = span.end.min(self.length);
+        if !span.is_empty() {
+            self.spans.insert(0, span);
+        }
+    }
+
     /// Freeze named spans to the console's current styles in place.
     ///
     /// Normal rendering resolves names without changing the text. Use this when
@@ -1242,10 +1255,9 @@ impl Text {
                 if start >= span.end {
                     break;
                 }
-                lines[index].spans.push(span.with_range(
-                    span.start.saturating_sub(start),
-                    span.end.min(end) - start,
-                ));
+                lines[index].spans.push(
+                    span.with_range(span.start.saturating_sub(start), span.end.min(end) - start),
+                );
             }
         }
 
@@ -1512,11 +1524,7 @@ impl Text {
     /// themes. This method emits the supplied text without wrapping; the
     /// [`Renderable`] implementation applies console layout first.
     #[must_use]
-    pub fn render_with_console<'a>(
-        &'a self,
-        console: &Console,
-        end: &'a str,
-    ) -> Vec<Segment<'a>> {
+    pub fn render_with_console<'a>(&'a self, console: &Console, end: &'a str) -> Vec<Segment<'a>> {
         self.render_resolved(end, Some(console))
     }
 
@@ -1536,7 +1544,26 @@ impl Text {
 
         // Build event map: position -> list of (span_index, is_start)
         let mut events: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+        let mut resolved_spans = HashMap::new();
         for (idx, span) in self.spans.iter().enumerate() {
+            if span.deferred.is_some() {
+                if span.start >= self.length || span.end <= span.start {
+                    continue;
+                }
+                let style: &Style = if let Some(console) = console {
+                    resolved_spans
+                        .entry(idx)
+                        .or_insert_with(|| span.resolved_style(console))
+                } else {
+                    &span.style
+                };
+                // Keep semantic names in Text, but an inactive name must not
+                // split a grapheme or add redundant terminal style transitions.
+                // Explicit negative attributes, links and metadata remain active.
+                if style.is_null() || *style == Style::default() {
+                    continue;
+                }
+            }
             events.entry(span.start).or_default().push((idx, true));
             events.entry(span.end).or_default().push((idx, false));
         }
@@ -1545,7 +1572,6 @@ impl Text {
         let mut result = Vec::with_capacity(self.spans.len() + 2);
         let mut active_spans: Vec<usize> = Vec::with_capacity(self.spans.len());
         let mut style_cache: HashMap<u64, Style> = HashMap::with_capacity(self.spans.len() + 1);
-        let mut resolved_spans = HashMap::new();
         let mut pos = 0;
         let mut remaining = self.plain();
 
@@ -1859,14 +1885,16 @@ impl Text {
                     // The current console resolves matching names identically;
                     // standalone rendering uses the left word's fallback.
                     for span in left_spans {
-                        justified.spans.push(span.with_range(start, justified.len()));
+                        justified
+                            .spans
+                            .push(span.with_range(start, justified.len()));
                     }
                 }
             } else {
                 let combined = |spans: Vec<&Span>| {
-                    spans.into_iter().fold(self.style.clone(), |style, span| {
-                        style.combine(&span.style)
-                    })
+                    spans
+                        .into_iter()
+                        .fold(self.style.clone(), |style, span| style.combine(&span.style))
                 };
                 let left_style = combined(left_spans);
                 let right_style = combined(right_spans);
@@ -2204,13 +2232,83 @@ mod tests {
     }
 
     #[test]
+    fn inactive_named_spans_preserve_grapheme_segments_and_fallbacks() {
+        use crate::theme::Theme;
+
+        let base = Style::new().bold();
+        let mut text = Text::new("👩\u{200d}💻!");
+        text.set_style(base.clone());
+        text.stylize_named(1, 2, "future");
+        text.stylize_named(0, 1, "none");
+        let console = Console::builder().highlight(false).build();
+        for segments in [text.render(""), text.render_with_console(&console, "")] {
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0].text.as_ref(), text.plain());
+            assert_eq!(segments[0].style.as_ref(), Some(&base));
+            assert_eq!(segments[0].cell_length(), text.cell_len());
+        }
+
+        let _guard = console.use_theme(
+            Theme::from_style_definitions([("future", "red")], true).unwrap(),
+            true,
+        );
+        let characters = themed_characters(&text, &console);
+        assert_eq!(characters[1].0, '\u{200d}');
+        assert_eq!(characters[1].1.color, console.get_style("future").color);
+        assert!(characters[0].1.color.is_none());
+        assert!(characters[2].1.color.is_none());
+        assert_eq!(text.spans().len(), 2);
+        assert_eq!(text.spans()[0].style_definition(), Some("future"));
+    }
+
+    #[test]
+    fn deferred_rendering_retains_negative_attributes_links_and_metadata() {
+        use crate::style::Attributes;
+        use crate::theme::Theme;
+
+        let mut text = Text::styled("ABCD", Style::new().bold());
+        text.stylize_named(1, 2, "off");
+        let link = Style::new().link("https://Example.test/Case");
+        text.add_span(Span::with_deferred_style(
+            2,
+            3,
+            "missing".to_owned(),
+            link.clone(),
+            link,
+        ));
+        let mut metadata = Style::new();
+        metadata.meta = Some(vec![1, 2, 3]);
+        text.add_span(Span::with_deferred_style(
+            3,
+            4,
+            "missing".to_owned(),
+            metadata.clone(),
+            metadata,
+        ));
+
+        let console = Console::builder().highlight(false).build();
+        let _guard = console.use_theme(
+            Theme::from_style_definitions([("off", "not bold")], true).unwrap(),
+            true,
+        );
+        let characters = themed_characters(&text, &console);
+        assert!(characters[0].1.attributes.contains(Attributes::BOLD));
+        assert!(!characters[1].1.attributes.contains(Attributes::BOLD));
+        assert!(characters[1].1.set_attributes.contains(Attributes::BOLD));
+        assert_eq!(
+            characters[2].1.link.as_deref(),
+            Some("https://Example.test/Case")
+        );
+        assert_eq!(characters[3].1.meta.as_deref(), Some([1, 2, 3].as_slice()));
+    }
+
+    #[test]
     fn deferred_styles_survive_unicode_edits_rows_and_span_movement() {
         use crate::style::Attributes;
         use crate::theme::Theme;
 
         let url = "https://Example.test/Build?q=ABC";
-        let mut source =
-            Text::from_markup(&format!("[notice link={url}]aß\t界\nZ[/]")).unwrap();
+        let mut source = Text::from_markup(&format!("[notice link={url}]aß\t界\nZ[/]")).unwrap();
         source.set_style(Style::new().underline());
         source.stylize(1, 2, Style::new().italic());
         let expanded = source.to_uppercase().expand_tabs(4);
@@ -2267,8 +2365,7 @@ mod tests {
         let console = Console::new();
         for (left, right) in [("red", "green"), ("blue", "yellow")] {
             let theme =
-                Theme::from_style_definitions([("first", left), ("second", right)], true)
-                    .unwrap();
+                Theme::from_style_definitions([("first", left), ("second", right)], true).unwrap();
             let _guard = console.use_theme(theme, true);
             for (markup, shared) in [
                 ("[first]aa[/] [second]bb[/] tail", false),
@@ -2285,11 +2382,8 @@ mod tests {
                     let expected = shared.then(|| console.get_style("first").color).flatten();
                     assert_eq!(style.color, expected);
                 }
-                let rendered = Renderable::render(
-                    &text,
-                    &console,
-                    &console.options().update_dimensions(6, 1),
-                );
+                let rendered =
+                    Renderable::render(&text, &console, &console.options().update_dimensions(6, 1));
                 let expected = rows[0].render_with_console(&console, "");
                 assert_eq!(rendered, expected);
             }
@@ -2349,7 +2443,10 @@ mod tests {
             &console.options().update_dimensions(6, 1),
         );
         assert!(rendered.iter().all(|segment| {
-            segment.style.as_ref().is_some_and(|style| style.color == expected)
+            segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.color == expected)
         }));
     }
 

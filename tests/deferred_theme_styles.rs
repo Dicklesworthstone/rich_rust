@@ -287,7 +287,10 @@ fn prepared_markup_resolves_current_themes_and_restores_scoped_styles() {
     );
 
     {
-        let _guard = console.use_theme(theme(&[("signal", "not bold green"), ("red", "blue")]), true);
+        let _guard = console.use_theme(
+            theme(&[("signal", "not bold green"), ("red", "blue")]),
+            true,
+        );
         let changed = styled_characters(&text, &console);
         assert_word_color(&changed, "ALPHA", "green");
         assert_word_color(&changed, "COLOR", "blue");
@@ -346,8 +349,7 @@ fn console_prepared_text_keeps_names_but_explicit_resolvers_freeze_styles() {
 #[test]
 fn transformations_retain_deferred_unicode_styles_and_literal_hyperlinks() {
     let url = "https://Example.com/Case?q=ABC";
-    let source =
-        Text::from_markup(&format!("[signal link={url}]ß\t界 ONE\nTWO[/]")).unwrap();
+    let source = Text::from_markup(&format!("[signal link={url}]ß\t界 ONE\nTWO[/]")).unwrap();
     let upper = source.to_uppercase();
     assert!(upper.plain().starts_with("SS"));
     let mut variants = vec![

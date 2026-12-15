@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::console::Console;
 use crate::style::Style;
-use crate::text::Text;
+use crate::text::{Span, Text};
 
 /// A highlighter modifies a [`Text`] in-place by adding style spans.
 ///
@@ -47,7 +47,10 @@ impl std::error::Error for HighlighterRegexError {}
 /// Regex-based highlighter, compatible with Python Rich `RegexHighlighter`.
 ///
 /// Each regex may contain multiple *named* capture groups. For every group match,
-/// a style named `{base_style}{group_name}` is applied to that range.
+/// a style named `{base_style}{group_name}` is retained on that range. Rendering
+/// with a console resolves the name against its current theme, including names
+/// that were undefined when highlighting ran. Standalone [`Text::render`] uses
+/// the style captured from the highlighting console as its fallback.
 ///
 /// Example:
 /// - `base_style = "repr."`
@@ -111,7 +114,7 @@ impl RegexHighlighter {
             let total_chars = char_starts.len();
             let total_bytes = plain.len();
 
-            let mut ops: Vec<(usize, usize, Style)> = Vec::new();
+            let mut ops: Vec<Span> = Vec::new();
             let iter = re.captures_iter(plain);
             for next in iter {
                 let Ok(caps) = next else {
@@ -149,18 +152,21 @@ impl RegexHighlighter {
                     }
 
                     let style_name = format!("{}{}", self.base_style, name);
-                    let style = console.get_style(&style_name);
-                    if style == Style::default() {
-                        continue;
-                    }
-                    ops.push((char_start, char_end, style));
+                    let fallback = console.get_style(&style_name);
+                    ops.push(Span::with_deferred_style(
+                        char_start,
+                        char_end,
+                        style_name,
+                        fallback,
+                        Style::null(),
+                    ));
                 }
             }
             ops
         }; // immutable borrow on `text` released here
 
-        for (start, end, style) in ops {
-            text.stylize(start, end, style);
+        for span in ops {
+            text.add_span(span);
         }
     }
 }
@@ -342,7 +348,8 @@ static ISO8601_HIGHLIGHTER: LazyLock<RegexHighlighter> = LazyLock::new(|| {
 /// prefix override their containing date/time spans. `frac` styles fractions
 /// in standalone times; `ms` styles fractions in timestamps. Calendar months
 /// expose only `year` and `month`, so they need those optional styles to show
-/// colors. Style names are resolved on every call, including scoped themes.
+/// colors. Style names remain attached to the highlighted text and resolve
+/// against the rendering console's active theme, including scoped themes.
 ///
 /// ```rust
 /// use rich_rust::{Console, ISO8601Highlighter};
@@ -414,6 +421,256 @@ mod tests {
             .filter(|span| &span.style == style)
             .map(|span| (span.start, span.end))
             .collect()
+    }
+
+    fn character_styles(segments: &[crate::segment::Segment<'_>]) -> Vec<Style> {
+        segments
+            .iter()
+            .flat_map(|segment| {
+                std::iter::repeat_n(
+                    segment.style.clone().unwrap_or_default(),
+                    segment.text.chars().count(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_regex_highlighter_reuses_names_without_changing_snapshot_fallbacks() {
+        use crate::theme::Theme;
+
+        let console = Console::builder()
+            .theme(Theme::from_style_definitions([("custom.word", "bold red")], false).unwrap())
+            .build();
+        let base = Style::new().underline().link("https://example.com/source");
+        let mut text = Text::new("é");
+        text.set_style(base.clone());
+        RegexHighlighter::new("custom.", &[r"(?P<word>é)"])
+            .unwrap()
+            .highlight(&console, &mut text);
+        let original_spans = text.spans().to_vec();
+        let snapshot = vec![base.combine(&console.get_style("custom.word"))];
+
+        assert_eq!(text.spans().len(), 1);
+        assert_eq!(text.spans()[0].style_definition(), Some("custom.word"));
+        assert_eq!(character_styles(&text.render("")), snapshot);
+        assert_eq!(
+            character_styles(&text.render_with_console(&console, "")),
+            snapshot
+        );
+
+        {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions([("custom.word", "not bold blue")], false).unwrap(),
+                true,
+            );
+            let themed = vec![base.combine(&console.get_style("custom.word"))];
+            assert_eq!(
+                character_styles(&text.render_with_console(&console, "")),
+                themed
+            );
+            assert_eq!(character_styles(&text.render("")), snapshot);
+
+            {
+                let _replacement = console.use_theme(Theme::new(None, false), false);
+                assert_eq!(
+                    character_styles(&text.render_with_console(&console, "")).as_slice(),
+                    std::slice::from_ref(&base)
+                );
+                assert_eq!(character_styles(&text.render("")), snapshot);
+            }
+
+            assert_eq!(
+                character_styles(&text.render_with_console(&console, "")),
+                themed
+            );
+        }
+
+        let other_console = Console::builder()
+            .theme(Theme::from_style_definitions([("custom.word", "italic green")], false).unwrap())
+            .build();
+        assert_eq!(
+            character_styles(&text.render_with_console(&other_console, "")),
+            [base.combine(&other_console.get_style("custom.word"))]
+        );
+        assert_eq!(
+            character_styles(&text.render_with_console(&console, "")),
+            snapshot
+        );
+        assert_eq!(character_styles(&text.render("")), snapshot);
+        assert_eq!(text.spans(), original_spans.as_slice());
+    }
+
+    #[test]
+    fn test_regex_highlighter_preserves_unicode_capture_and_regex_order() {
+        use crate::theme::Theme;
+
+        const SOURCE: &str = "🙂界éα 42";
+        let console = Console::builder()
+            .theme(
+                Theme::from_style_definitions(
+                    [
+                        ("unicode.outer", "bold red"),
+                        ("unicode.inner", "not bold green"),
+                        ("unicode.later", "italic blue"),
+                    ],
+                    false,
+                )
+                .unwrap(),
+            )
+            .build();
+        let base = Style::new().underline().link("https://example.com/source");
+        let overlay = Style::new().dim().link("https://example.com/marked");
+        let mut text = Text::new(SOURCE);
+        text.set_style(base.clone());
+        text.stylize(2, 4, overlay.clone());
+        RegexHighlighter::new(
+            "unicode.",
+            &[r"(?P<outer>界(?P<inner>éα))", r"(?P<later>🙂界é)"],
+        )
+        .unwrap()
+        .highlight(&console, &mut text);
+
+        let captures: Vec<_> = text
+            .spans()
+            .iter()
+            .filter_map(|span| {
+                span.style_definition()
+                    .map(|name| (name, span.start, span.end))
+            })
+            .collect();
+        assert_eq!(
+            captures,
+            [
+                ("unicode.outer", 1, 4),
+                ("unicode.inner", 2, 4),
+                ("unicode.later", 0, 3),
+            ]
+        );
+        let expected = |console: &Console| {
+            let outer = console.get_style("unicode.outer");
+            let inner = console.get_style("unicode.inner");
+            let later = console.get_style("unicode.later");
+            let marked = base.combine(&overlay);
+            vec![
+                base.combine(&later),
+                base.combine(&outer).combine(&later),
+                marked.combine(&outer).combine(&inner).combine(&later),
+                marked.combine(&outer).combine(&inner),
+                base.clone(),
+                base.clone(),
+                base.clone(),
+            ]
+        };
+        let snapshot = expected(&console);
+        assert_eq!(character_styles(&text.render("")), snapshot);
+        assert_eq!(
+            character_styles(&text.render_with_console(&console, "")),
+            snapshot
+        );
+        {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions(
+                    [
+                        ("unicode.outer", "yellow"),
+                        ("unicode.inner", "not italic cyan"),
+                        ("unicode.later", "dim magenta"),
+                    ],
+                    false,
+                )
+                .unwrap(),
+                false,
+            );
+            assert_eq!(
+                character_styles(&text.render_with_console(&console, "")),
+                expected(&console)
+            );
+            assert_eq!(character_styles(&text.render("")), snapshot);
+        }
+        assert_eq!(text.plain(), SOURCE);
+        assert_eq!(text.spans()[0], Span::new(2, 4, overlay));
+    }
+
+    #[test]
+    fn test_unknown_highlighter_capture_keeps_graphemes_until_its_name_is_defined() {
+        use crate::theme::Theme;
+
+        const SOURCE: &str = "👩‍💻";
+        let console = Console::new();
+        let base = Style::new().bold().link("https://example.com/grapheme");
+        let mut text = Text::new(SOURCE);
+        text.set_style(base.clone());
+        RegexHighlighter::new("custom.", &[r"(?P<later>👩)"])
+            .unwrap()
+            .highlight(&console, &mut text);
+        let original_spans = text.spans().to_vec();
+        assert_eq!(text.spans().len(), 1);
+        assert_eq!(text.spans()[0].style_definition(), Some("custom.later"));
+        assert_eq!((text.spans()[0].start, text.spans()[0].end), (0, 1));
+        assert_eq!(text.spans()[0].style, Style::default());
+
+        let plain = Text::styled(SOURCE, base.clone());
+        let assert_inert = || {
+            for segments in [text.render(""), text.render_with_console(&console, "")] {
+                assert_eq!(segments, plain.render(""));
+                assert_eq!(segments.len(), 1);
+                assert_eq!(segments[0].cell_length(), text.cell_len());
+                assert_eq!(
+                    console.encode_to_string(&segments),
+                    console.encode_to_string(&plain.render(""))
+                );
+            }
+        };
+        assert_inert();
+        {
+            let _theme = console.use_theme(
+                Theme::from_style_definitions([("custom.later", "blue")], false).unwrap(),
+                false,
+            );
+            let segments = text.render_with_console(&console, "");
+            assert_eq!(segments.len(), 2);
+            assert_eq!(segments[0].text, "👩");
+            assert_eq!(segments[1].text, "\u{200d}💻");
+            assert_eq!(
+                segments[0].style,
+                Some(base.combine(&console.get_style("custom.later")))
+            );
+            assert_eq!(segments[1].style, Some(base.clone()));
+            assert_eq!(text.render(""), plain.render(""));
+        }
+        assert_inert();
+        assert_eq!(text.spans(), original_spans.as_slice());
+    }
+
+    #[test]
+    fn test_builtin_highlighters_retheme_already_highlighted_text() {
+        use crate::theme::Theme;
+
+        let console = Console::new();
+        let repr = ReprHighlighter::default();
+        let json = JsonHighlighter::new();
+        let iso = ISO8601Highlighter::new();
+        let cases: [(&dyn Highlighter, &str, &str); 3] = [
+            (&repr, "42", "repr.number"),
+            (&json, "42", "json.number"),
+            (&iso, "Z", "iso8601.timezone"),
+        ];
+        for (highlighter, source, name) in cases {
+            let mut text = Text::new(source);
+            highlighter.highlight(&console, &mut text);
+            assert_eq!(text.spans().len(), 1);
+            assert_eq!(text.spans()[0].style_definition(), Some(name));
+            let snapshot = character_styles(&text.render(""));
+            let _theme = console.use_theme(
+                Theme::from_style_definitions([(name, "bold yellow")], false).unwrap(),
+                false,
+            );
+            assert_eq!(
+                character_styles(&text.render_with_console(&console, "")),
+                vec![Style::parse("bold yellow").unwrap(); source.chars().count()]
+            );
+            assert_eq!(character_styles(&text.render("")), snapshot);
+        }
     }
 
     #[test]
@@ -607,13 +864,10 @@ mod tests {
                     .spans()
                     .iter()
                     .map(|span| {
-                        let name = NAMES
-                            .iter()
-                            .find(|name| {
-                                console.get_style(&format!("iso8601.{name}")) == span.style
-                            })
-                            .unwrap();
-                        (*name, span.start, span.end)
+                        let definition = span.style_definition().unwrap();
+                        assert_eq!(span.style, console.get_style(definition));
+                        let name = definition.strip_prefix("iso8601.").unwrap();
+                        (name, span.start, span.end)
                     })
                     .collect();
                 assert_eq!(actual, expected, "{source:?}");
@@ -660,10 +914,35 @@ mod tests {
             assert_eq!(text.plain(), source);
         }
 
-        // Upstream exposes only optional component styles for year/month.
+        // Optional components remain semantic spans without adding a color
+        // until a rendering console defines their names.
         let mut month = Text::new("2024-12");
         ISO8601Highlighter::new().highlight(&console, &mut month);
-        assert_eq!(month.spans(), []);
+        let components: Vec<_> = month
+            .spans()
+            .iter()
+            .map(|span| (span.style_definition(), span.start, span.end))
+            .collect();
+        assert_eq!(
+            components,
+            [(Some("iso8601.year"), 0, 4), (Some("iso8601.month"), 5, 7)]
+        );
+        assert!(
+            month
+                .spans()
+                .iter()
+                .all(|span| span.style == Style::default())
+        );
+        assert!(
+            character_styles(&month.render(""))
+                .iter()
+                .all(|style| style == &Style::default())
+        );
+        assert!(
+            character_styles(&month.render_with_console(&console, ""))
+                .iter()
+                .all(|style| style == &Style::default())
+        );
     }
 
     #[test]
@@ -793,10 +1072,19 @@ mod tests {
             assert_eq!(position, SOURCE.len());
         }
 
-        // Compiled expressions are shared, while style resolution stays per call.
+        // All components retain their names; the default snapshot supplies
+        // concrete styles for only date, time, and timezone.
         let mut restored = Text::new(SOURCE);
         highlighter.highlight(&console, &mut restored);
-        assert_eq!(restored.spans().len(), 3);
+        assert_eq!(restored.spans().len(), 10);
+        assert_eq!(
+            restored
+                .spans()
+                .iter()
+                .filter(|span| span.style != Style::default())
+                .count(),
+            3
+        );
         assert_eq!(
             style_ranges(&restored, &console.get_style("iso8601.date")),
             [(0, 10)]
@@ -859,7 +1147,15 @@ mod tests {
             PrintOptions::new().with_highlighter(crate::prelude::ISO8601Highlighter::new());
         let rendered = override_console.render_str(SOURCE, &options);
         assert_eq!(rendered.plain(), SOURCE);
-        assert_eq!(rendered.spans().len(), 3);
+        assert_eq!(rendered.spans().len(), 10);
+        assert_eq!(
+            rendered
+                .spans()
+                .iter()
+                .filter(|span| span.style != Style::default())
+                .count(),
+            3
+        );
         assert_eq!(
             style_ranges(&rendered, &override_console.get_style("iso8601.date")),
             [(0, 10)]

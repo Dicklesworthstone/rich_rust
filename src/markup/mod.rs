@@ -139,10 +139,10 @@ fn encode_span(span: &Span) -> Result<String, MarkupEncodeError> {
         return encode_style(span.style.clone());
     };
     if !definition.is_empty()
-        && (!definition
-            .starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '#' | '@'))
+        && (!definition.starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '#' | '@'))
             || definition.contains(['[', ']'])
-            || parse_tag(definition).parameters.is_some())
+            || parse_tag(definition).parameters.is_some()
+            || normalize_tag_name(definition) != definition)
     {
         return Err(MarkupEncodeError::Style);
     }
@@ -580,6 +580,44 @@ mod tests {
     }
 
     #[test]
+    fn markup_rejects_exact_highlighter_names_that_parsing_would_normalize() {
+        use crate::console::Console;
+        use crate::highlighter::{Highlighter, RegexHighlighter};
+        use crate::theme::Theme;
+
+        let console = Console::builder()
+            .theme(
+                Theme::from_style_definitions(
+                    [("Custom.Match", "red"), ("custom.match", "green")],
+                    true,
+                )
+                .unwrap(),
+            )
+            .build();
+        let mut exact = Text::new("x");
+        RegexHighlighter::new("Custom.", &[r"(?P<Match>x)"])
+            .unwrap()
+            .highlight(&console, &mut exact);
+        assert_eq!(exact.spans()[0].style_definition(), Some("Custom.Match"));
+        assert_eq!(
+            themed_characters(&exact, &console),
+            [('x', console.get_style("Custom.Match"))]
+        );
+        assert_eq!(exact.to_markup(), Err(MarkupEncodeError::Style));
+
+        let mut canonical = Text::new("x");
+        RegexHighlighter::new("custom.", &[r"(?P<match>x)"])
+            .unwrap()
+            .highlight(&console, &mut canonical);
+        let encoded = canonical.to_markup().unwrap();
+        let restored = render(&encoded).unwrap();
+        assert_eq!(
+            themed_characters(&restored, &console),
+            themed_characters(&canonical, &console)
+        );
+    }
+
+    #[test]
     fn deferred_markup_re_resolves_names_while_explicit_resolvers_are_snapshots() {
         use crate::console::Console;
         use crate::theme::Theme;
@@ -614,7 +652,10 @@ mod tests {
         );
         let missing = &themed_characters(&deferred, &console)[0].1;
         assert!(missing.color.is_none());
-        assert_eq!(missing.link.as_deref(), Some("https://Example.test/A?q=ABC"));
+        assert_eq!(
+            missing.link.as_deref(),
+            Some("https://Example.test/A?q=ABC")
+        );
         assert_eq!(themed_characters(&frozen, &console)[0].1.color, green);
         assert_eq!(eager.render_with_console(&console, "")[0].style, fallback);
         assert_eq!(calls.get(), 2);

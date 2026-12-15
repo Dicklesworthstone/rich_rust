@@ -891,7 +891,7 @@ mod tests {
         // The complete-input decoder retains its documented Rich behavior.
         let legacy = AnsiDecoder::new().decode_line("\x1b[31mold\rfinal");
         assert_eq!(legacy.plain(), "final");
-        assert!(legacy.spans().is_empty());
+        assert_eq!(legacy.spans(), []);
     }
 
     #[test]

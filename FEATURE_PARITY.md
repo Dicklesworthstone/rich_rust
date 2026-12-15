@@ -31,6 +31,15 @@ This document is the source of truth. If code or docs change, update this file, 
 
 ## Core Systems
 
+Prepared markup and named `Text` spans resolve against the rendering Console's
+current theme, including through composed labels, cells, and captions. Unicode
+transforms and markup round trips preserve definitions; explicit resolver parsing
+and `Text::resolve_styles` provide fixed snapshots. Standalone `Text::render`
+uses cached fallbacks, while concrete `Style` and ANSI spans stay concrete.
+`RegexHighlighter` and built-in token highlighters retain semantic names on
+already-highlighted text. Implementation: `src/text.rs`, `src/markup/mod.rs`,
+`src/highlighter.rs`; regressions: `tests/deferred_theme_styles.rs` and inline tests.
+
 The default ReprHighlighter treats square brackets as literal delimiters and
 requires quoted strings to start outside a Unicode word or backslash escape.
 Exact character-range regressions cover all six delimiters and 24 quoted-string
@@ -375,9 +384,11 @@ rendering; task values are inserted afterward, preserving literal brackets,
 Unicode spans, links, hyperlink IDs, and metadata. Alignment, cell widths/text
 precision, exact decimal counts, floating precision, seconds, flags, escaped
 braces, missing-value fallbacks, and optional highlighters are supported.
-Active Console theme lookup and normal shared table allocations apply. This
-documented grammar is a subset of Python formatting, not arbitrary attribute
-access or a complete Python format-language implementation.
+Template names remain deferred in returned `Text`, below each field's own base
+and span styles; the same prepared cell can follow another Console's theme while
+retaining formatted padding and precision. Normal shared table allocations apply.
+This documented grammar is a subset of Python formatting, not arbitrary
+attribute access or a complete Python format-language implementation.
 
 Bars and built-in columns resolve applicable `bar.*` and `progress.*` defaults
 against the rendering Console on each refresh. Explicit component styles,

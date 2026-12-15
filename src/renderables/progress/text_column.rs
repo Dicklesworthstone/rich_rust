@@ -54,9 +54,10 @@ impl std::error::Error for TextColumnError {
 /// A progress column that combines task values in a reusable format string.
 ///
 /// [`Self::new`] treats the template as literal text. [`Self::with_markup`]
-/// enables Rich markup in the template, resolving styles through the active
-/// Console on every refresh. Descriptions and custom fields always retain
-/// their existing styles and hyperlinks, and are never parsed as markup.
+/// enables Rich markup in the template. Definitions stay live in the assembled
+/// text and resolve through the console that eventually renders it. Descriptions
+/// and custom fields retain their own styles and hyperlinks above the template
+/// layers, and their contents are never parsed as markup.
 ///
 /// Supported replacement fields are `task.description`, `task.id`,
 /// `task.completed`, `task.total`, `task.remaining`, `task.percentage`,
@@ -242,12 +243,16 @@ impl TextColumn {
     }
 
     /// Assemble one snapshot without producing terminal output.
+    ///
+    /// Template definitions remain deferred in the returned `Text`. This console
+    /// supplies their standalone fallbacks; rendering the text through another
+    /// console resolves its current theme without rebuilding the task snapshot.
     #[must_use]
     pub fn render_text(&self, task: &TaskSnapshot, console: &Console) -> Text {
         let template = if self.markup {
             // Syntax was validated at construction. Theme lookup cannot change
             // the tag structure or the positions of our replacement markers.
-            markup::render_with_style_resolver(&self.template, |style| console.get_style(style))
+            markup::render_markup_deferred(&self.template, false, |style| console.get_style(style))
                 .expect("validated progress template markup")
         } else {
             Text::new(&self.template)
@@ -266,13 +271,19 @@ impl TextColumn {
                 .next()
                 .expect("validated replacement count")
                 .render(task, &self.missing);
-            let mut inherited = template.style().clone();
-            for span in template.spans() {
+            // Template layers belong below the value's own base and spans.
+            // Promote that concrete base in place so prepending named layers
+            // does not freeze their current fallback or copy the value's text.
+            let value_style = value.style().clone();
+            if !value_style.is_null() && value_style != Style::default() {
+                value.stylize_before(0, value.len(), value_style);
+            }
+            value.set_style(template.style().clone());
+            for span in template.spans().iter().rev() {
                 if span.start <= position && position < span.end {
-                    inherited = inherited.combine(&span.style);
+                    value.add_span_before(span.with_range(0, value.len()));
                 }
             }
-            value.set_style(inherited.combine(value.style()));
             text.append_text(&value);
             start = position + 1;
         }
@@ -594,6 +605,20 @@ mod tests {
             })
     }
 
+    fn resolved_characters(text: &Text, console: &Console) -> Vec<(char, Style)> {
+        let mut characters = Vec::new();
+        for segment in text.render_with_console(console, "") {
+            let style = segment.style.unwrap_or_default();
+            characters.extend(
+                segment
+                    .text
+                    .chars()
+                    .map(|character| (character, style.clone())),
+            );
+        }
+        characters
+    }
+
     #[test]
     fn formats_counts_percentages_seconds_flags_and_literal_braces() {
         let column = TextColumn::new(
@@ -716,6 +741,119 @@ mod tests {
             .render_text(&task, &console);
         assert_eq!(plain.plain(), "[/] [bold]Build {raw}");
         assert_eq!(plain.spans(), []);
+    }
+
+    #[test]
+    fn returned_template_text_rethemes_layers_and_keeps_value_precedence() {
+        let palettes = [
+            [
+                ("outer", "bold red"),
+                ("inner", "underline yellow"),
+                ("field", "green"),
+            ],
+            [
+                ("outer", "underline blue"),
+                ("inner", "bold cyan"),
+                ("field", "yellow"),
+            ],
+        ];
+        let preparing_console = Console::builder()
+            .theme(Theme::from_style_definitions(palettes[0], false).unwrap())
+            .file(Box::new(io::sink()))
+            .build();
+        let mut task = snapshot();
+        let value_style = Style::parse("not bold italic link https://example.test/value").unwrap();
+        let value_overlay = Style::parse("not bold magenta").unwrap();
+        task.description = Text::from_markup("[field]界x[/]").unwrap();
+        task.description.set_style(value_style.clone());
+        task.description.stylize(1, 2, value_overlay.clone());
+        let column = TextColumn::with_markup(
+            "[outer link=https://example.test/template]P \
+             [inner]{task.description}[/] {task.completed}[/]",
+        )
+        .unwrap()
+        .style(Style::new().dim());
+        let prepared = column.render_text(&task, &preparing_console);
+        let original = prepared.clone();
+        assert_eq!(prepared.plain(), "P 界x 10");
+        assert_eq!(
+            style_at(&prepared, 0),
+            Style::parse("dim bold red link https://example.test/template").unwrap(),
+        );
+
+        for palette in palettes {
+            let console = Console::builder()
+                .theme(Theme::from_style_definitions(palette, false).unwrap())
+                .file(Box::new(io::sink()))
+                .build();
+            let characters = resolved_characters(&prepared, &console);
+            assert_eq!(
+                characters
+                    .iter()
+                    .map(|(character, _)| *character)
+                    .collect::<String>(),
+                "P 界x 10",
+            );
+            let outer = Style::new()
+                .dim()
+                .combine(&console.get_style("outer"))
+                .link("https://example.test/template");
+            let field = outer
+                .combine(&console.get_style("inner"))
+                .combine(&value_style)
+                .combine(&console.get_style("field"));
+            assert_eq!(characters[0].1, outer);
+            assert_eq!(characters[5].1, outer);
+            assert_eq!(characters[2].1, field);
+            assert_eq!(characters[3].1, field.combine(&value_overlay));
+        }
+        assert_eq!(prepared, original);
+    }
+
+    #[test]
+    fn returned_template_text_preserves_formatted_padding_precision_and_missing_styles() {
+        let palettes = [
+            [("outer", "red"), ("missing", "bold green")],
+            [("outer", "blue"), ("missing", "underline cyan")],
+        ];
+        let preparing_console = Console::builder()
+            .theme(Theme::from_style_definitions(palettes[0], false).unwrap())
+            .file(Box::new(io::sink()))
+            .build();
+        let mut task = snapshot();
+        let value_style = Style::new().bold().link("https://example.test/wide");
+        task.description = Text::styled("界e\u{301}x", value_style.clone());
+        let column = TextColumn::with_markup(
+            "[outer]|{task.description:>6.3s}|{task.description:^5.1s}|\
+             {task.fields[absent]:^5s}|[/]",
+        )
+        .unwrap()
+        .missing(Text::from_markup("[missing]é[/]").unwrap())
+        .justify(JustifyMethod::Right);
+        let prepared = column.render_text(&task, &preparing_console);
+        assert_eq!(prepared.plain(), "|   界e\u{301}|     |  é  |");
+        assert_eq!(prepared.cell_len(), 20);
+        assert_eq!(prepared.justify, JustifyMethod::Right);
+
+        for palette in palettes {
+            let console = Console::builder()
+                .theme(Theme::from_style_definitions(palette, false).unwrap())
+                .file(Box::new(io::sink()))
+                .build();
+            let characters = resolved_characters(&prepared, &console);
+            let outer = console.get_style("outer");
+            let value = outer.combine(&value_style);
+            for position in [1, 4, 5, 6, 8, 12] {
+                assert_eq!(characters[position].1, value);
+            }
+            for position in [0, 7, 13, 14, 15, 17, 18, 19] {
+                assert_eq!(characters[position].1, outer);
+            }
+            assert_eq!(
+                characters[16].1,
+                outer.combine(&console.get_style("missing")),
+            );
+        }
     }
 
     #[test]

@@ -649,6 +649,19 @@ let console = Console::builder().theme(theme).build();
 console.print("[warning]Danger[/]");
 ```
 
+Prepared markup `Text` keeps its style names: the same text follows the theme of
+each console that renders it, including after scoped theme changes. Named spans
+survive wrapping, slicing, composition, and markup round trips. `RegexHighlighter`
+and the built-in token highlighters retain their semantic names too, so already
+highlighted text can be reused with a different theme without highlighting again.
+
+`Text::render_with_console` resolves these names; standalone `Text::render` uses
+their cached concrete fallbacks. Use `markup::render_with_style_resolver` to parse
+a fixed style snapshot, or `Text::resolve_styles` to freeze existing named spans.
+Concrete `Style` values and ANSI-decoded styles remain concrete. Construct spans
+with `Span::new` or `Span::named` instead of struct literals, since spans now hold
+private definition metadata; `Span::with_range` preserves it when copying ranges.
+
 `Console::use_theme` returns a guard for a temporary overlay. Dropping the guard
 removes that overlay even when newer themes remain active, and surviving inherited
 themes are rebuilt from the remaining stack. If a manual `pop_theme` already
@@ -847,8 +860,9 @@ let column = TextColumn::with_markup(
 ```
 
 `TextColumn::new` keeps template text literal; `with_markup` enables template
-markup and resolves its styles against the rendering Console. Task descriptions
-and fields are inserted afterward, preserving their spans and hyperlinks even
+markup whose names remain live in the returned `Text`, including when it is
+rendered later through another Console. Task descriptions and fields are inserted
+afterward, preserving their spans and hyperlinks above template styles even
 when their text contains brackets or braces. Formatting supports alignment,
 cell widths, text precision, exact integer counts, and fractional percentages,
 rates, and durations in seconds. Use `{{` and `}}` for literal braces.

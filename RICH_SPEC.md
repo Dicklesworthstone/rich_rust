@@ -695,6 +695,23 @@ non-Send objects, Panels/Columns/Groups/Trees, and owned Live/Layout/Table use.
 
 > Source: `rich/text.py` (1361 lines)
 
+The Rust implementation in `src/text.rs` and `src/markup/mod.rs` retains style
+definitions from ordinary markup and `Span::named` until Console rendering.
+Later spans still override earlier ones; explicit hyperlink overlays remain
+above their named definitions. Missing names do not reuse another console's
+cached style. `Text::render` uses the standalone fallback, whereas
+`render_with_console` resolves current names without mutating the text.
+`markup::render_with_style_resolver` parses a fixed snapshot, and
+`Text::resolve_styles` explicitly freezes existing names. Concrete `Style` values
+and ANSI-decoded spans are never reinterpreted as theme names.
+
+Named metadata survives slicing, wrapping, case conversion, padding, joining and
+markup encoding. `RegexHighlighter` and its built-in token highlighters retain
+semantic names, including currently undefined captures, with the highlighting
+console's style as a standalone fallback. Construct public spans with `Span::new`
+or `Span::named`, and copy ranges with `Span::with_range`; the structural sketches
+below omit private deferred metadata and are not public struct-literal APIs.
+
 ### 6.1 Text Data Structure
 
 ```rust
@@ -3478,10 +3495,13 @@ transfer rates. These are Rust interfaces, not a claim of full Python API parity
 `TextColumn` compiles declarative templates from snapshot descriptions, custom
 fields, identifiers, counts, percentages, rates, elapsed/remaining seconds, and
 task flags. `new` keeps literal template text; `with_markup` validates markup at
-construction and resolves its styles against the active Console on every render.
-Replacement values are inserted after markup parsing, retaining source text,
-base/span styles, hyperlink IDs, and metadata. Dynamic markup tag attributes
-are rejected; a styled field can supply a dynamic hyperlink directly.
+construction and retains names in `render_text` output for the eventual rendering
+Console. The preparing Console supplies standalone fallbacks. Replacement values
+are inserted after markup parsing, retaining source text, base/span styles,
+hyperlink IDs, and metadata. Template layers sit above the column base and below
+each field's base and spans, including after padding and precision. Dynamic
+markup tag attributes are rejected; a styled field can supply a dynamic hyperlink
+directly.
 The supported format grammar is `:[align][width][.precision][type]` with
 `<`, `>`, or `^` alignment, terminal-cell text width/precision, optional `s`,
 exact `u64` decimal counts with optional `d`, and decimal floating values with

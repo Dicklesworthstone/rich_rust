@@ -935,7 +935,11 @@ impl<T: RichRepr + ?Sized, Storage: Borrow<T>> RichPretty<'_, T, Storage> {
 
 impl<T: RichRepr + ?Sized, Storage: Borrow<T>> Renderable for RichPretty<'_, T, Storage> {
     fn render<'s>(&'s self, console: &Console, options: &ConsoleOptions) -> Vec<Segment<'s>> {
-        if self.width.unwrap_or(options.max_width).min(options.max_width) == 0
+        if self
+            .width
+            .unwrap_or(options.max_width)
+            .min(options.max_width)
+            == 0
             || options.render_height() == 0
         {
             return Vec::new();
@@ -946,7 +950,12 @@ impl<T: RichRepr + ?Sized, Storage: Borrow<T>> Renderable for RichPretty<'_, T, 
 
 impl<T: RichRepr + ?Sized, Storage: Borrow<T>> RichMeasure for RichPretty<'_, T, Storage> {
     fn rich_measure(&self, console: &Console, options: &ConsoleOptions) -> Measurement {
-        if self.width.unwrap_or(options.max_width).min(options.max_width) == 0 {
+        if self
+            .width
+            .unwrap_or(options.max_width)
+            .min(options.max_width)
+            == 0
+        {
             return Measurement::zero();
         }
         let repr = self.collect();
@@ -1538,7 +1547,10 @@ mod tests {
         assert_eq!(collect_repr(&Some((1, 2)), limits, false), "Some((1, 2))");
         assert_eq!(collect_repr(&[1, 2], limits, true), "[\n    1,\n    2,\n]");
         let map = BTreeMap::from([("a", vec![1]), ("b", vec![2])]);
-        assert_eq!(collect_repr(&map, limits, false), "{\"a\": [1], \"b\": [2]}");
+        assert_eq!(
+            collect_repr(&map, limits, false),
+            "{\"a\": [1], \"b\": [2]}"
+        );
     }
 
     #[test]
@@ -1548,10 +1560,13 @@ mod tests {
         let value = Counted(&calls);
         let report = Pretty::from_repr(&value);
         let zero_width = console.options().update_width(0);
-        assert!(report.render(&console, &zero_width).is_empty());
-        assert_eq!(report.rich_measure(&console, &zero_width), Measurement::zero());
+        assert_eq!(report.render(&console, &zero_width).as_slice(), []);
+        assert_eq!(
+            report.rich_measure(&console, &zero_width),
+            Measurement::zero()
+        );
         let zero_height = console.options().update_height(0);
-        assert!(report.render(&console, &zero_height).is_empty());
+        assert_eq!(report.render(&console, &zero_height).as_slice(), []);
         assert_eq!(calls.get(), 0);
 
         let values = [1, 2];
@@ -1596,7 +1611,9 @@ mod inspect_tests {
 
     impl RichRepr for NestedRecord {
         fn rich_repr(&self, f: &mut ReprFormatter<'_>) -> fmt::Result {
-            f.record("NestedRecord").field("matrix", &self.matrix).finish()
+            f.record("NestedRecord")
+                .field("matrix", &self.matrix)
+                .finish()
         }
     }
 
