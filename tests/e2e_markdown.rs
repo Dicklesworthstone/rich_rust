@@ -2321,6 +2321,237 @@ fn document_style_composes_with_themed_elements_and_local_destinations() {
 }
 
 #[test]
+fn document_style_reaches_code_structural_markers_frames_and_padding() {
+    let source = "# Title\n\n> - [x] done\n>\n> ---\n\n![icon](image.png)\n\n| Header |\n| --- |\n| value |\n\n```text\ncode\n```\n\nending";
+    let original = Markdown::new(source);
+    let base = Style::parse("overline #123456 on #345678")
+        .unwrap()
+        .link_with_id("https://Document.test/Base", "document")
+        .meta(vec![1, 2, 3]);
+    let markdown = original.clone().style(base.clone());
+    let console = Console::builder().width(30).safe_box(false).build();
+
+    for width in [0, 5, 30] {
+        let segments = markdown.render(width);
+        let actual: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        let expected: String = original
+            .render(width)
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "styling must not change document geometry"
+        );
+        for segment in segments.iter().filter(|segment| !segment.is_control()) {
+            let style = segment
+                .style
+                .as_ref()
+                .expect("the complete document inherits its base");
+            assert!(
+                style.attributes.contains(Attributes::OVERLINE),
+                "{segment:?}"
+            );
+            assert_eq!(style.meta, base.meta, "{segment:?}");
+            assert_eq!(style.link_id.as_deref(), Some("document"), "{segment:?}");
+        }
+    }
+
+    let segments = Renderable::render(&markdown, &console, &console.options());
+    let style_for = |word: &str| {
+        segments
+            .iter()
+            .find(|segment| segment.text.contains(word))
+            .and_then(|segment| segment.style.as_ref())
+            .unwrap()
+    };
+    assert_eq!(style_for("icon").link.as_deref(), Some("image.png"));
+    assert_eq!(
+        style_for("value").link.as_deref(),
+        Some("https://Document.test/Base")
+    );
+    assert_eq!(style_for("☑").color, Some(Color::parse("green").unwrap()));
+    assert!(segments.iter().any(|segment| {
+        segment.text.contains(' ')
+            && segment.text.chars().all(char::is_whitespace)
+            && segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.bgcolor == base.bgcolor && style.meta == base.meta)
+    }));
+    assert!(
+        segments
+            .iter()
+            .filter(|segment| !segment.is_control())
+            .all(|segment| {
+                segment.style.as_ref().is_some_and(|style| {
+                    style.attributes.contains(Attributes::OVERLINE) && style.meta == base.meta
+                })
+            })
+    );
+}
+
+#[test]
+fn document_style_keeps_local_overrides_in_composition_clipping_and_exports() {
+    let base = Style::parse("overline underline on #123456")
+        .unwrap()
+        .link_with_id("https://Document.test/Base", "document")
+        .meta(vec![1, 2, 3]);
+    let child = Style::parse("not overline bold green")
+        .unwrap()
+        .link_id("child")
+        .meta(vec![9]);
+    let original =
+        Markdown::new("[child](https://Child.test/Case)\n\n---\n\nbody").link_style(child);
+    let markdown = original.clone().style(base.clone());
+    let console = Console::builder()
+        .width(24)
+        .safe_box(false)
+        .force_terminal(true)
+        .color_system(ColorSystem::TrueColor)
+        .record(true)
+        .file(Box::new(std::io::sink()))
+        .build();
+
+    for (width, height) in [(5, 1), (12, 3), (24, 10), (12, 2)] {
+        let options = console.options().update_dimensions(width, height);
+        assert_eq!(
+            console.measure(&markdown, Some(options.clone())),
+            console.measure(&original, Some(options.clone()))
+        );
+        let segments = Renderable::render(&markdown, &console, &options);
+        let plain: String = segments
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect();
+        assert!(plain.lines().count() <= height);
+        assert!(
+            plain
+                .lines()
+                .all(|line| rich_rust::cells::cell_len(line) <= width)
+        );
+        let link = segments
+            .iter()
+            .find(|segment| segment.text.contains("child"))
+            .and_then(|segment| segment.style.as_ref())
+            .unwrap();
+        assert!(!link.attributes.contains(Attributes::OVERLINE));
+        assert!(
+            link.attributes
+                .contains(Attributes::BOLD | Attributes::UNDERLINE)
+        );
+        assert_eq!(link.color, Some(Color::parse("green").unwrap()));
+        assert_eq!(link.link.as_deref(), Some("https://Child.test/Case"));
+        assert_eq!(link.link_id.as_deref(), Some("child"));
+        assert_eq!(link.meta.as_deref(), Some([9].as_slice()));
+    }
+
+    let panel = Panel::default()
+        .padding(0)
+        .width(20)
+        .border_style(Style::parse("magenta").unwrap())
+        .with_measurable(&markdown);
+    let panel_segments = Renderable::render(&panel, &console, &console.options());
+    let border = panel_segments[0].style.as_ref().unwrap();
+    assert!(!border.attributes.contains(Attributes::OVERLINE));
+    assert!(border.link.is_none());
+    assert!(panel_segments.iter().any(|segment| {
+        segment.text.contains("body")
+            && segment.style.as_ref().is_some_and(|style| {
+                style.attributes.contains(Attributes::OVERLINE)
+                    && style.link.as_deref() == Some("https://Document.test/Base")
+            })
+    }));
+
+    let mut table = Table::grid().padding(0, 0);
+    table.add_row_cells([TableEntry::measurable(&markdown)]);
+    let cells = Renderable::render(&table, &console, &console.options());
+    assert!(cells.iter().any(|segment| {
+        segment.text.contains("body")
+            && segment
+                .style
+                .as_ref()
+                .is_some_and(|style| style.meta == base.meta)
+    }));
+
+    console.print_renderable(&markdown);
+    let html = console.export_html(false);
+    let svg = console.export_svg(false);
+    assert!(html.contains("https://Document.test/Base"));
+    assert!(html.contains("https://Child.test/Case"));
+    assert!(html.contains("#123456"));
+    assert!(svg.contains("#123456"));
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn document_style_inherits_beneath_fenced_tokens_and_explicit_code_overrides() {
+    let base = Style::parse("overline yellow")
+        .unwrap()
+        .link_with_id("https://Document.test/Base", "document")
+        .meta(vec![1, 2, 3]);
+    let markdown = Markdown::new("before\n\n```rust\nlet count = 3;\n```\n\nafter")
+        .code_theme("python-rich-default")
+        .style(base.clone());
+    let console = Console::builder().width(32).build();
+
+    for segments in [
+        markdown.render(32),
+        Renderable::render(&markdown, &console, &console.options()),
+    ] {
+        for token in ["let", "3"] {
+            let style = segments
+                .iter()
+                .find(|segment| segment.text == token)
+                .and_then(|segment| segment.style.as_ref())
+                .unwrap();
+            assert!(style.attributes.contains(Attributes::OVERLINE));
+            assert_eq!(style.link.as_deref(), Some("https://Document.test/Base"));
+            assert_eq!(style.link_id.as_deref(), Some("document"));
+            assert_eq!(style.meta, base.meta);
+            assert_eq!(
+                style.color,
+                Some(if token == "let" {
+                    Color::from_rgb(102, 217, 239)
+                } else {
+                    Color::from_rgb(174, 129, 255)
+                })
+            );
+        }
+    }
+
+    let override_style = Style::parse("not overline italic on #abcdef")
+        .unwrap()
+        .link_with_id("https://Code.test/Block", "code")
+        .meta(vec![9]);
+    let overridden = markdown.code_block_style(override_style);
+    let segments = Renderable::render(&overridden, &console, &console.options());
+    let code = segments
+        .iter()
+        .find(|segment| segment.text == "let")
+        .and_then(|segment| segment.style.as_ref())
+        .unwrap();
+    assert!(!code.attributes.contains(Attributes::OVERLINE));
+    assert!(code.attributes.contains(Attributes::ITALIC));
+    assert_eq!(code.color, Some(Color::from_rgb(102, 217, 239)));
+    assert_eq!(code.bgcolor, Some(Color::parse("#abcdef").unwrap()));
+    assert_eq!(code.link.as_deref(), Some("https://Code.test/Block"));
+    assert_eq!(code.link_id.as_deref(), Some("code"));
+    assert_eq!(code.meta.as_deref(), Some([9].as_slice()));
+    let after = segments
+        .iter()
+        .find(|segment| segment.text.contains("after"))
+        .and_then(|segment| segment.style.as_ref())
+        .unwrap();
+    assert!(after.attributes.contains(Attributes::OVERLINE));
+    assert_eq!(after.link.as_deref(), Some("https://Document.test/Base"));
+    assert_eq!(after.meta, base.meta);
+}
+
+#[test]
 fn console_theme_composes_paragraph_inline_and_link_styles() {
     use rich_rust::theme::Theme;
 

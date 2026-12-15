@@ -1898,6 +1898,14 @@ let md = Markdown::new("# Header\n\nParagraph with **bold**.");
 console.print_renderable(&md);
 ```
 
+Use `Markdown::style` to set an inherited style for the complete document.
+For example, `.style(Style::parse("on #18202a")?)` supplies a background for
+prose, structural markers, table and heading borders, code blocks, and line
+padding. Element styles, syntax token colors, and local link destinations keep
+their precedence; explicitly disabled attributes also override the document
+base. The same inheritance applies inside Panels and Tables and in recorded
+HTML/SVG exports.
+
 For `rich-markdown --hyperlinks FILE`, a link such as `../docs/api.md#types`
 opens relative to the Markdown file. Images and links in tables follow the
 same rule. `Markdown::from_path(path)` reads the file, and

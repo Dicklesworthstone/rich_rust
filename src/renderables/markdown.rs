@@ -1066,9 +1066,10 @@ impl Markdown {
         )
     }
 
-    /// Set the base style for document text, including headings, inline code,
-    /// and table cells. Element styles and link destinations take precedence.
-    /// Borders, line padding, and fenced syntax highlighting have their own styles.
+    /// Set an inherited style for the entire document, including code blocks,
+    /// structural markers, borders, and line padding. Element and syntax-token
+    /// styles take precedence, including disabled attributes, metadata, and
+    /// local hyperlink destinations. Terminal controls remain unchanged.
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
         self.style = style;
@@ -1986,11 +1987,25 @@ impl Markdown {
             }
         }
 
-        if max_width > 0 {
+        let mut segments = if max_width > 0 {
             pad_segments_to_width(segments, max_width)
         } else {
             segments
+        };
+        // Child renderers and final padding create segments outside the inline
+        // style stack. Apply the document base beneath their own styles too.
+        // Empty defaults keep the existing segment stream without extra work.
+        if !self.style.is_null() && self.style != Style::default() {
+            for segment in &mut segments {
+                if !segment.is_control() {
+                    segment.style = Some(match &segment.style {
+                        Some(style) => self.style.combine(style),
+                        None => self.style.clone(),
+                    });
+                }
+            }
         }
+        segments
     }
 
     #[cfg(feature = "syntax")]

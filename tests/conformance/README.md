@@ -181,6 +181,12 @@ all heading levels, nested gutters, table headers and body cells. Cases include
 widths of one to four cells, explicit height limits, hidden table rows that affect
 measurement, and retained styles and hyperlinks. The Python fixtures are unchanged.
 
+Document-style E2E regressions cover inheritance through code fences, structural
+markers, frames, and padding, with element/syntax overrides and local links.
+They also check unchanged geometry, bounded Panel/Table composition, and recorded
+HTML/SVG exports. These validate the expanded Rust document-style contract;
+the default rendering and Python fixture corpus remain unchanged.
+
 ThemeGuard regressions in `src/console.rs` exercise out-of-order destruction,
 manual pop followed by replacement, inherited layers and replacement barriers,
 cross-thread guard movement, normal nesting, and unwind cleanup. They verify

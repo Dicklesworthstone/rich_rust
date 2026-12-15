@@ -3354,6 +3354,12 @@ labels and heading frame decisions aligned with rendering. Measured Panels,
 Align, Columns and Table cells can therefore allocate natural Markdown widths
 before rendering the document through the active Console.
 
+`Markdown::style` is inherited by every non-control segment of the document,
+including syntax fences, structural markers, frames, and line padding. Child
+styles override its colors, explicit enabled or disabled attributes, links,
+link IDs, and metadata. The final inheritance pass preserves text and geometry,
+does not style an enclosing container, and is skipped for an empty base style.
+
 Embedded HTML remains disabled by default. With `Markdown::html(true)` the
 renderer and measurement use the same view of text from HTML blocks, block
 boundaries, explicit breaks and paired bold, italic and strike tags. Markdown

@@ -432,6 +432,13 @@ Explicit style builders override the corresponding theme entry. The standalone
 `Markdown::render(width)` API retains its own palette. Syntax-highlighted fences
 continue to use the syntax theme with an optional explicit block-style overlay.
 
+`Markdown::style` supplies an inherited base across the complete document,
+including fenced syntax, structural markers, frames, and final line padding.
+Local styles retain precedence for colors, explicit negative attributes,
+hyperlinks, IDs, and metadata. Public E2E regressions cover direct and Console
+rendering, geometry, bounded Panel/Table composition, and recorded HTML/SVG
+exports, with and without the `syntax` feature.
+
 Markdown exposes fenced-code themes through `code_theme`, opt-in inline
 highlighting through `inline_code_lexer`, and a separate `inline_code_theme`
 override. Explicit `code_block_style` also applies to syntax-highlighted blocks
