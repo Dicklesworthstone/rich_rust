@@ -760,12 +760,19 @@ impl LiveInner {
                     let mut segments = Vec::new();
                     let terminal = self.console.is_terminal();
                     let final_newline = terminal && raw.is_some();
-                    if let Some(raw) = raw {
+                    if let Some(mut raw) = raw {
                         if self.console.is_interactive() {
                             let controls = render.position_cursor_controls();
                             if !controls.is_empty() {
                                 segments.push(Segment::control(controls));
                             }
+                        }
+                        if terminal {
+                            // The newline pushed below ends the final frame. A
+                            // renderable whose last line already ends with one
+                            // (ProgressBar) would otherwise leave a blank row,
+                            // which active frames drop in the same way (#2).
+                            Self::drop_final_terminator(&mut raw);
                         }
                         segments.extend(Self::render_live_segments(
                             &mut render,
@@ -1000,14 +1007,21 @@ impl LiveInner {
         }
         // A complete frame ending in a newline fits its last row. Unlike
         // the overflow case above this terminator does not add a blank row.
-        if let Some(segment) = output
+        Self::drop_final_terminator(&mut output);
+        output
+    }
+
+    /// Removes the newline that ends the last visible line, if there is one.
+    /// It terminates that line rather than opening another row. Controls after
+    /// it and blank rows before it are kept.
+    fn drop_final_terminator(segments: &mut [Segment<'static>]) {
+        if let Some(segment) = segments
             .iter_mut()
             .rfind(|segment| !segment.is_control() && !segment.text.is_empty())
             && segment.text.ends_with('\n')
         {
             segment.text.to_mut().pop();
         }
-        output
     }
 
     fn render_live_segments(
@@ -2228,6 +2242,89 @@ mod tests {
     // =========================================================================
     // Vertical Overflow Tests
     // =========================================================================
+
+    /// Visible text of terminal output: CSI sequences and carriage returns removed.
+    fn visible_text(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\x1b' => {
+                    if chars.next() == Some('[') {
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                '\r' => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Stopping leaves the final frame followed by exactly one newline, whether
+    /// or not the renderable ends its last line with one (#2).
+    #[test]
+    fn test_live_stop_leaves_no_blank_line_after_the_final_frame() {
+        use crate::renderables::progress::ProgressBar;
+
+        fn shown_after_stop<R: Renderable + Send + Sync + 'static>(renderable: R) -> String {
+            let buffer = SharedBuffer::new();
+            let console = Console::builder()
+                .force_terminal(true)
+                .width(60)
+                .markup(false)
+                .file(Box::new(buffer.clone()))
+                .build()
+                .shared();
+            let options = LiveOptions {
+                auto_refresh: false,
+                redirect_stdout: false,
+                redirect_stderr: false,
+                ..LiveOptions::default()
+            };
+            let live = Live::with_options(console, options).renderable(renderable);
+            live.start(true).expect("start");
+            live.stop().expect("stop");
+            visible_text(&buffer.text())
+        }
+
+        /// Renders its text as is, trailing newlines included.
+        struct Raw(&'static str);
+        impl Renderable for Raw {
+            fn render(&self, _: &Console, _: &ConsoleOptions) -> Vec<Segment<'_>> {
+                vec![Segment::plain(self.0)]
+            }
+        }
+
+        let mut bar = ProgressBar::with_total(1).description("progress");
+        bar.update(1);
+        let shown = shown_after_stop(bar);
+        assert!(shown.ends_with('\n'), "{shown:?}");
+        assert!(
+            !shown.ends_with("\n\n"),
+            "blank line after the bar: {shown:?}"
+        );
+        assert!(
+            shown
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains("100%")),
+            "{shown:?}"
+        );
+
+        let shown = shown_after_stop(Text::new("done"));
+        assert!(shown.ends_with("done\n"), "{shown:?}");
+        assert!(!shown.ends_with("\n\n"), "{shown:?}");
+
+        // Only the terminator goes: a blank row the renderable asks for stays.
+        let shown = shown_after_stop(Raw("ok\n\n"));
+        assert!(shown.ends_with("ok\n\n"), "{shown:?}");
+        assert!(!shown.ends_with("\n\n\n"), "{shown:?}");
+    }
 
     #[test]
     fn test_live_vertical_overflow_ellipsis() {
